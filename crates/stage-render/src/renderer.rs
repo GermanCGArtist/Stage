@@ -16,7 +16,7 @@ use anyhow::{Context as _, Result};
 use glam::{Mat4, Quat, Vec3};
 use hashbrown::HashMap;
 use parking_lot::Mutex;
-use stage_types::{LookSettings, TonemapperKind};
+use stage_types::{LookSettings, RenderMode, TonemapperKind};
 use wgpu::util::DeviceExt;
 
 use crate::arena::ChunkGpuArena;
@@ -24,9 +24,10 @@ use crate::entities::{
     EntityVertex, build_entity_geometry, generate_procedural_alex_skin,
     generate_procedural_steve_skin,
 };
+use crate::ray_tracing::{self, RayScene};
 use crate::shaders::{
     FrameUniforms, PostBlurUniforms, ShadowPassUniforms, entity_wgsl, gizmo_wgsl, post_wgsl,
-    shadow_wgsl, sky_wgsl, terrain_wgsl,
+    ray_mask_wgsl, shadow_wgsl, sky_wgsl, terrain_wgsl,
 };
 use crate::types::{
     AtlasUpload, ChunkMeshUpload, Frustum, GizmoVertex, MeshKind, PlayerSkinUpload,
@@ -72,6 +73,10 @@ pub struct HeadlessGpuContext {
 
 impl HeadlessGpuContext {
     pub fn new() -> Result<Self> {
+        Self::for_mode(RenderMode::Raster)
+    }
+
+    pub fn for_mode(mode: RenderMode) -> Result<Self> {
         let default_backends = if cfg!(target_os = "windows") {
             wgpu::Backends::DX12 | wgpu::Backends::VULKAN
         } else {
@@ -83,56 +88,51 @@ impl HeadlessGpuContext {
             ..Default::default()
         });
 
-        let (instance, adapter) =
-            if cfg!(target_os = "windows") && std::env::var_os("WGPU_BACKEND").is_none() {
-                let dx12_inst = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                    backends: wgpu::Backends::DX12,
-                    ..Default::default()
-                });
-                if let Some(a) = block_on(dx12_inst.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
-                })) {
-                    (dx12_inst, a)
+        let ray_adapter = (mode == RenderMode::RayTracing)
+            .then(|| ray_tracing::preferred_adapter(&instance.enumerate_adapters(backends), None))
+            .flatten();
+        let request_adapter = |instance: &wgpu::Instance, fallback| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: if fallback {
+                    wgpu::PowerPreference::LowPower
                 } else {
-                    let a = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::HighPerformance,
-                        compatible_surface: None,
-                        force_fallback_adapter: false,
-                    }))
-                    .or_else(|| {
-                        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                            power_preference: wgpu::PowerPreference::LowPower,
-                            compatible_surface: None,
-                            force_fallback_adapter: true,
-                        }))
-                    })
-                    .context("No compatible wgpu adapter found for headless rendering")?;
-                    (instance, a)
-                }
-            } else {
-                let a = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
-                }))
-                .or_else(|| {
-                    block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::LowPower,
-                        compatible_surface: None,
-                        force_fallback_adapter: true,
-                    }))
-                })
+                    wgpu::PowerPreference::HighPerformance
+                },
+                compatible_surface: None,
+                force_fallback_adapter: fallback,
+            }))
+        };
+        let dx12 = if ray_adapter.is_none()
+            && cfg!(target_os = "windows")
+            && std::env::var_os("WGPU_BACKEND").is_none()
+        {
+            let dx12_instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::DX12,
+                ..Default::default()
+            });
+            request_adapter(&dx12_instance, false).map(|adapter| (dx12_instance, adapter))
+        } else {
+            None
+        };
+        let (instance, adapter) = if let Some(pair) = dx12 {
+            pair
+        } else {
+            let adapter = ray_adapter
+                .or_else(|| request_adapter(&instance, false))
+                .or_else(|| request_adapter(&instance, true))
                 .context("No compatible wgpu adapter found for headless rendering")?;
-                (instance, a)
-            };
+            (instance, adapter)
+        };
 
         let adapter_info = adapter.get_info();
         let (device, queue) = block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("stage_headless_device"),
-                required_features: wgpu::Features::empty(),
+                required_features: if mode == RenderMode::RayTracing {
+                    adapter.features() & ray_tracing::FEATURES
+                } else {
+                    wgpu::Features::empty()
+                },
                 required_limits: wgpu::Limits::downlevel_defaults()
                     .using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::Performance,
@@ -180,6 +180,7 @@ struct RenderTargets {
     _depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
     scene_depth_bg: wgpu::BindGroup,
+    ray_mask: Option<RayMaskTargets>,
     _bloom_a_tex: wgpu::Texture,
     bloom_a_view: wgpu::TextureView,
     _bloom_b_tex: wgpu::Texture,
@@ -390,6 +391,53 @@ pub fn compute_world_snapped_cascade_vp(
 
 /// Core Stage wgpu 24 renderer supporting both live interactive `egui_wgpu` viewport callbacks
 /// and high-precision offscreen `Rgba16Float` HDR rendering for video export.
+struct ScenePipelines {
+    opaque: wgpu::RenderPipeline,
+    cutout: wgpu::RenderPipeline,
+    translucent: wgpu::RenderPipeline,
+    entity: wgpu::RenderPipeline,
+}
+
+struct RayRenderer {
+    frame_layout: wgpu::BindGroupLayout,
+    pipelines: ScenePipelines,
+    depth_opaque: wgpu::RenderPipeline,
+    depth_cutout: wgpu::RenderPipeline,
+    trace: wgpu::ComputePipeline,
+    trace_layout: wgpu::BindGroupLayout,
+    scene: Option<RayScene>,
+}
+
+struct RayMaskTargets {
+    view: wgpu::TextureView,
+    frame: wgpu::BindGroup,
+}
+
+fn draw_solid_chunks(
+    pass: &mut wgpu::RenderPass<'_>,
+    arena: &ChunkGpuArena,
+    cutout: bool,
+    max_distance_squared: f32,
+) {
+    for &(distance_squared, draw_ref) in arena.opaque_draw_list() {
+        if distance_squared > max_distance_squared {
+            break;
+        }
+        let mesh = arena.get_entry(draw_ref).and_then(|chunk| {
+            if cutout {
+                chunk.cutout.as_ref()
+            } else {
+                chunk.opaque.as_ref()
+            }
+        });
+        if let Some(mesh) = mesh {
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+    }
+}
+
 pub struct StageRenderer {
     sdr_surface_format: wgpu::TextureFormat,
     arena: ChunkGpuArena,
@@ -404,8 +452,8 @@ pub struct StageRenderer {
 
     _shadow_tex: wgpu::Texture,
     shadow_layer_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT],
-    _shadow_array_view: wgpu::TextureView,
-    _shadow_sampler: wgpu::Sampler,
+    shadow_array_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
     atlas_sampler: wgpu::Sampler,
     skin_sampler: wgpu::Sampler,
@@ -420,11 +468,11 @@ pub struct StageRenderer {
     shadow_opaque_pipeline: wgpu::RenderPipeline,
     shadow_cutout_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
-    terrain_opaque_pipeline: wgpu::RenderPipeline,
-    terrain_cutout_pipeline: wgpu::RenderPipeline,
-    terrain_translucent_pipeline: wgpu::RenderPipeline,
+    raster_pipelines: ScenePipelines,
+    ray_renderer: Option<RayRenderer>,
+    ray_active: bool,
+    ray_build_pending: bool,
     scene_depth_bgl: wgpu::BindGroupLayout,
-    entity_pipeline: wgpu::RenderPipeline,
     gizmo_pipeline: wgpu::RenderPipeline,
 
     bloom_bright_pipeline: wgpu::RenderPipeline,
@@ -558,9 +606,7 @@ impl StageRenderer {
             ..Default::default()
         });
 
-        let frame_shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("stage_frame_shadow_bgl"),
-            entries: &[
+        let frame_entries = [
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -587,7 +633,10 @@ impl StageRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
-            ],
+        ];
+        let frame_shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("stage_frame_shadow_bgl"),
+            entries: &frame_entries,
         });
 
         let shadow_pass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -758,14 +807,6 @@ impl StageRenderer {
             label: Some("stage_sky_wgsl"),
             source: wgpu::ShaderSource::Wgsl(sky_wgsl().into()),
         });
-        let terrain_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("stage_terrain_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(terrain_wgsl().into()),
-        });
-        let entity_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("stage_entity_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(entity_wgsl().into()),
-        });
         let gizmo_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("stage_gizmo_wgsl"),
             source: wgpu::ShaderSource::Wgsl(gizmo_wgsl().into()),
@@ -889,24 +930,60 @@ impl StageRenderer {
             cache: None,
         });
 
-        let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stage_terrain_pl"),
-            bind_group_layouts: &[&frame_shadow_bgl, &atlas_bgl],
-            push_constant_ranges: &[],
+        let scene_depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("stage_scene_depth_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
         });
+        let terrain_vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("stage_terrain_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(terrain_wgsl(false).into()),
+        });
+        let entity_vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("stage_entity_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(entity_wgsl(false).into()),
+        });
+        let create_scene_pipelines = |frame_layout: &wgpu::BindGroupLayout, ray_tracing: bool| {
+            let terrain_ray = ray_tracing.then(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("stage_ray_terrain_wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(terrain_wgsl(true).into()),
+                })
+            });
+            let entity_ray = ray_tracing.then(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("stage_ray_entity_wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(entity_wgsl(true).into()),
+                })
+            });
+            let terrain_mod = terrain_ray.as_ref().unwrap_or(&terrain_vertex);
+            let entity_mod = entity_ray.as_ref().unwrap_or(&entity_vertex);
 
-        let terrain_opaque_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("stage_terrain_pl"),
+                bind_group_layouts: &[frame_layout, &atlas_bgl],
+                push_constant_ranges: &[],
+            });
+
+            let opaque = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("stage_terrain_opaque"),
                 layout: Some(&terrain_layout),
                 vertex: wgpu::VertexState {
-                    module: &terrain_mod,
+                    module: &terrain_vertex,
                     entry_point: Some("vs_terrain"),
                     buffers: &[TerrainVertex::buffer_layout()],
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &terrain_mod,
+                    module: terrain_mod,
                     entry_point: Some("fs_opaque"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::Rgba16Float,
@@ -933,18 +1010,17 @@ impl StageRenderer {
                 cache: None,
             });
 
-        let terrain_cutout_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let cutout = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("stage_terrain_cutout"),
                 layout: Some(&terrain_layout),
                 vertex: wgpu::VertexState {
-                    module: &terrain_mod,
+                    module: &terrain_vertex,
                     entry_point: Some("vs_terrain"),
                     buffers: &[TerrainVertex::buffer_layout()],
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &terrain_mod,
+                    module: terrain_mod,
                     entry_point: Some("fs_cutout"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::Rgba16Float,
@@ -971,37 +1047,24 @@ impl StageRenderer {
                 cache: None,
             });
 
-        let scene_depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("stage_scene_depth_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
-        });
-        let translucent_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stage_translucent_pl"),
-            bind_group_layouts: &[&frame_shadow_bgl, &atlas_bgl, &scene_depth_bgl],
-            push_constant_ranges: &[],
-        });
+            let translucent_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("stage_translucent_pl"),
+                    bind_group_layouts: &[frame_layout, &atlas_bgl, &scene_depth_bgl],
+                    push_constant_ranges: &[],
+                });
 
-        let terrain_translucent_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let translucent = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("stage_terrain_translucent"),
                 layout: Some(&translucent_layout),
                 vertex: wgpu::VertexState {
-                    module: &terrain_mod,
+                    module: &terrain_vertex,
                     entry_point: Some("vs_terrain"),
                     buffers: &[TerrainVertex::buffer_layout()],
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &terrain_mod,
+                    module: terrain_mod,
                     entry_point: Some("fs_translucent"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::Rgba16Float,
@@ -1028,48 +1091,148 @@ impl StageRenderer {
                 cache: None,
             });
 
-        // 64x64 Skinned Entity pipeline (group 0 = frame+CSM, group 1 = player skin array)
-        let entity_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stage_entity_pl"),
-            bind_group_layouts: &[&frame_shadow_bgl, &skin_bgl],
-            push_constant_ranges: &[],
-        });
-        let entity_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("stage_entity_pipeline"),
-            layout: Some(&entity_layout),
-            vertex: wgpu::VertexState {
-                module: &entity_mod,
-                entry_point: Some("vs_entity"),
-                buffers: &[EntityVertex::buffer_layout()],
+            // 64x64 Skinned Entity pipeline (group 0 = frame+CSM, group 1 = player skin array)
+            let entity_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("stage_entity_pl"),
+                bind_group_layouts: &[frame_layout, &skin_bgl],
+                push_constant_ranges: &[],
+            });
+            let entity = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("stage_entity_pipeline"),
+                layout: Some(&entity_layout),
+                vertex: wgpu::VertexState {
+                    module: &entity_vertex,
+                    entry_point: Some("vs_entity"),
+                    buffers: &[EntityVertex::buffer_layout()],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: entity_mod,
+                    entry_point: Some("fs_entity"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None, // Overlay layers visible from slight angles cleanly
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Greater,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
+
+            ScenePipelines {
+                opaque,
+                cutout,
+                translucent,
+                entity,
+            }
+        };
+        let raster_pipelines = create_scene_pipelines(&frame_shadow_bgl, false);
+        let ray_renderer = if ray_tracing::supported(device.features()) {
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("stage_ray_frame_bgl"),
+                entries: &[
+                    frame_entries[0],
+                    frame_entries[1],
+                    frame_entries[2],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let pipelines = create_scene_pipelines(&frame_layout, true);
+            let depth_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("stage_ray_depth_layout"),
+                bind_group_layouts: &[&frame_shadow_bgl, &atlas_bgl],
+                push_constant_ranges: &[],
+            });
+            let depth_pipeline = |cutout: bool| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("stage_ray_depth"),
+                    layout: Some(&depth_layout),
+                    vertex: wgpu::VertexState {
+                        module: &terrain_vertex,
+                        entry_point: Some("vs_terrain"),
+                        buffers: &[TerrainVertex::buffer_layout()],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: cutout.then_some(wgpu::FragmentState {
+                        module: &terrain_vertex,
+                        entry_point: Some("fs_depth_cutout"),
+                        targets: &[],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode: if cutout { None } else { Some(wgpu::Face::Back) },
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: true,
+                        depth_compare: wgpu::CompareFunction::Greater,
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview: None,
+                    cache: None,
+                })
+            };
+            let trace_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("stage_ray_mask_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(ray_mask_wgsl().into()),
+            });
+            let trace = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("stage_trace_lighting"),
+                layout: None,
+                module: &trace_mod,
+                entry_point: Some("trace_lighting"),
                 compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &entity_mod,
-                entry_point: Some("fs_entity"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None, // Overlay layers visible from slight angles cleanly
-                front_face: wgpu::FrontFace::Ccw,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Greater,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
+                cache: None,
+            });
+            let trace_layout = trace.get_bind_group_layout(0);
+            let depth_opaque = depth_pipeline(false);
+            let depth_cutout = depth_pipeline(true);
+            let renderer = RayRenderer {
+                frame_layout,
+                pipelines,
+                depth_opaque,
+                depth_cutout,
+                trace,
+                trace_layout,
+                scene: None,
+            };
+            if let Some(error) = block_on(device.pop_error_scope()) {
+                tracing::warn!(%error, "Hardware ray tracing pipeline unavailable");
+                None
+            } else {
+                Some(renderer)
+            }
+        } else {
+            None
+        };
 
         let gizmo_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("stage_gizmo_pipeline"),
@@ -1190,8 +1353,8 @@ impl StageRenderer {
             blur_v_buf,
             _shadow_tex: shadow_tex,
             shadow_layer_views,
-            _shadow_array_view: shadow_array_view,
-            _shadow_sampler: shadow_sampler,
+            shadow_array_view,
+            shadow_sampler,
             linear_sampler,
             atlas_sampler,
             skin_sampler,
@@ -1204,11 +1367,11 @@ impl StageRenderer {
             shadow_opaque_pipeline,
             shadow_cutout_pipeline,
             sky_pipeline,
-            terrain_opaque_pipeline,
-            terrain_cutout_pipeline,
-            terrain_translucent_pipeline,
+            raster_pipelines,
+            ray_renderer,
+            ray_active: false,
+            ray_build_pending: false,
             scene_depth_bgl,
-            entity_pipeline,
             gizmo_pipeline,
             bloom_bright_pipeline,
             bloom_blur_pipeline,
@@ -1549,6 +1712,22 @@ impl StageRenderer {
 
     pub fn clear_chunks(&mut self) {
         self.arena.clear();
+        if let Some(renderer) = &mut self.ray_renderer {
+            renderer.scene = None;
+        }
+    }
+
+    pub fn supports_ray_tracing(&self) -> bool {
+        self.ray_renderer.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ray_tracing_active(&self) -> bool {
+        self.ray_active
+    }
+
+    pub fn ray_build_pending(&self) -> bool {
+        self.ray_build_pending
     }
 
     pub fn set_vram_budget_mb(&mut self, mb: u32) {
@@ -1637,6 +1816,38 @@ impl StageRenderer {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(&depth_view),
             }],
+        });
+        let ray_mask = self.ray_renderer.as_ref().map(|renderer| {
+            let (_, view) = make_tex(
+                "stage_ray_mask",
+                w.div_ceil(2),
+                h.div_ceil(2),
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::STORAGE_BINDING,
+            );
+            let frame = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("stage_ray_frame"),
+                layout: &renderer.frame_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.frame_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.shadow_array_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                ],
+            });
+            RayMaskTargets { view, frame }
         });
 
         let bw = (w / 2).max(8);
@@ -1733,6 +1944,7 @@ impl StageRenderer {
             _depth_tex: depth_tex,
             depth_view,
             scene_depth_bg,
+            ray_mask,
             _bloom_a_tex: bloom_a_tex,
             bloom_a_view,
             _bloom_b_tex: bloom_b_tex,
@@ -1802,8 +2014,28 @@ impl StageRenderer {
         height: u32,
         frame: &RenderFrameParams,
         fxaa_convert_to_linear: bool,
+        interactive: bool,
     ) {
         self.ensure_targets(device, width, height);
+        self.ray_active = false;
+        self.ray_build_pending = false;
+        if let Some(renderer) = &mut self.ray_renderer {
+            if frame.look.renderer == RenderMode::RayTracing {
+                let scene = renderer.scene.get_or_insert_with(|| RayScene::new(device));
+                let (ready, pending) = scene.prepare(
+                    device,
+                    encoder,
+                    &self.arena,
+                    frame.camera.position,
+                    frame.render_distance_chunks,
+                    interactive,
+                );
+                self.ray_build_pending = pending;
+                self.ray_active = ready;
+            } else {
+                renderer.scene = None;
+            }
+        }
         let w = self.targets.as_ref().unwrap().width;
         let h = self.targets.as_ref().unwrap().height;
 
@@ -2056,6 +2288,68 @@ impl StageRenderer {
             frame.render_distance_chunks,
         );
 
+        let (pipelines, scene_bg) = if self.ray_active
+            && let Some(renderer) = &self.ray_renderer
+            && let Some(scene) = &renderer.scene
+            && let Some(mask) = &targets.ray_mask
+        {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("stage_ray_depth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &self.frame_shadow_bg, &[]);
+                pass.set_bind_group(1, &self.atlas_gpu.bind_group, &[]);
+                // Include the full screen-space receiver radius, including diagonal chunks.
+                let receiver_distance_squared = 220.0_f32.powi(2);
+                pass.set_pipeline(&renderer.depth_opaque);
+                draw_solid_chunks(&mut pass, &self.arena, false, receiver_distance_squared);
+                pass.set_pipeline(&renderer.depth_cutout);
+                draw_solid_chunks(&mut pass, &self.arena, true, receiver_distance_squared);
+            }
+            let trace_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("stage_trace_lighting_bg"),
+                layout: &renderer.trace_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.frame_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&targets.depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: scene.binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&mask.view),
+                    },
+                ],
+            });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("stage_trace_lighting"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&renderer.trace);
+            pass.set_bind_group(0, &trace_bg, &[]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            (&renderer.pipelines, &mask.frame)
+        } else {
+            (&self.raster_pipelines, &self.frame_shadow_bg)
+        };
+
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stage_hdr_scene_pass"),
@@ -2082,37 +2376,21 @@ impl StageRenderer {
             rpass.set_bind_group(0, &self.frame_shadow_bg, &[]);
             rpass.draw(0..3, 0..1);
 
-            rpass.set_pipeline(&self.terrain_opaque_pipeline);
-            rpass.set_bind_group(0, &self.frame_shadow_bg, &[]);
+            rpass.set_pipeline(&pipelines.opaque);
+            rpass.set_bind_group(0, scene_bg, &[]);
             rpass.set_bind_group(1, &self.atlas_gpu.bind_group, &[]);
-            for &(_, draw_ref) in self.arena.opaque_draw_list() {
-                if let Some(chunk) = self.arena.get_entry(draw_ref)
-                    && let Some(op) = &chunk.opaque
-                {
-                    rpass.set_vertex_buffer(0, op.vertex_buffer.slice(..));
-                    rpass.set_index_buffer(op.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..op.index_count, 0, 0..1);
-                }
-            }
+            draw_solid_chunks(&mut rpass, &self.arena, false, f32::INFINITY);
 
-            rpass.set_pipeline(&self.terrain_cutout_pipeline);
-            rpass.set_bind_group(0, &self.frame_shadow_bg, &[]);
+            rpass.set_pipeline(&pipelines.cutout);
+            rpass.set_bind_group(0, scene_bg, &[]);
             rpass.set_bind_group(1, &self.atlas_gpu.bind_group, &[]);
-            for &(_, draw_ref) in self.arena.opaque_draw_list() {
-                if let Some(chunk) = self.arena.get_entry(draw_ref)
-                    && let Some(cut) = &chunk.cutout
-                {
-                    rpass.set_vertex_buffer(0, cut.vertex_buffer.slice(..));
-                    rpass.set_index_buffer(cut.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..cut.index_count, 0, 0..1);
-                }
-            }
+            draw_solid_chunks(&mut rpass, &self.arena, true, f32::INFINITY);
 
             if self.entity_index_count > 0
                 && let (Some(vb), Some(ib)) = (&self.entity_vb, &self.entity_ib)
             {
-                rpass.set_pipeline(&self.entity_pipeline);
-                rpass.set_bind_group(0, &self.frame_shadow_bg, &[]);
+                rpass.set_pipeline(&pipelines.entity);
+                rpass.set_bind_group(0, scene_bg, &[]);
                 rpass.set_bind_group(1, &self.skin_gpu.bind_group, &[]);
                 rpass.set_vertex_buffer(0, vb.slice(..));
                 rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -2138,8 +2416,8 @@ impl StageRenderer {
                 }),
                 ..Default::default()
             });
-            rpass.set_pipeline(&self.terrain_translucent_pipeline);
-            rpass.set_bind_group(0, &self.frame_shadow_bg, &[]);
+            rpass.set_pipeline(&pipelines.translucent);
+            rpass.set_bind_group(0, scene_bg, &[]);
             rpass.set_bind_group(1, &self.atlas_gpu.bind_group, &[]);
             rpass.set_bind_group(2, &targets.scene_depth_bg, &[]);
             for &(_, draw_ref) in self.arena.translucent_draw_list() {
@@ -2263,7 +2541,16 @@ impl StageRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("stage_offscreen_hdr_enc"),
         });
-        self.prepare_hdr_and_bloom(device, queue, &mut encoder, width, height, frame, false);
+        self.prepare_hdr_and_bloom(
+            device,
+            queue,
+            &mut encoder,
+            width,
+            height,
+            frame,
+            false,
+            false,
+        );
 
         let targets = self.targets.as_ref().unwrap();
         {
@@ -2300,7 +2587,16 @@ impl StageRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("stage_offscreen_sdr_enc"),
         });
-        self.prepare_hdr_and_bloom(device, queue, &mut encoder, width, height, frame, false);
+        self.prepare_hdr_and_bloom(
+            device,
+            queue,
+            &mut encoder,
+            width,
+            height,
+            frame,
+            false,
+            false,
+        );
 
         let targets = self.targets.as_ref().unwrap();
         {
@@ -2360,6 +2656,7 @@ impl egui_wgpu::CallbackTrait for StageViewportCallback {
             h,
             &self.frame,
             fxaa_to_linear,
+            true,
         );
         Vec::new()
     }

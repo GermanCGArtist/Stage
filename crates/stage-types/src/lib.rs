@@ -1190,12 +1190,18 @@ pub enum SceneLight {
 
 impl SceneLight {
     pub const ALL: [(Self, &'static str); 12] = [
-        (Self::Torch, "Torches"), (Self::SoulTorch, "Soul torches"),
-        (Self::Lantern, "Lanterns"), (Self::SoulLantern, "Soul lanterns"),
-        (Self::SeaLantern, "Sea lanterns"), (Self::Glowstone, "Glowstone"),
-        (Self::RedstoneLamp, "Redstone lamps"), (Self::Froglight, "Froglights"),
-        (Self::Shroomlight, "Shroomlights"), (Self::EndRod, "End rods"),
-        (Self::Fire, "Fire and lava"), (Self::Other, "Other block lights"),
+        (Self::Torch, "Torches"),
+        (Self::SoulTorch, "Soul torches"),
+        (Self::Lantern, "Lanterns"),
+        (Self::SoulLantern, "Soul lanterns"),
+        (Self::SeaLantern, "Sea lanterns"),
+        (Self::Glowstone, "Glowstone"),
+        (Self::RedstoneLamp, "Redstone lamps"),
+        (Self::Froglight, "Froglights"),
+        (Self::Shroomlight, "Shroomlights"),
+        (Self::EndRod, "End rods"),
+        (Self::Fire, "Fire and lava"),
+        (Self::Other, "Other lights"),
     ];
 }
 
@@ -1213,6 +1219,8 @@ impl Default for SceneLightMix {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookSettings {
+    #[serde(default)]
+    pub renderer: RenderMode,
     #[serde(default)]
     pub lights: SceneLightMix,
     #[serde(default)]
@@ -1244,6 +1252,13 @@ pub struct LookSettings {
     pub weather_rain: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RenderMode {
+    #[default]
+    Raster,
+    RayTracing,
+}
+
 impl LookSettings {
     pub fn clock_source(&self) -> ClockSource {
         self.clock.unwrap_or(if self.override_time_of_day { ClockSource::Manual } else { ClockSource::Replay })
@@ -1254,6 +1269,7 @@ impl LookSettings {
             LookPresetKind::CinematicVibrant => Self {
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
+                renderer: RenderMode::default(),
                 clock: None,
                 custom_sun: false,
                 lens: LensEffects::default(),
@@ -1280,6 +1296,7 @@ impl LookSettings {
             LookPresetKind::GoldenHourHdr => Self {
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
+                renderer: RenderMode::default(),
                 clock: None,
                 custom_sun: false,
                 lens: LensEffects::default(),
@@ -1306,6 +1323,7 @@ impl LookSettings {
             LookPresetKind::NoonArchitect => Self {
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
+                renderer: RenderMode::default(),
                 clock: None,
                 custom_sun: false,
                 lens: LensEffects::default(),
@@ -1330,6 +1348,7 @@ impl LookSettings {
                 weather_rain: 0.0,
             },
             LookPresetKind::MoodyOvercast => Self {
+                renderer: RenderMode::default(),
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
                 clock: None,
@@ -1356,6 +1375,7 @@ impl LookSettings {
                 weather_rain: 0.35,
             },
             LookPresetKind::NeonNight | LookPresetKind::Custom => Self {
+                renderer: RenderMode::default(),
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
                 clock: None,
@@ -1923,13 +1943,20 @@ mod tests {
 
     #[test]
     fn project_json_roundtrip() {
-        let proj = StageProject::demo_citadel();
+        let mut proj = StageProject::demo_citadel();
+        proj.look.renderer = RenderMode::RayTracing;
         let json = serde_json::to_string(&proj).expect("serialize");
         let parsed: StageProject = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed.name, proj.name);
         assert_eq!(parsed.clips.len(), 4);
         assert_eq!(parsed.camera_tracks.len(), 3);
         assert_eq!(parsed.resource_packs.len(), 4);
+        assert_eq!(parsed.look.renderer, RenderMode::RayTracing);
+
+        let mut older: serde_json::Value = serde_json::from_str(&json).unwrap();
+        older["look"].as_object_mut().unwrap().remove("renderer");
+        let older: StageProject = serde_json::from_value(older).unwrap();
+        assert_eq!(older.look.renderer, RenderMode::Raster);
 
         let tmp = std::env::temp_dir().join("stage_test_roundtrip.stage.json");
         proj.save_to_file(&tmp).expect("save_to_file");

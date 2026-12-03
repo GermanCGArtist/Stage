@@ -11,12 +11,18 @@ use crate::types::{ChunkMeshUpload, Frustum, MeshBufferData, MeshKind, RendererS
 pub struct GpuMeshSlice {
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
+    pub vertex_count: u32,
     pub index_count: u32,
     pub bytes: u64,
 }
 
 impl GpuMeshSlice {
-    fn from_data(device: &wgpu::Device, label: &str, data: &MeshBufferData) -> Option<Self> {
+    fn from_data(
+        device: &wgpu::Device,
+        label: &str,
+        data: &MeshBufferData,
+        ray_input: wgpu::BufferUsages,
+    ) -> Option<Self> {
         if data.is_empty() {
             return None;
         }
@@ -26,17 +32,18 @@ impl GpuMeshSlice {
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{label}_vb")),
             contents: v_bytes,
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | ray_input,
         });
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{label}_ib")),
             contents: i_bytes,
-            usage: wgpu::BufferUsages::INDEX,
+            usage: wgpu::BufferUsages::INDEX | ray_input,
         });
 
         Some(Self {
             vertex_buffer,
             index_buffer,
+            vertex_count: data.vertices.len() as u32,
             index_count: data.indices.len() as u32,
             bytes: (v_bytes.len() + i_bytes.len()) as u64,
         })
@@ -158,6 +165,21 @@ impl ChunkGpuArena {
         &self.shadow_scratch
     }
 
+    pub(crate) fn chunks(&self) -> impl Iterator<Item = &GpuChunkEntry> {
+        self.full_chunks.values().chain(
+            self.lod_chunks
+                .iter()
+                .filter(|(key, _)| !self.full_chunks.contains_key(*key))
+                .map(|(_, entry)| entry),
+        )
+    }
+
+    pub(crate) fn chunk_at(&self, key: (i32, i32)) -> Option<&GpuChunkEntry> {
+        self.full_chunks
+            .get(&key)
+            .or_else(|| self.lod_chunks.get(&key))
+    }
+
     /// Uploads (or replaces) a chunk mesh into the GPU arena and evicts distant chunks if over VRAM budget.
     pub fn upload_chunk(
         &mut self,
@@ -171,10 +193,17 @@ impl ChunkGpuArena {
             MeshKind::Lod(lvl) => format!("lod{lvl}_{}_{}", upload.cx, upload.cz),
         };
 
-        let opaque = GpuMeshSlice::from_data(device, &format!("{tag}_op"), &upload.opaque);
-        let cutout = GpuMeshSlice::from_data(device, &format!("{tag}_cut"), &upload.cutout);
+        let empty = wgpu::BufferUsages::empty();
+        let ray_input = if crate::ray_tracing::supported(device.features()) {
+            wgpu::BufferUsages::BLAS_INPUT
+        } else {
+            empty
+        };
+        let opaque =
+            GpuMeshSlice::from_data(device, &format!("{tag}_op"), &upload.opaque, ray_input);
+        let cutout = GpuMeshSlice::from_data(device, &format!("{tag}_cut"), &upload.cutout, empty);
         let translucent =
-            GpuMeshSlice::from_data(device, &format!("{tag}_tr"), &upload.translucent);
+            GpuMeshSlice::from_data(device, &format!("{tag}_tr"), &upload.translucent, empty);
 
         let total_bytes = opaque.as_ref().map_or(0, |s| s.bytes)
             + cutout.as_ref().map_or(0, |s| s.bytes)

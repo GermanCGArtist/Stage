@@ -1250,6 +1250,9 @@ impl eframe::App for StageApp {
                         &mut self.inspector_tab,
                         self.selected_camera_idx,
                         &mut self.selected_keyframe_idx,
+                        self.session
+                            .as_ref()
+                            .is_some_and(|session| session.renderer.lock().supports_ray_tracing()),
                     );
                     for act in insp_acts {
                         match act {
@@ -1369,7 +1372,11 @@ impl eframe::App for StageApp {
             }
         }
 
-        if self.session.as_ref().is_some_and(SessionEngine::is_streaming) {
+        if self.session.as_ref().is_some_and(|session| {
+            session.is_streaming()
+                || self.project.look.renderer == stage_types::RenderMode::RayTracing
+                    && session.renderer.lock().ray_build_pending()
+        }) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
 
@@ -1398,11 +1405,28 @@ fn main() -> eframe::Result<()> {
 
     let cli = parse_cli_args();
     let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
-    if cfg!(target_os = "windows")
-        && std::env::var_os("WGPU_BACKEND").is_none()
-        && let egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup
-    {
-        setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    if let egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
+        let base_descriptor = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut desc = base_descriptor(adapter);
+            desc.required_features |= adapter.features() & stage_render::ray_tracing::FEATURES;
+            desc
+        });
+        if cfg!(target_os = "windows") && std::env::var_os("WGPU_BACKEND").is_none() {
+            setup.instance_descriptor.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
+            setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+                stage_render::ray_tracing::preferred_adapter(adapters, surface)
+                    .or_else(|| {
+                        adapters
+                            .iter()
+                            .find(|adapter| {
+                                surface.is_none_or(|surface| adapter.is_surface_supported(surface))
+                            })
+                            .cloned()
+                    })
+                    .ok_or_else(|| "No adapter supports the Stage viewport".to_owned())
+            }));
+        }
     }
 
     let options = eframe::NativeOptions {

@@ -26,6 +26,8 @@ In **Look/HDR**, select **Vibrant Visuals** or **Vanilla**. Choose **Manual cloc
 
 Open **Block lights** in **Look/HDR** to adjust torch, lantern, sea lantern, and other block light levels independently. **Full-detail distance** in **World** sets the radius in chunks before Stage switches to lower-detail meshes.
 
+Select **Look/HDR → Renderer → Ray tracing** on a GPU backend with hardware ray queries. Stage rasterizes the replay materials and traces nearby opaque terrain for additional sunlight shadows and contact shading. The preview and SDR/HDR exports use the same renderer choice and block light levels. **Raster** is the default and is used automatically on unsupported devices.
+
 Vibrant Visuals includes adjustable bloom, directional light streaks, lens flares, vignette, and chromatic fringing. Use **Visibility** to hide players, mobs, or items and vehicles. Both the look and visibility apply to the viewport and video exports.
 
 ## Update Stage

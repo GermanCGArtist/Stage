@@ -375,7 +375,41 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4<f32> {{
     )
 }
 
-pub fn terrain_wgsl() -> String {
+fn scene_lighting_wgsl(ray_tracing: bool) -> &'static str {
+    if ray_tracing {
+        r#"
+@group(0) @binding(3) var ray_mask: texture_2d<f32>;
+
+fn ray_visibility(clip: vec4<f32>) -> vec2<f32> {
+    let traced = textureLoad(ray_mask, vec2<i32>(clip.xy) / 2, 0);
+    // At depth discontinuities the half-resolution sample might belong to a
+    // different surface. Weight its contribution by the receiver depth.
+    let error = abs(traced.z - clip.z);
+    let tolerance = max(0.000002, clip.z * 0.045);
+    let weight = traced.w * (1.0 - smoothstep(tolerance * 0.35, tolerance, error));
+    return mix(vec2<f32>(1.0), traced.xy, weight);
+}
+fn scene_shadow(pos: vec3<f32>, normal: vec3<f32>, direction: vec3<f32>, clip: vec4<f32>) -> f32 {
+    return min(sample_csm_shadow(pos, normal, direction), ray_visibility(clip).x);
+}
+fn contact_light(clip: vec4<f32>) -> f32 { return ray_visibility(clip).y; }
+"#
+    } else {
+        r#"
+fn scene_shadow(pos: vec3<f32>, normal: vec3<f32>, direction: vec3<f32>, clip: vec4<f32>) -> f32 {
+    return sample_csm_shadow(pos, normal, direction);
+}
+fn contact_light(clip: vec4<f32>) -> f32 { return 1.0; }
+"#
+    }
+}
+
+pub fn ray_mask_wgsl() -> String {
+    format!("{FRAME_UNIFORMS_WGSL}{}", include_str!("ray_lighting.wgsl"))
+}
+
+pub fn terrain_wgsl(ray_tracing: bool) -> String {
+    let scene_lighting = scene_lighting_wgsl(ray_tracing);
     format!(
         r#"{FRAME_UNIFORMS_WGSL}
 
@@ -389,6 +423,7 @@ pub fn terrain_wgsl() -> String {
 @group(1) @binding(3) var atlas_specular: texture_2d<f32>;
 
 {CSM_SAMPLER_WGSL}
+{scene_lighting}
 {VANILLA_WGSL}
 
 @group(2) @binding(0) var scene_depth: texture_depth_2d;
@@ -549,7 +584,7 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
     let n = normalize(in.normal);
     if (frame.lens_style.z > 0.5) {{
         let light = vanilla_light(n, in.ao_sky_block_emissive.y, in.ao_sky_block_emissive.z);
-        let ao = mix(0.55, 1.0, in.ao_sky_block_emissive.x);
+        let ao = mix(0.55, 1.0, in.ao_sky_block_emissive.x) * contact_light(in.clip_pos);
         let color = base_albedo * max(light * ao, in.ao_sky_block_emissive.w);
         return vec4<f32>(vanilla_fog(color, in.world_pos), 1.0);
     }}
@@ -559,12 +594,12 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
     let rain = clamp(frame.sky_zenith_rain.w, 0.0, 1.0);
 
     let ao = mix(0.24, 1.0, in.ao_sky_block_emissive.x);
+    let contact = contact_light(in.clip_pos);
     let sky_light = in.ao_sky_block_emissive.y;
     let block_light = in.ao_sky_block_emissive.z;
     let emissive = in.ao_sky_block_emissive.w;
 
-    // Blended cascaded sun shadows
-    let shadow = sample_csm_shadow(in.world_pos, n, sun_dir);
+    let shadow = scene_shadow(in.world_pos, n, sun_dir, in.clip_pos);
     let ndl = max(dot(n, sun_dir), 0.0);
     let direct_sun = frame.sun_color_intensity.rgb * frame.sun_color_intensity.w * ndl * shadow * sun_vis * (1.0 - rain * 0.60);
 
@@ -604,7 +639,7 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
     let texel_glow = smoothstep(0.16, 0.7, max(base_albedo.r, max(base_albedo.g, base_albedo.b)));
     let emissive_hdr = base_albedo * (emissive * 3.8) + local_tint * (texel_glow * emissive * 0.55);
 
-    var lit = base_albedo * (direct_sun + hemi_ambient + warm_block_light)
+    var lit = base_albedo * (direct_sun + hemi_ambient * contact + warm_block_light)
             + sss
             + frame.sun_color_intensity.rgb * spec
             + emissive_hdr;
@@ -621,6 +656,14 @@ fn fs_opaque(in: TerrainVsOut) -> @location(0) vec4<f32> {{
 @fragment
 fn fs_cutout(in: TerrainVsOut) -> @location(0) vec4<f32> {{
     return shade_solid(in, true);
+}}
+
+@fragment
+fn fs_depth_cutout(in: TerrainVsOut) {{
+    let uvg = compute_atlas_uv_and_grad(in.uv_tile);
+    if textureSampleGrad(atlas_albedo, atlas_sampler, uvg.uv, uvg.dx, uvg.dy).a < 0.48 {{
+        discard;
+    }}
 }}
 
 // Filter each wave by its screen footprint so fine ripples fade before they alias.
@@ -722,7 +765,8 @@ fn fs_translucent(in: TerrainVsOut) -> @location(0) vec4<f32> {{
     )
 }
 
-pub fn entity_wgsl() -> String {
+pub fn entity_wgsl(ray_tracing: bool) -> String {
+    let scene_lighting = scene_lighting_wgsl(ray_tracing);
     format!(
         r#"{FRAME_UNIFORMS_WGSL}
 
@@ -734,6 +778,7 @@ pub fn entity_wgsl() -> String {
 @group(1) @binding(1) var skin_sampler: sampler;
 
 {CSM_SAMPLER_WGSL}
+{scene_lighting}
 {VANILLA_WGSL}
 
 struct EntityVsIn {{
@@ -784,7 +829,7 @@ fn fs_entity(in: EntityVsOut) -> @location(0) vec4<f32> {{
     }}
     let sun_dir = normalize(frame.sun_dir_tod.xyz);
     let sun_vis = smoothstep(-0.08, 0.12, sun_dir.y);
-    let shadow = sample_csm_shadow(in.world_pos, n, sun_dir);
+    let shadow = scene_shadow(in.world_pos, n, sun_dir, in.clip_pos);
 
     let ndl = max(dot(n, sun_dir), 0.0);
     let direct = frame.sun_color_intensity.rgb * frame.sun_color_intensity.w * ndl * shadow * sun_vis;
@@ -877,17 +922,19 @@ fn fs_bloom_bright(in: FullscreenOut) -> @location(0) vec4<f32> {{
     return vec4<f32>(col * max(contrib, 0.0), 1.0);
 }}
 
+fn bloom_tap(uv: vec2<f32>, distance: f32, weight: f32) -> vec3<f32> {{
+    let offset = blur.params.xy * distance;
+    return (textureSampleLevel(tex_primary, linear_sampler, uv + offset, 0.0).rgb
+         + textureSampleLevel(tex_primary, linear_sampler, uv - offset, 0.0).rgb) * weight;
+}}
+
 @fragment
 fn fs_bloom_blur(in: FullscreenOut) -> @location(0) vec4<f32> {{
-    let step_uv = blur.params.xy;
-    var acc = textureSample(tex_primary, linear_sampler, in.uv).rgb * 0.227027;
-    let offsets = array<f32, 4>(1.3846154, 3.2307692, 5.1, 7.0);
-    let weights = array<f32, 4>(0.260, 0.105, 0.020, 0.0015);
-    for (var i = 0; i < 4; i = i + 1) {{
-        let off = step_uv * offsets[i];
-        acc += textureSample(tex_primary, linear_sampler, in.uv + off).rgb * weights[i];
-        acc += textureSample(tex_primary, linear_sampler, in.uv - off).rgb * weights[i];
-    }}
+    let acc = textureSampleLevel(tex_primary, linear_sampler, in.uv, 0.0).rgb * 0.227027
+            + bloom_tap(in.uv, 1.3846154, 0.260)
+            + bloom_tap(in.uv, 3.2307692, 0.105)
+            + bloom_tap(in.uv, 5.1, 0.020)
+            + bloom_tap(in.uv, 7.0, 0.0015);
     return vec4<f32>(max(acc, vec3<f32>(0.0)), 1.0);
 }}
 
@@ -1101,10 +1148,15 @@ fn fs_fxaa(in: FullscreenOut) -> @location(0) vec4<f32> {{
         var done_p = abs(end_p) >= grad_scaled;
         var done_n = abs(end_n) >= grad_scaled;
 
-        let step_mults = array<f32, 5>(1.5, 2.0, 2.0, 4.0, 8.0);
         for (var i = 0; i < 5; i = i + 1) {{
             if (done_p && done_n) {{ break; }}
-            let m = step_mults[i];
+            var m = 2.0;
+            switch i {{
+                case 0: {{ m = 1.5; }}
+                case 3: {{ m = 4.0; }}
+                case 4: {{ m = 8.0; }}
+                default: {{}}
+            }}
             if (!done_p) {{
                 uv_p += tangent * m;
                 end_p = textureSampleLevel(tex_primary, linear_sampler, uv_p, 0.0).a - luma_local_avg;

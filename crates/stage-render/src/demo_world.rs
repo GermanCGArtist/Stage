@@ -67,7 +67,7 @@ fn push_box(
     for (nid, corners, uvs, ao) in faces {
         let base = buf.vertices.len() as u32;
         let packed = TerrainVertex::pack_normal_ao_light(nid, ao, block_light, sky_light, flags)
-            | if emissive == u8::MAX {
+            | if tile_id == 6 && emissive > 0 {
                 let lantern = stage_types::SceneLight::Lantern as u32;
                 (lantern << 4) | (lantern << 28)
             } else {

@@ -6,6 +6,7 @@
 pub mod arena;
 pub mod demo_world;
 pub mod entities;
+pub mod ray_tracing;
 pub mod renderer;
 pub mod shaders;
 pub mod types;
@@ -118,6 +119,93 @@ mod tests {
                 "Tile 0 pixel bled at mip level {lvl}"
             );
         }
+    }
+
+    #[test]
+    fn hardware_ray_tracing_renders_a_streamed_scene() {
+        use stage_types::RenderMode;
+
+        let Ok(ctx) = HeadlessGpuContext::for_mode(RenderMode::RayTracing) else {
+            eprintln!("Skipping hardware ray tracing test: no wgpu adapter");
+            return;
+        };
+        if !ray_tracing::supported(ctx.device.features()) {
+            eprintln!(
+                "Skipping hardware ray tracing test: {:?} has no ray queries",
+                ctx.adapter_info
+            );
+            return;
+        }
+        eprintln!("Hardware ray tracing on {:?}", ctx.adapter_info);
+        let mut renderer =
+            StageRenderer::new(&ctx.device, &ctx.queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let project = StageProject::demo_citadel();
+        let mut frame = RenderFrameParams {
+            camera: project.active_camera_at(0.0).unwrap().1.into(),
+            look: project.look,
+            ..Default::default()
+        };
+        frame.look.renderer = RenderMode::RayTracing;
+        for chunk in build_demo_citadel_chunks() {
+            renderer.upload_chunk(&ctx.device, chunk, frame.camera.position);
+        }
+        let capture = |renderer: &mut StageRenderer, frame: &RenderFrameParams| {
+            const WIDTH: u32 = 320;
+            const HEIGHT: u32 = 192;
+            let texture =
+                renderer.render_offscreen_sdr(&ctx.device, &ctx.queue, WIDTH, HEIGHT, frame);
+            let pixels = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ray tracing test readback"),
+                size: u64::from(WIDTH * HEIGHT * 4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &pixels,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(WIDTH * 4),
+                        rows_per_image: Some(HEIGHT),
+                    },
+                },
+                texture.size(),
+            );
+            ctx.queue.submit([encoder.finish()]);
+            let (send, receive) = std::sync::mpsc::channel();
+            let slice = pixels.slice(..);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                send.send(result).unwrap();
+            });
+            ctx.device.poll(wgpu::Maintain::Wait);
+            receive.recv().unwrap().unwrap();
+            slice.get_mapped_range().to_vec()
+        };
+        let traced = capture(&mut renderer, &frame);
+        assert!(renderer.ray_tracing_active());
+        let lantern = stage_types::SceneLight::Lantern as usize;
+        frame.look.lights.strength[lantern] = 0.0;
+        let dimmed = capture(&mut renderer, &frame);
+        assert!(
+            traced != dimmed,
+            "the block light mixer should affect ray-traced frames"
+        );
+        frame.look.lights.strength[lantern] = 1.0;
+        frame.look.renderer = RenderMode::Raster;
+        let raster = capture(&mut renderer, &frame);
+        assert!(
+            traced != raster,
+            "hardware rays should change scene lighting"
+        );
+        frame.look.renderer = RenderMode::RayTracing;
+        renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, 320, 192, &frame);
+        assert!(renderer.ray_tracing_active());
+        renderer.remove_chunk(0, 0);
+        renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, 320, 192, &frame);
+        assert!(!renderer.ray_tracing_active());
+        ctx.device.poll(wgpu::Maintain::Wait);
     }
 
     #[test]

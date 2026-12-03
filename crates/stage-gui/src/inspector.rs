@@ -3,8 +3,8 @@
 
 use eframe::egui::{self, Margin, RichText, Vec2};
 use stage_types::{
-    CameraInterpolation, ClockSource, EasingKind, HdrMode, LookPresetKind, StageProject, TonemapperKind,
-    VisualStyle,
+    CameraInterpolation, ClockSource, EasingKind, HdrMode, LookPresetKind, RenderMode,
+    StageProject, TonemapperKind, VisualStyle,
 };
 
 use crate::theme::{self, ButtonTone, Palette};
@@ -40,6 +40,7 @@ pub fn show_inspector(
     tab: &mut InspectorTab,
     selected_camera_idx: usize,
     selected_keyframe_idx: &mut usize,
+    ray_tracing_available: bool,
 ) -> Vec<InspectorAction> {
     let mut actions = Vec::new();
     ui.horizontal(|ui| {
@@ -68,7 +69,7 @@ pub fn show_inspector(
                 ui.add_space(6.0);
             }
             if matches!(*tab, InspectorTab::All | InspectorTab::LookHdr) {
-                ui_look_hdr_section(ui, palette, project);
+                ui_look_hdr_section(ui, palette, project, ray_tracing_available);
                 ui.add_space(6.0);
             }
             if matches!(*tab, InspectorTab::All | InspectorTab::World) {
@@ -236,7 +237,12 @@ fn ui_camera_section(
     });
 }
 
-fn ui_look_hdr_section(ui: &mut egui::Ui, palette: &Palette, project: &mut StageProject) {
+fn ui_look_hdr_section(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    ray_tracing_available: bool,
+) {
     theme::section_header(ui, "VIBRANT VISUALS & HDR", palette.warn);
     ui.add_space(3.0);
 
@@ -251,6 +257,25 @@ fn ui_look_hdr_section(ui: &mut egui::Ui, palette: &Palette, project: &mut Stage
             );
             ui.selectable_value(&mut project.look.style, VisualStyle::Vanilla, "Vanilla");
         });
+        ui.horizontal(|ui| {
+            ui.label("Renderer");
+            ui.selectable_value(&mut project.look.renderer, RenderMode::Raster, "Raster");
+            ui.add_enabled_ui(ray_tracing_available, |ui| {
+                ui.selectable_value(
+                    &mut project.look.renderer,
+                    RenderMode::RayTracing,
+                    "Ray tracing",
+                )
+                .on_hover_text("Hardware ray-traced terrain shadows and contact shading");
+            });
+        });
+        if !ray_tracing_available {
+            ui.label(
+                RichText::new("Ray tracing unavailable on this GPU backend")
+                    .small()
+                    .color(palette.ink_muted),
+            );
+        }
         let mut clock = project.look.clock_source();
         egui::ComboBox::from_id_salt("clock_source")
             .selected_text(match clock {
@@ -290,20 +315,49 @@ fn ui_look_hdr_section(ui: &mut egui::Ui, palette: &Palette, project: &mut Stage
             }
         }
         egui::CollapsingHeader::new("Block lights").show(ui, |ui| {
-            for (source, name) in stage_types::SceneLight::ALL {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = (ui.available_width() - 153.0).max(64.0);
-                    ui.add(
-                        egui::Slider::new(
-                            &mut project.look.lights.strength[source as usize],
-                            0.0..=2.0,
-                        )
-                        .suffix("×")
-                        .max_decimals(2)
-                        .text(name),
-                    );
+            let label_font = egui::TextStyle::Body.resolve(ui.style());
+            let label_width = stage_types::SceneLight::ALL
+                .iter()
+                .map(|(_, name)| {
+                    ui.painter()
+                        .layout_no_wrap((*name).into(), label_font.clone(), palette.ink)
+                        .size()
+                        .x
+                })
+                .fold(0.0, f32::max);
+            let value_font = ui.style().drag_value_text_style.resolve(ui.style());
+            let value_width = ui
+                .painter()
+                .layout_no_wrap("2.00×".into(), value_font, palette.ink)
+                .size()
+                .x
+                + 2.0 * ui.spacing().button_padding.x
+                + 2.0;
+            let width = ui
+                .available_width()
+                .min(ui.clip_rect().right() - ui.cursor().left());
+            let slider_width = (width - label_width - value_width - 20.0).clamp(28.0, 130.0);
+            egui::Grid::new("block_light_mix")
+                .num_columns(3)
+                .min_col_width(0.0)
+                .spacing([6.0, 2.0])
+                .show(ui, |ui| {
+                    ui.spacing_mut().slider_width = slider_width;
+                    for (source, name) in stage_types::SceneLight::ALL {
+                        let gain = &mut project.look.lights.strength[source as usize];
+                        ui.label(name);
+                        ui.add(egui::Slider::new(gain, 0.0..=2.0).show_value(false))
+                            .on_hover_text(name);
+                        ui.add(
+                            egui::DragValue::new(gain)
+                                .range(0.0..=2.0)
+                                .speed(0.01)
+                                .fixed_decimals(2)
+                                .suffix("×"),
+                        );
+                        ui.end_row();
+                    }
                 });
-            }
             if ui.button("Reset lights").clicked() {
                 project.look.lights = stage_types::SceneLightMix::default();
             }

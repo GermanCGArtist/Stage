@@ -588,6 +588,7 @@ fn ui_looks_tab(
                 style: project.look.style,
                 lens: project.look.lens,
                 lights: project.look.lights,
+                renderer: project.look.renderer,
                 ..sample
             };
             actions.push(LeftRailAction::StatusNotice(format!(

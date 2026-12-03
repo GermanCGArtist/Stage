@@ -838,13 +838,20 @@ impl SessionEngine {
             .name("stage-video-export".into())
             .spawn(move || {
                 let run = || -> Result<()> {
-                    let gpu = HeadlessGpuContext::new()
+                    let gpu = HeadlessGpuContext::for_mode(project_clone.look.renderer)
                         .context("Failed to initialize headless wgpu device for export")?;
                     let mut renderer = StageRenderer::new(
                         &gpu.device,
                         &gpu.queue,
                         wgpu::TextureFormat::Rgba8Unorm,
                     );
+                    if project_clone.look.renderer == stage_types::RenderMode::RayTracing
+                        && !renderer.supports_ray_tracing()
+                    {
+                        tracing::warn!(
+                            "Export GPU does not support ray tracing. Using raster lighting."
+                        );
+                    }
                     renderer.set_vram_budget_mb(project_clone.world.vram_budget_mb);
 
                     let mut replay_state: Option<(VirtualTimelinePlayer, WorldMeshManager)> = None;
