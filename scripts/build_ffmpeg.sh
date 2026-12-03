@@ -15,20 +15,24 @@ mkdir "$prefix"
 platform="$(uname -s)"
 jobs="${STAGE_FFMPEG_JOBS:-4}"
 exe=""
-host_args=()
+x264_args=(--enable-static --enable-pic --disable-cli --disable-opencl)
 ffmpeg_platform_args=()
 case "$platform" in
     MINGW*|UCRT*)
         exe=".exe"
-        host_args=(--host=x86_64-w64-mingw32)
-        ffmpeg_platform_args=(--enable-ffnvcodec --enable-nvenc "--extra-ldflags=-static -static-libgcc -static-libstdc++")
+        x264_args+=(--host=x86_64-w64-mingw32)
+        ffmpeg_platform_args=(--enable-ffnvcodec --enable-nvenc
+            --enable-encoder=h264_nvenc,hevc_nvenc,av1_nvenc
+            "--extra-ldflags=-static -static-libgcc -static-libstdc++")
         ;;
     Linux)
-        ffmpeg_platform_args=(--enable-ffnvcodec --enable-nvenc)
+        ffmpeg_platform_args=(--enable-ffnvcodec --enable-nvenc
+            --enable-encoder=h264_nvenc,hevc_nvenc,av1_nvenc)
         ;;
     Darwin)
         export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
-        ffmpeg_platform_args=(--enable-videotoolbox)
+        ffmpeg_platform_args=(--enable-videotoolbox
+            --enable-encoder=h264_videotoolbox,hevc_videotoolbox,prores_videotoolbox)
         ;;
     *) printf 'Unsupported build platform: %s\n' "$platform" >&2; exit 1 ;;
 esac
@@ -63,7 +67,7 @@ unpack nv-codec-headers-12.1.14.0.tar.gz nv-codec-headers
 
 (
     cd "$build/x264"
-    ./configure "${host_args[@]}" --prefix="$prefix" --enable-static --enable-pic --disable-cli --disable-opencl
+    ./configure --prefix="$prefix" "${x264_args[@]}"
     make -j "$jobs"
     make install-lib-static
 )
@@ -107,9 +111,13 @@ fi
     cd "$build/ffmpeg"
     export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
     export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
-    ./configure --disable-autodetect --disable-doc --disable-debug --disable-network \
+    ./configure --disable-autodetect --disable-everything --disable-doc --disable-debug --disable-network \
         --disable-ffplay --disable-ffprobe --enable-gpl --enable-static --disable-shared \
         --enable-libx264 --enable-libx265 --enable-libaom --pkg-config-flags=--static \
+        --enable-protocol=file,pipe --enable-demuxer=rawvideo --enable-indev=lavfi \
+        --enable-filter=color,scale --enable-muxer=mov,mp4,null \
+        --enable-decoder=rawvideo,wrapped_avframe \
+        --enable-encoder=libx264,libx265,libaom_av1,prores_ks,wrapped_avframe \
         "${ffmpeg_platform_args[@]}"
     make -j "$jobs" "ffmpeg$exe"
     cp "ffmpeg$exe" "$output/ffmpeg$exe"
@@ -120,7 +128,13 @@ if [[ "$platform" == Darwin ]]; then
     codesign --force --sign - "$output/ffmpeg"
 fi
 
-# Check runtime linkage, then actually encode one HDR-depth HEVC frame.
+# Check runtime linkage and the encoders Stage offers on machines without a GPU encoder.
 "$output/ffmpeg$exe" -hide_banner -version > "$output/build-info.txt"
 "$output/ffmpeg$exe" -hide_banner -loglevel error -f lavfi -i color=s=128x128 \
-    -frames:v 1 -c:v libx265 -pix_fmt yuv420p10le -f null -
+    -frames:v 1 -c:v libx265 -pix_fmt yuv420p10le -x265-params pools=1 "$build/hevc.mp4"
+for encoder in libx264 libaom-av1; do
+    "$output/ffmpeg$exe" -hide_banner -loglevel error -f lavfi -i color=s=128x128 \
+        -frames:v 1 -c:v "$encoder" "$build/$encoder.mp4"
+done
+"$output/ffmpeg$exe" -hide_banner -loglevel error -f lavfi -i color=s=128x128 \
+    -frames:v 1 -c:v prores_ks -pix_fmt yuv422p10le "$build/prores.mov"
