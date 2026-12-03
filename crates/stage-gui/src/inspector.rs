@@ -289,6 +289,25 @@ fn ui_look_hdr_section(ui: &mut egui::Ui, palette: &Palette, project: &mut Stage
                 project.look.clock = Some(ClockSource::Timeline);
             }
         }
+        egui::CollapsingHeader::new("Block lights").show(ui, |ui| {
+            for (source, name) in stage_types::SceneLight::ALL {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 153.0).max(64.0);
+                    ui.add(
+                        egui::Slider::new(
+                            &mut project.look.lights.strength[source as usize],
+                            0.0..=2.0,
+                        )
+                        .suffix("×")
+                        .max_decimals(2)
+                        .text(name),
+                    );
+                });
+            }
+            if ui.button("Reset lights").clicked() {
+                project.look.lights = stage_types::SceneLightMix::default();
+            }
+        });
         let vibrant = project.look.style == VisualStyle::Vibrant;
         if vibrant {
             ui.checkbox(&mut project.look.custom_sun, "Custom sun angles");
@@ -458,23 +477,24 @@ fn ui_world_section(ui: &mut egui::Ui, palette: &Palette, project: &mut StagePro
     theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
         ui.set_width(ui.available_width());
 
-        prop_slider_u32(
-            ui,
-            palette,
-            "RENDER",
-            &mut project.world.render_distance_chunks,
-            8..=256,
-            "ch",
-        );
-        prop_slider_u32(
-            ui,
-            palette,
-            "NEAR",
-            &mut project.world.near_detail_chunks,
-            8..=64,
-            "ch",
-        );
-
+        ui.horizontal(|ui| {
+            ui.label("Render distance");
+            if ui.add(egui::DragValue::new(&mut project.world.render_distance_chunks)
+                .range(1..=u32::MAX).suffix(" ch")).changed()
+            {
+                project.world.near_detail_chunks =
+                    project.world.near_detail_chunks.min(project.world.render_distance_chunks);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Full-detail distance");
+            if ui.add(egui::DragValue::new(&mut project.world.near_detail_chunks)
+                .range(1..=u32::MAX).suffix(" ch")).changed()
+            {
+                project.world.render_distance_chunks =
+                    project.world.render_distance_chunks.max(project.world.near_detail_chunks);
+            }
+        });
         ui.add_space(3.0);
         theme::term_toggle(
             ui,

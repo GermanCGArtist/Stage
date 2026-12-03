@@ -226,16 +226,17 @@ impl AtlasBuilder {
         tile_id
     }
 
-    /// Registers a cropped sub-rectangle `[sx, sy, sw, sh]` from a PNG asset (such as a 64x64
-    /// chest or shulker entity texture sheet) as a packed atlas tile.
+    /// Registers a cropped rectangle in the entity sheet's 64×64 model coordinates.
+    /// An underlay supplies the sheet row and destination row for a piece needed
+    /// behind the main crop, such as the base visible through a shulker lid.
     pub fn register_cropped_texture(
         &mut self,
         cache_key: &str,
         rel_path: &str,
         rect: [u32; 4],
+        underlay: Option<[u32; 2]>,
         packs: &AssetPackStack,
     ) -> u16 {
-        let [sx, sy, sw, sh] = rect;
         let norm_key = normalize_asset_path(cache_key);
         if let Some(&existing) = self.path_to_id.get(&norm_key) {
             return existing;
@@ -249,12 +250,30 @@ impl AtlasBuilder {
             return TILE_MISSING;
         };
         let (w, h) = dyn_img.dimensions();
+        let scale = if w == h && w.is_multiple_of(64) {
+            (w / 64).max(1)
+        } else {
+            1
+        };
+        let [sx, sy, sw, sh] = rect.map(|n| n * scale);
         if sx >= w || sy >= h || sw == 0 || sh == 0 {
             return TILE_MISSING;
         }
         let cw = sw.min(w - sx);
         let ch = sh.min(h - sy);
-        let cropped = dyn_img.crop_imm(sx, sy, cw, ch).to_rgba8();
+        let mut cropped = dyn_img.crop_imm(sx, sy, cw, ch).to_rgba8();
+        if let Some([sheet_y, dest_y]) = underlay {
+            let sheet_y = sheet_y * scale;
+            let dest_y = dest_y * scale;
+            if sheet_y < h && dest_y < ch {
+                let underlay_height = (ch - dest_y).min(h - sheet_y);
+                let base = dyn_img.crop_imm(sx, sheet_y, cw, underlay_height).to_rgba8();
+                let mut composite = RgbaImage::new(cw, ch);
+                image::imageops::overlay(&mut composite, &base, 0, i64::from(dest_y));
+                image::imageops::overlay(&mut composite, &cropped, 0, 0);
+                cropped = composite;
+            }
+        }
         self.register_rgba(&norm_key, cropped)
     }
 

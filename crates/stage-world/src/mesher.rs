@@ -7,6 +7,9 @@ use stage_assets::{
     BLOCK_FLAG_LOD, BakedQuad, BlockRegistryVisuals, BlockVisual, FaceDir, RenderLayer,
 };
 
+use stage_types::SceneLight;
+
+use crate::lighting::LightSources;
 use crate::store::ChunkNeighborhood;
 
 /// 32-byte GPU terrain vertex matching the locked `stage-render` contract (#30/#33).
@@ -17,10 +20,11 @@ pub struct TerrainVertex {
     pub pos: [f32; 3],
     /// Bit-packed normal, AO, light, and material flags:
     /// - bits `0..3`: `normal_id` (`0=+Y, 1=-Y, 2=+X, 3=-X, 4=+Z, 5=-Z, 6=up-foliage`)
+    /// - bits `4..7`: emitting block source
     /// - bits `8..15`: `ao` (`0..=255`)
     /// - bits `16..19`: `block_light` (`0..=15`)
     /// - bits `20..23`: `sky_light` (`0..=15`)
-    /// - bits `24..31`: `flags` (`bit0=water, bit1=foliage, bit2=lod, bit3=glass`)
+    /// - bits `24..31`: `flags` (`bit0=water, bit1=foliage, bit2=lod, bit3=glass, high nibble = recorded block-light source`)
     pub normal_ao_light: u32,
     /// `[u, v, tile_id as f32]`: local repeating UV in block units + atlas tile index.
     pub uv_tile: [f32; 3],
@@ -42,6 +46,11 @@ impl TerrainVertex {
             | (((block_light as u32) & 0x0F) << 16)
             | (((sky_light as u32) & 0x0F) << 20)
             | ((flags as u32) << 24)
+    }
+
+    #[inline]
+    pub(crate) fn with_light_sources(packed: u32, emitter: SceneLight, baked: SceneLight) -> u32 {
+        packed | ((emitter as u32) << 4) | ((baked as u32) << 28)
     }
 
     #[inline]
@@ -178,6 +187,8 @@ struct GreedyCell {
     block_light: u8,
     sky_light: u8,
     flags: u8,
+    emitter: SceneLight,
+    baked_source: SceneLight,
     /// 4 corners AO level (`0..=3`), 2 bits each: `c0 | (c1<<2) | (c2<<4) | (c3<<6)`.
     ao4: u8,
     /// True if top face of water with air above (lowered slightly by 0.12 blocks).
@@ -212,6 +223,7 @@ pub fn mesh_chunk_full(
 
     // Reusable 16x16 slice mask (256 cells)
     let mut mask: [Option<GreedyCell>; 256] = [None; 256];
+    let mut light_sources = LightSources::new(hood, registry);
 
     for sec in center.sections() {
         if sec.is_empty() {
@@ -230,6 +242,7 @@ pub fn mesh_chunk_full(
                 dir,
                 &mut mask,
                 &mut upload,
+                &mut light_sources,
             );
         }
 
@@ -260,7 +273,9 @@ pub fn mesh_chunk_full(
                         origin_z,
                         vis,
                         quads,
+                        registry.light_source(sid),
                         &mut upload,
+                        &mut light_sources,
                     );
                 }
             }
@@ -280,6 +295,7 @@ fn mesh_section_direction_greedy(
     dir: FaceDir,
     mask: &mut [Option<GreedyCell>; 256],
     upload: &mut ChunkMeshUpload,
+    sources: &mut LightSources<'_>,
 ) {
     let [nx, ny, nz] = dir.offset();
     let dir_idx = dir as usize;
@@ -310,11 +326,16 @@ fn mesh_section_direction_greedy(
                 }
 
                 // Sample light from adjacent empty/non-opaque voxel
-                let (mut block_light, sky_light) = hood.get_light(lx + nx, wy + ny, lz + nz);
-                let emissive_light = vis.emissive >> 4;
-                if emissive_light > block_light {
-                    block_light = emissive_light;
-                }
+                let pos = [lx + nx, wy + ny, lz + nz];
+                let (recorded, sky_light) = hood.get_light(pos[0], pos[1], pos[2]);
+                let emitter = registry.light_source(sid);
+                let emission = vis.emissive >> 4;
+                let block_light = recorded.max(emission);
+                let baked_source = if emission > 0 && emission >= recorded {
+                    emitter
+                } else {
+                    sources.at(pos, recorded)
+                };
 
                 // Compute smooth 4-corner AO for corners [v0, v1, v2, v3]
                 let ao4 = if vis.emissive > 0 || vis.is_water() {
@@ -348,6 +369,8 @@ fn mesh_section_direction_greedy(
                     block_light,
                     sky_light,
                     flags: vis.shader_flags(),
+                    emitter,
+                    baked_source,
                     ao4,
                     water_surface,
                 });
@@ -631,13 +654,13 @@ fn emit_greedy_quad(
     let normal_id = dir as u8;
     let verts = [0usize, 1, 2, 3].map(|i| TerrainVertex {
         pos: positions[i],
-        normal_ao_light: TerrainVertex::pack_normal_ao_light(
+        normal_ao_light: TerrainVertex::with_light_sources(TerrainVertex::pack_normal_ao_light(
             normal_id,
             AO_TABLE[ao_levels[i] as usize],
             cell.block_light,
             cell.sky_light,
             cell.flags,
-        ),
+        ), cell.emitter, cell.baked_source),
         uv_tile: [uvs[i][0], uvs[i][1], tile_f],
         tint_emissive: cell.tint_emissive,
     });
@@ -659,7 +682,9 @@ fn emit_custom_block_quads(
     origin_z: i32,
     vis: &BlockVisual,
     quads: &[BakedQuad],
+    emitter: SceneLight,
     upload: &mut ChunkMeshUpload,
+    sources: &mut LightSources<'_>,
 ) {
     let Some(buf) = upload.buffer_mut(vis.render_layer) else {
         return;
@@ -675,6 +700,7 @@ fn emit_custom_block_quads(
 
     for q in quads {
         let (mut bl, mut sl) = (self_bl, self_sl);
+        let mut light_pos = [lx, wy, lz];
         if let Some(cdir_u8) = q.cull_face
             && let Some(cdir) = face_dir_from_u8(cdir_u8)
         {
@@ -684,10 +710,18 @@ fn emit_custom_block_quads(
                 continue;
             }
             let (nbl, nsl) = hood.get_light(lx + nx, wy + ny, lz + nz);
-            bl = bl.max(nbl);
+            if nbl > bl {
+                bl = nbl;
+                light_pos = [lx + nx, wy + ny, lz + nz];
+            }
             sl = sl.max(nsl);
         }
-        bl = bl.max(emissive_light);
+        let baked_source = if emissive_light > 0 && emissive_light >= bl {
+            bl = emissive_light;
+            emitter
+        } else {
+            sources.at(light_pos, bl)
+        };
 
         let rgb = if q.tint_index >= 0 {
             tint_rgb
@@ -720,13 +754,13 @@ fn emit_custom_block_quads(
                 by + q.positions[i][1],
                 bz + q.positions[i][2],
             ],
-            normal_ao_light: TerrainVertex::pack_normal_ao_light(
+            normal_ao_light: TerrainVertex::with_light_sources(TerrainVertex::pack_normal_ao_light(
                 q.normal_id,
                 ao_bytes[i],
                 bl,
                 sl,
                 flags,
-            ),
+            ), emitter, baked_source),
             uv_tile: [q.uvs[i][0], q.uvs[i][1], tile_f],
             tint_emissive,
         });

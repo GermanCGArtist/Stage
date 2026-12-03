@@ -2,6 +2,7 @@
 //! generator, and background mesh scheduler.
 
 pub mod dh_lod;
+mod lighting;
 pub mod lod;
 pub mod manager;
 pub mod mesher;
@@ -28,7 +29,7 @@ mod tests {
         BlockRegistryVisuals, BlockVisual, FaceDir, RenderLayer, TILE_WHITE, TintKind,
     };
     use stage_replay::{ChunkSection, DecodedChunk};
-    use stage_types::WorldRenderSettings;
+    use stage_types::{SceneLight, WorldRenderSettings};
 
     use super::*;
 
@@ -179,22 +180,17 @@ mod tests {
     }
 
     #[test]
-    fn lod_generator_produces_coarse_meshes_with_lod_flag_and_water() {
+    fn lod_generator_produces_coarse_meshes_with_lod_flag() {
         let reg = synthetic_registry();
         let mut store = WorldStore::new(true, 1024);
 
         let mut chunk = flat_chunk(4, 4, 3, 1);
-        // Add a tall hill on half the chunk and water pool on the other half
+        // Add a tall hill on half the chunk.
         for z in 0..8 {
             for x in 0..16 {
                 for y in 4..10 {
                     chunk.set_block(x, y, z, 1);
                 }
-            }
-        }
-        for z in 8..16 {
-            for x in 0..16 {
-                chunk.set_block(x, 4, z, 2); // water
             }
         }
         store.insert_chunk(chunk);
@@ -211,14 +207,64 @@ mod tests {
         // Coarser LOD steps emit fewer vertices
         assert!(lod2.opaque.vertices.len() > lod4.opaque.vertices.len());
         assert!(lod4.opaque.vertices.len() > lod8.opaque.vertices.len());
-        // Water surface emitted into translucent buffer with LOD + WATER flags
-        assert!(!lod2.translucent.vertices.is_empty());
         assert!(
             lod2.opaque
                 .vertices
                 .iter()
                 .all(|v| (v.flags() & VERTEX_FLAG_LOD) != 0 && v.uv_tile[2] == TILE_WHITE as f32)
         );
+    }
+
+    #[test]
+    fn lod_shoreline_keeps_water_off_land_and_preserves_surface_height() {
+        let reg = synthetic_registry();
+        let mut store = WorldStore::new(true, 1024);
+        let mut chunk = flat_chunk(0, 0, 3, 1);
+        for z in 0..16 {
+            for x in 0..16 {
+                chunk.set_block(x, 4, z, if x < 7 { 1 } else { 2 });
+            }
+        }
+        store.insert_chunk(chunk);
+
+        let hood = store.neighborhood(0, 0).unwrap();
+        let lod = mesh_chunk_lod(&hood, &reg, 8);
+        assert_eq!(lod.kind, MeshKind::Lod(8));
+        assert!(!lod.translucent.vertices.is_empty());
+        assert!(lod.translucent.vertices.iter().all(|v| {
+            v.pos[0] >= 7.0 && (v.pos[1] - 4.88).abs() < 0.001 && v.flags() & VERTEX_FLAG_LOD != 0
+        }));
+    }
+
+    #[test]
+    fn lod_preserves_recorded_light_and_attributes_it_to_a_fixture() {
+        let states = stage_assets::parse_blockstates_tsv(
+            "0\tminecraft:air\t\n1\tminecraft:stone\t\n2\tminecraft:sea_lantern\t\n",
+        );
+        let (_, reg) = stage_assets::build_assets(
+            &stage_assets::AssetPackStack::new(),
+            &states,
+            &stage_assets::AssetBuildConfig::default(),
+        );
+        let mut chunk = flat_chunk(0, 0, 0, 1);
+        chunk.set_block(2, 1, 0, 2);
+        let section = &mut chunk.sections[0];
+        section.sky_light = Some(Box::new([0x44; 2048]));
+        let mut light = Box::new([0; 2048]);
+        let index = ChunkSection::voxel_index(0, 1, 0);
+        light[index / 2] = 0xed;
+        light[index / 2 + 1] = 0x0f;
+        section.block_light = Some(light);
+        let mut store = WorldStore::new(true, 1024);
+        store.insert_chunk(chunk);
+
+        let lod = mesh_chunk_lod(&store.neighborhood(0, 0).unwrap(), &reg, 2);
+        assert!(lod.opaque.vertices.iter().any(|v| {
+            let packed = v.normal_ao_light;
+            (packed >> 16) & 15 == 14
+                && (packed >> 20) & 15 == 4
+                && (packed >> 28) == SceneLight::SeaLantern as u32
+        }));
     }
 
     #[test]

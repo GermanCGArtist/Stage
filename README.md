@@ -18,11 +18,13 @@ Install the corresponding Minecraft client version through your launcher to give
 
 Hover the timeline to use **I** to capture a key, **G** to move the selected key, cut boundary, remap point, or sky cue, and **Shift+D** to duplicate and move a camera key. Click or press **Enter** to place it, or press **Esc** to cancel. **X** or **Delete** removes the selected timeline item. **Home** fits the timeline, **Numpad 0** centers the playhead, and the left and right arrows step frames.
 
-Middle-drag orbits the viewport, Shift + middle-drag pans, and the wheel zooms. Shift + backtick starts free navigation. Move with WASD + Q/E, press Enter to keep the view, or Escape to restore it. Numpad 0 switches between viewport navigation and the director camera.
+Hover over the viewport and use WASD to move, Q/E to descend or rise, and right-drag to look. Middle-drag orbits, Shift + middle-drag pans, and the wheel zooms. Shift + backtick starts free navigation with Enter to keep the view and Escape to restore it. Numpad 0 switches between viewport navigation and the director camera.
 
 ## Lighting and visibility
 
 In **Look/HDR**, select **Vibrant Visuals** or **Vanilla**. Choose **Manual clock** to set the time and rain directly, **Replay clock** to follow the recording, or **Sky cues** to animate the sky. To add or update a cue, set the time and rain and click **Set Sky Cue** at the playhead.
+
+Open **Block lights** in **Look/HDR** to adjust torch, lantern, sea lantern, and other block light levels independently. **Full-detail distance** in **World** sets the radius in chunks before Stage switches to lower-detail meshes.
 
 Vibrant Visuals includes adjustable bloom, directional light streaks, lens flares, vignette, and chromatic fringing. Use **Visibility** to hide players, mobs, or items and vehicles. Both the look and visibility apply to the viewport and video exports.
 

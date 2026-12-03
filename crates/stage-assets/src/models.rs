@@ -1,6 +1,8 @@
 //! Minecraft blockstate & block model JSON parser, geometry baker, and `BlockRegistryVisuals`
 //! indexed directly by numeric Minecraft `state_id: u32`.
 
+use stage_types::SceneLight;
+
 use std::collections::HashMap as StdHashMap;
 
 use hashbrown::HashMap;
@@ -303,6 +305,7 @@ pub struct BlockRegistryVisuals {
     visuals: Vec<BlockVisual>,
     baked_quads: Vec<BakedQuad>,
     block_names: Vec<String>,
+    light_sources: Vec<SceneLight>,
     pub tile_metas: Vec<AtlasTileMeta>,
 }
 
@@ -314,6 +317,11 @@ impl BlockRegistryVisuals {
         self.visuals
             .get(state_id as usize)
             .unwrap_or(&BlockVisual::AIR)
+    }
+
+    #[inline]
+    pub fn light_source(&self, state_id: u32) -> SceneLight {
+        self.light_sources.get(state_id as usize).copied().unwrap_or(SceneLight::Other)
     }
 
     /// Returns the custom baked quads for a [`BlockVisual`].
@@ -360,6 +368,7 @@ impl BlockRegistryVisuals {
             visuals,
             baked_quads,
             block_names: vec![String::new(); len],
+            light_sources: vec![SceneLight::Other; len],
             tile_metas,
         }
     }
@@ -444,10 +453,12 @@ pub fn build_assets(
     }
 
     let (atlas, tile_metas) = atlas_builder.build();
+    let light_sources = block_names.iter().map(|name| scene_light_source(split_namespace(name).1)).collect();
     let registry = BlockRegistryVisuals {
         visuals,
         baked_quads,
         block_names,
+        light_sources,
         tile_metas,
     };
     (atlas, registry)
@@ -834,141 +845,74 @@ impl<'a> ModelBaker<'a> {
     ) -> Option<BlockVisual> {
         let facing_y = facing_prop_to_y_deg(props);
 
-        // 1. Chests (normal, trapped, ender, copper variants) — 14x14x14 recessed box + 3D latch
-        if short_name == "chest"
-            || short_name == "trapped_chest"
-            || short_name == "ender_chest"
-            || short_name.ends_with("_chest")
-        {
-            let sheet = match short_name {
-                "ender_chest" => "assets/minecraft/textures/entity/chest/ender.png",
-                "trapped_chest" => "assets/minecraft/textures/entity/chest/trapped.png",
-                s if s.contains("copper") => "assets/minecraft/textures/entity/chest/copper.png",
-                _ => "assets/minecraft/textures/entity/chest/normal.png",
+        if short_name == "chest" || short_name.ends_with("_chest") {
+            let material = match short_name {
+                "ender_chest" => "ender",
+                "trapped_chest" => "trapped",
+                n if n.contains("oxidized_copper") => "copper_oxidized",
+                n if n.contains("weathered_copper") => "copper_weathered",
+                n if n.contains("exposed_copper") => "copper_exposed",
+                n if n.contains("copper") => "copper",
+                _ => "normal",
             };
-            let fallback = particle_tile.unwrap_or_else(|| {
-                self.register_block_tile("oak_planks")
-            });
-            let top_tile = self.crop_or_fallback(
-                &format!("__be__/chest/{short_name}/top"),
-                sheet,
-                14,
-                0,
-                14,
-                14,
-                fallback,
-            );
-            let side_tile = self.crop_or_fallback(
-                &format!("__be__/chest/{short_name}/side"),
-                sheet,
-                14,
-                33,
-                14,
-                10,
-                top_tile,
-            );
-            let latch_tile = self.crop_or_fallback(
-                &format!("__be__/chest/{short_name}/latch"),
-                sheet,
-                1,
-                1,
-                2,
-                4,
-                top_tile,
-            );
-
-            // Handle double chest seamless extension on left/right side
-            let chest_type = prop_value(props, "type").unwrap_or("single");
-            let x_min = if chest_type == "right" { 0.0 } else { 1.0 / 16.0 };
-            let x_max = if chest_type == "left" { 1.0 } else { 15.0 / 16.0 };
-
-            let mut quads = Vec::with_capacity(12);
-            // Main chest body (recessed 1px from edges, 14px tall)
-            push_rotated_box_quads(
-                &mut quads,
-                [x_min, 0.0, 1.0 / 16.0],
-                [x_max, 14.0 / 16.0, 15.0 / 16.0],
-                [top_tile, top_tile, side_tile, side_tile, side_tile, side_tile],
-                facing_y,
-            );
-            // Protruding 3D front latch (on -Z before facing_y rotation -> faces front!)
-            let (lx0, lx1) = match chest_type {
-                "left" => (15.0 / 16.0, 1.0),
-                "right" => (0.0, 1.0 / 16.0),
-                _ => (7.0 / 16.0, 9.0 / 16.0),
+            // Vanilla's chest sheet faces +Z. Double halves extend to the seam
+            // and omit its face, including the split lock.
+            let (suffix, x0, x1, seam, lock_min, lock_max) = match prop_value(props, "type") {
+                Some("left") => ("_left", 0.0, 15.0, 1 << FaceDir::West as u8, 0.0, 1.0),
+                Some("right") => ("_right", 1.0, 16.0, 1 << FaceDir::East as u8, 15.0, 16.0),
+                _ => ("", 1.0, 15.0, 0, 7.0, 9.0),
             };
-            push_rotated_box_quads(
-                &mut quads,
-                [lx0, 7.0 / 16.0, 0.0],
-                [lx1, 11.0 / 16.0, 1.0 / 16.0],
-                [latch_tile; 6],
-                facing_y,
-            );
+            let sheet = format!("assets/minecraft/textures/entity/chest/{material}{suffix}.png");
+            let key = format!("__be__/chest/{material}{suffix}");
+            let fallback = particle_tile.unwrap_or_else(|| self.register_block_tile("oak_planks"));
+            let rotation = [0, (facing_y + 180) % 360];
+            let width = (x1 - x0) as u32;
+            let mut quads = Vec::with_capacity(15);
+            let tile = self.push_container_part(&mut quads, &sheet, &format!("{key}/lid"), fallback,
+                [x0, 9.0, 1.0], [x1, 14.0, 15.0], [0, 0], [width, 14],
+                [0, 5], seam | 1 << FaceDir::Down as u8, rotation, None, false);
+            self.push_container_part(&mut quads, &sheet, &format!("{key}/base"), fallback,
+                [x0, 0.0, 1.0], [x1, 9.0, 15.0], [0, 19], [width, 14],
+                [0, 9], seam | 1 << FaceDir::Up as u8, rotation, None, false);
+            self.push_container_part(&mut quads, &sheet, &format!("{key}/lock"), fallback,
+                [lock_min, 7.0, 15.0], [lock_max, 11.0, 16.0], [0, 0],
+                [(lock_max - lock_min) as u32, 1], [0, 4],
+                seam | 1 << FaceDir::North as u8, rotation, None, false);
             return Some(self.finalize_block_entity(
-                quads,
-                top_tile,
-                tint_kind,
-                emissive,
-                extra_flags,
-                quad_pool,
+                quads, tile, tint_kind, emissive, extra_flags, quad_pool,
             ));
         }
 
-        // 2. Shulker Boxes (undyed + all 16 dye colors) — crisp full/near-full colored box
         if short_name == "shulker_box" || short_name.ends_with("_shulker_box") {
             let color = short_name.strip_suffix("_shulker_box");
             let sheet = match color {
                 Some(c) => format!("assets/minecraft/textures/entity/shulker/shulker_{c}.png"),
                 None => "assets/minecraft/textures/entity/shulker/shulker.png".to_string(),
             };
-            let fallback = particle_tile.unwrap_or_else(|| {
-                color
-                    .map(|c| self.register_block_tile(&format!("{c}_concrete")))
-                    .unwrap_or_else(|| self.register_block_tile("purpur_block"))
+            let fallback = particle_tile.unwrap_or_else(|| match color {
+                Some(c) => self.register_block_tile(&format!("{c}_concrete")),
+                None => self.register_block_tile("purpur_block"),
             });
-            let top_tile = self.crop_or_fallback(
-                &format!("__be__/shulker/{short_name}/top"),
-                &sheet,
-                16,
-                0,
-                16,
-                16,
-                fallback,
-            );
-            let side_tile = self.crop_or_fallback(
-                &format!("__be__/shulker/{short_name}/side"),
-                &sheet,
-                0,
-                16,
-                16,
-                12,
-                top_tile,
-            );
-            let bottom_tile = self.crop_or_fallback(
-                &format!("__be__/shulker/{short_name}/bottom"),
-                &sheet,
-                32,
-                28,
-                16,
-                16,
-                top_tile,
-            );
-
-            let mut quads = Vec::with_capacity(6);
-            push_rotated_box_quads(
-                &mut quads,
-                [0.0, 0.0, 0.0],
-                [1.0, 1.0, 1.0],
-                [top_tile, bottom_tile, side_tile, side_tile, side_tile, side_tile],
-                facing_y,
-            );
+            // The lid overlaps the base by four pixels. Composite that region
+            // into one face so the base shows through the cutouts without z-fighting.
+            let rotation = match prop_value(props, "facing") {
+                Some("down") => [0, 0],
+                Some("south") => [270, 0],
+                Some("west") => [270, 90],
+                Some("north") => [270, 180],
+                Some("east") => [270, 270],
+                _ => [180, 0],
+            };
+            let key = format!("__be__/shulker/{short_name}");
+            let mut quads = Vec::with_capacity(10);
+            let lid_top = self.push_container_part(&mut quads, &sheet, &format!("{key}/lid"), fallback,
+                [0.0, 0.0, 0.0], [16.0, 12.0, 16.0], [0, 0], [16, 16],
+                [0, 12], 1 << FaceDir::Up as u8, rotation, Some([44, 8]), true);
+            self.push_container_part(&mut quads, &sheet, &format!("{key}/base"), fallback,
+                [0.0, 12.0, 0.0], [16.0, 16.0, 16.0], [0, 28], [16, 16],
+                [4, 4], 1 << FaceDir::Down as u8, rotation, None, true);
             return Some(self.finalize_block_entity(
-                quads,
-                top_tile,
-                tint_kind,
-                emissive,
-                extra_flags | BLOCK_FLAG_OCCLUDES,
-                quad_pool,
+                quads, lid_top, tint_kind, emissive, extra_flags | BLOCK_FLAG_OCCLUDES, quad_pool,
             ));
         }
 
@@ -1191,6 +1135,68 @@ impl<'a> ModelBaker<'a> {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_container_part(
+        &mut self,
+        quads: &mut Vec<BakedQuad>,
+        sheet: &str,
+        key: &str,
+        fallback: u16,
+        min: [f32; 3],
+        max: [f32; 3],
+        [u, v]: [u32; 2],
+        [width, depth]: [u32; 2],
+        [side_start, side_height]: [u32; 2],
+        omit_faces: u8,
+        [pitch, yaw]: [i32; 2],
+        side_underlay: Option<[u32; 2]>,
+        cull_boundaries: bool,
+    ) -> u16 {
+        let [x0, y0, z0] = min.map(|v| v / 16.0);
+        let [x1, y1, z1] = max.map(|v| v / 16.0);
+        let vertices = [[x0,y0,z0], [x1,y0,z0], [x1,y1,z0], [x0,y1,z0],
+                        [x0,y0,z1], [x1,y0,z1], [x1,y1,z1], [x0,y1,z1]];
+        let sv = v + depth + side_start;
+        let faces = [
+            (FaceDir::Up, [2,3,7,6], [u + depth + width, v, width, depth]),
+            (FaceDir::Down, [5,4,0,1], [u + depth, v, width, depth]),
+            (FaceDir::East, [5,1,2,6], [u + depth + width, sv, depth, side_height]),
+            (FaceDir::West, [0,4,7,3], [u, sv, depth, side_height]),
+            (FaceDir::South, [4,5,6,7], [u + depth * 2 + width, sv, width, side_height]),
+            (FaceDir::North, [1,0,3,2], [u + depth, sv, width, side_height]),
+        ];
+        let mut representative = fallback;
+        for (dir, corners, rect) in faces {
+            if omit_faces & (1 << dir as u8) != 0 {
+                continue;
+            }
+            let is_cap = matches!(dir, FaceDir::Up | FaceDir::Down);
+            let underlay = if is_cap { None } else { side_underlay };
+            let tile = self.atlas.register_cropped_texture(
+                &format!("{key}/{}", dir as u8), sheet, rect, underlay, self.packs,
+            );
+            let tile = if tile == TILE_MISSING { fallback } else { tile };
+            if is_cap {
+                representative = tile;
+            }
+            let positions = corners.map(|i| apply_blockstate_rotation(vertices[i], pitch, yaw));
+            let normal = dir.rotate_xy(pitch, yaw);
+            let [x, y, z] = normal.offset();
+            let boundary = cull_boundaries && positions.iter().all(|[px, py, pz]|
+                px * x as f32 + py * y as f32 + pz * z as f32 == if x + y + z > 0 { 1.0 } else { 0.0 });
+            let uvs = if dir == FaceDir::Up {
+                [[1.0,1.0], [0.0,1.0], [0.0,0.0], [1.0,0.0]]
+            } else {
+                [[1.0,0.0], [0.0,0.0], [0.0,1.0], [1.0,1.0]]
+            };
+            quads.push(BakedQuad {
+                positions, uvs, tile_id: tile, normal_id: normal as u8,
+                cull_face: boundary.then_some(normal as u8), tint_index: -1, shade: true,
+            });
+        }
+        representative
+    }
+
     fn register_block_tile(&mut self, block_tex_name: &str) -> u16 {
         let path = texture_id_to_asset_path(&format!("minecraft:block/{block_tex_name}"));
         self.atlas.register_texture(&path, self.packs)
@@ -1198,23 +1204,6 @@ impl<'a> ModelBaker<'a> {
 
     fn register_block_tile_or_fallback(&mut self, block_tex_name: &str, fallback: u16) -> u16 {
         let tid = self.register_block_tile(block_tex_name);
-        if tid != TILE_MISSING { tid } else { fallback }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn crop_or_fallback(
-        &mut self,
-        cache_key: &str,
-        rel_path: &str,
-        sx: u32,
-        sy: u32,
-        sw: u32,
-        sh: u32,
-        fallback: u16,
-    ) -> u16 {
-        let tid = self
-            .atlas
-            .register_cropped_texture(cache_key, rel_path, [sx, sy, sw, sh], self.packs);
         if tid != TILE_MISSING { tid } else { fallback }
     }
 
@@ -2055,6 +2044,25 @@ fn classify_tint(short_name: &str, props: &[(String, String)]) -> TintKind {
     }
 }
 
+fn scene_light_source(name: &str) -> SceneLight {
+    match name {
+        "torch" | "wall_torch" | "copper_torch" | "copper_wall_torch" => SceneLight::Torch,
+        "soul_torch" | "soul_wall_torch" => SceneLight::SoulTorch,
+        "lantern" | "copper_lantern" | "exposed_copper_lantern" | "weathered_copper_lantern"
+        | "oxidized_copper_lantern" | "waxed_copper_lantern" | "waxed_exposed_copper_lantern"
+        | "waxed_weathered_copper_lantern" | "waxed_oxidized_copper_lantern" => SceneLight::Lantern,
+        "soul_lantern" => SceneLight::SoulLantern,
+        "sea_lantern" => SceneLight::SeaLantern,
+        "glowstone" => SceneLight::Glowstone,
+        "redstone_lamp" | "redstone_torch" | "redstone_wall_torch" => SceneLight::RedstoneLamp,
+        "ochre_froglight" | "verdant_froglight" | "pearlescent_froglight" => SceneLight::Froglight,
+        "shroomlight" => SceneLight::Shroomlight,
+        "end_rod" => SceneLight::EndRod,
+        "fire" | "soul_fire" | "campfire" | "soul_campfire" | "lava" | "lava_cauldron" => SceneLight::Fire,
+        _ => SceneLight::Other,
+    }
+}
+
 fn classify_emissive(short_name: &str, props: &[(String, String)]) -> u8 {
     let is_lit = props
         .iter()
@@ -2112,6 +2120,7 @@ fn classify_emissive(short_name: &str, props: &[(String, String)]) -> u8 {
         }
         "magma_block" | "crying_obsidian" | "amethyst_cluster" | "glow_lichen"
         | "firefly_bush" | "enchanting_table" | "ender_chest" | "sculk_catalyst" => 150,
+        _ if short_name.ends_with("_copper_lantern") || short_name == "copper_lantern" => 255,
         _ if short_name.contains("candle") && is_lit => 210,
         _ if short_name.ends_with("redstone_ore") && is_lit => 140,
         _ if short_name.starts_with("cave_vines")

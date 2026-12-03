@@ -1902,6 +1902,9 @@ impl StageRenderer {
                 lens.vignette.clamp(0.0, 1.0), lens.chromatic_aberration.clamp(0.0, 1.0),
             ],
             lens_style: [streak_x / aspect.max(0.05), streak_y, f32::from(vanilla), 0.0],
+            light_mix: std::array::from_fn(|row| {
+                std::array::from_fn(|col| frame.look.lights.strength[row * 4 + col].clamp(0.0, 2.0))
+            }),
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 

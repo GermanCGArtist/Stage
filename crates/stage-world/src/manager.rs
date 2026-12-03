@@ -230,7 +230,7 @@ impl WorldMeshManager {
         // 2. Enforce RAM budget + drain evictions
         let cam_cx = (camera_pos.x / 16.0).floor() as i32;
         let cam_cz = (camera_pos.z / 16.0).floor() as i32;
-        let protected = (self.settings.near_detail_chunks as i32).max(2);
+        let protected = i32::try_from(self.settings.near_detail_chunks).unwrap_or(i32::MAX).max(2);
         self.store.evict_lru_to_budget((cam_cx, cam_cz), protected);
         self.drain_evictions(&mut updates);
 
@@ -285,7 +285,7 @@ impl WorldMeshManager {
 
         let cam_cx = (camera_pos.x / 16.0).floor() as i32;
         let cam_cz = (camera_pos.z / 16.0).floor() as i32;
-        let protected = (self.settings.near_detail_chunks as i32).max(2);
+        let protected = i32::try_from(self.settings.near_detail_chunks).unwrap_or(i32::MAX).max(2);
         self.store.evict_lru_to_budget((cam_cx, cam_cz), protected);
         self.drain_evictions(&mut updates);
 
@@ -357,8 +357,8 @@ impl WorldMeshManager {
         cz: i32,
         camera_chunk: (i32, i32),
     ) -> Option<MeshKind> {
-        let dx = (cx - camera_chunk.0).unsigned_abs();
-        let dz = (cz - camera_chunk.1).unsigned_abs();
+        let dx = cx.abs_diff(camera_chunk.0);
+        let dz = cz.abs_diff(camera_chunk.1);
         let dist = dx.max(dz);
 
         let max_dist = self.settings.render_distance_chunks.max(1);
@@ -367,12 +367,8 @@ impl WorldMeshManager {
         }
 
         let near = self.settings.near_detail_chunks.max(1).min(max_dist);
-        if dist <= near {
+        if dist <= near || !self.settings.distant_horizons_lods {
             return Some(MeshKind::Full);
-        }
-
-        if !self.settings.distant_horizons_lods {
-            return None;
         }
 
         // Quality bias (`1..=4`, default 3) scales the 2x / 4x transition rings smoothly.

@@ -549,13 +549,6 @@ impl SessionEngine {
             recenter_cameras_around(project, anchor);
         }
 
-        // Smart default: for massive worlds (> 1,500 chunks), default near_detail_chunks = 32
-        // so distant rings use fast 2x/4x/8x LODs for 100+ FPS (inspector slider remains editable).
-        if world.store().chunk_count() > 1_500 && project.world.near_detail_chunks >= 32 {
-            project.world.near_detail_chunks = 32;
-            world.update_settings(project.world.clone());
-        }
-
         // Synchronously mesh all initially loaded chunks so frame 1 is populated cleanly!
         let updates = world.flush_sync(anchor);
         self.pending_gpu_uploads.clear();

@@ -1170,8 +1170,51 @@ impl Default for SceneVisibility {
     }
 }
 
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SceneLight {
+    #[default]
+    Other,
+    Torch,
+    SoulTorch,
+    Lantern,
+    SoulLantern,
+    SeaLantern,
+    Glowstone,
+    RedstoneLamp,
+    Froglight,
+    Shroomlight,
+    EndRod,
+    Fire,
+}
+
+impl SceneLight {
+    pub const ALL: [(Self, &'static str); 12] = [
+        (Self::Torch, "Torches"), (Self::SoulTorch, "Soul torches"),
+        (Self::Lantern, "Lanterns"), (Self::SoulLantern, "Soul lanterns"),
+        (Self::SeaLantern, "Sea lanterns"), (Self::Glowstone, "Glowstone"),
+        (Self::RedstoneLamp, "Redstone lamps"), (Self::Froglight, "Froglights"),
+        (Self::Shroomlight, "Shroomlights"), (Self::EndRod, "End rods"),
+        (Self::Fire, "Fire and lava"), (Self::Other, "Other block lights"),
+    ];
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SceneLightMix {
+    pub strength: [f32; 12],
+}
+
+impl Default for SceneLightMix {
+    fn default() -> Self {
+        Self { strength: [1.0; 12] }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookSettings {
+    #[serde(default)]
+    pub lights: SceneLightMix,
     #[serde(default)]
     pub style: VisualStyle,
     #[serde(default)]
@@ -1210,6 +1253,7 @@ impl LookSettings {
         match preset {
             LookPresetKind::CinematicVibrant => Self {
                 style: VisualStyle::Vibrant,
+                lights: SceneLightMix::default(),
                 clock: None,
                 custom_sun: false,
                 lens: LensEffects::default(),
@@ -1235,6 +1279,7 @@ impl LookSettings {
             },
             LookPresetKind::GoldenHourHdr => Self {
                 style: VisualStyle::Vibrant,
+                lights: SceneLightMix::default(),
                 clock: None,
                 custom_sun: false,
                 lens: LensEffects::default(),
@@ -1260,6 +1305,7 @@ impl LookSettings {
             },
             LookPresetKind::NoonArchitect => Self {
                 style: VisualStyle::Vibrant,
+                lights: SceneLightMix::default(),
                 clock: None,
                 custom_sun: false,
                 lens: LensEffects::default(),
@@ -1285,6 +1331,7 @@ impl LookSettings {
             },
             LookPresetKind::MoodyOvercast => Self {
                 style: VisualStyle::Vibrant,
+                lights: SceneLightMix::default(),
                 clock: None,
                 custom_sun: false,
                 lens: LensEffects::default(),
@@ -1310,6 +1357,7 @@ impl LookSettings {
             },
             LookPresetKind::NeonNight | LookPresetKind::Custom => Self {
                 style: VisualStyle::Vibrant,
+                lights: SceneLightMix::default(),
                 clock: None,
                 custom_sun: false,
                 lens: LensEffects::default(),

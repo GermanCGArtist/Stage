@@ -278,8 +278,7 @@ state_id\tblock_name\tproperties
         assert_eq!(registry.get(9).render_layer, RenderLayer::Cutout);
         assert!(registry.get(12).is_glass());
         assert_eq!(registry.get(13).emissive, 255);
-        // Chest should have 12 baked quads (6 body + 6 protruding 3D latch)
-        assert_eq!(registry.get(14).quad_count, 12);
+        assert_eq!(registry.get(14).quad_count, 15);
     }
 
     #[test]
@@ -303,21 +302,34 @@ state_id\tblock_name\tproperties
 9\tminecraft:spruce_wall_sign\tfacing=east
 10\tminecraft:white_banner\trotation=0
 11\tminecraft:cyan_wall_banner\tfacing=south
+12\tminecraft:chest\tfacing=east,type=right
 ";
         let entries = parse_blockstates_tsv(tsv);
-        let (_atlas, registry) = build_assets(&stack, &entries, &AssetBuildConfig::default());
+        let (atlas, registry) = build_assets(&stack, &entries, &AssetBuildConfig::default());
 
-        // Chests: 12 quads (body + 3D latch), non-missing textures
-        for sid in [1u32, 2, 3, 4] {
+        for (sid, count) in [(1, 15), (2, 12), (3, 15), (4, 15), (5, 10), (12, 12)] {
             let vis = registry.get(sid);
-            assert_eq!(vis.quad_count, 12, "chest state {sid} should have 12 quads");
-            assert_ne!(vis.face_textures[0], TILE_MISSING);
+            assert_eq!(vis.quad_count, count, "container state {sid}");
+            for quad in registry.baked_quads(vis) {
+                assert_ne!(quad.tile_id, TILE_MISSING, "container state {sid}");
+                let [u0, v0, _, _] = atlas.tile_uv_rect(quad.tile_id);
+                let x = (u0 * atlas.width as f32).round() as usize;
+                let y = (v0 * atlas.height as f32).round() as usize;
+                for row in y..y + atlas.tile_size as usize {
+                    let start = (row * atlas.width as usize + x) * 4;
+                    let end = start + atlas.tile_size as usize * 4;
+                    assert!(
+                        atlas.albedo_rgba[start..end].chunks_exact(4).all(|px| px[3] == 255),
+                        "transparent pixels in state {sid}, face {}, tile {}",
+                        quad.normal_id,
+                        quad.tile_id
+                    );
+                }
+            }
         }
         // Ender chest is emissive
         assert!(registry.get(4).emissive > 0);
-        // Shulker box: 6 quads, full occluder, real blue shulker texture
         let shulker = registry.get(5);
-        assert_eq!(shulker.quad_count, 6);
         assert!(shulker.occludes_neighbor());
         assert_ne!(shulker.face_textures[0], TILE_MISSING);
         // Beds: either Mojang JSON bed geometry (26.3+, 15 quads) or synthesized mattress+pillow+legs (18-24 quads)

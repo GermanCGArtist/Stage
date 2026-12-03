@@ -47,6 +47,37 @@ enum Projection {
     Axis,
 }
 
+fn flight_movement(input: &egui::InputState, arrows: bool) -> Vec3 {
+    use egui::Key;
+    if !input.focused || input.modifiers.command {
+        return Vec3::ZERO;
+    }
+    let down = |key| input.key_down(key);
+    let axis = |positive, negative| i32::from(positive) as f32 - i32::from(negative) as f32;
+    Vec3::new(
+        axis(
+            down(Key::W) || arrows && down(Key::ArrowUp),
+            down(Key::S) || arrows && down(Key::ArrowDown),
+        ),
+        axis(
+            down(Key::D) || arrows && down(Key::ArrowRight),
+            down(Key::A) || arrows && down(Key::ArrowLeft),
+        ),
+        axis(down(Key::E), down(Key::Q)),
+    )
+}
+
+fn move_fly_camera(camera: &mut FlyCamState, movement: Vec3, dt: f32, modifiers: egui::Modifiers) {
+    let speed_scale = if modifiers.alt { 0.2 } else { 1.0 };
+    camera.apply_wasd_qe(
+        movement.x,
+        movement.y,
+        movement.z,
+        dt.clamp(0.0, 0.05) * speed_scale,
+        modifiers.shift && !modifiers.alt,
+    );
+}
+
 struct WalkNavigation {
     camera: FlyCamState,
     roll_deg: f32,
@@ -379,21 +410,9 @@ impl ViewportState {
             walk.camera.apply_look_delta(delta.x, delta.y, sensitivity);
             walk.camera.adjust_speed_scroll(i.raw_scroll_delta.y);
 
-            use egui::Key;
-            let fwd = (i.key_down(Key::W) || i.key_down(Key::ArrowUp)) as i32
-                - (i.key_down(Key::S) || i.key_down(Key::ArrowDown)) as i32;
-            let right = (i.key_down(Key::D) || i.key_down(Key::ArrowRight)) as i32
-                - (i.key_down(Key::A) || i.key_down(Key::ArrowLeft)) as i32;
-            let up = i.key_down(Key::E) as i32 - i.key_down(Key::Q) as i32;
-            if !i.modifiers.command && (fwd != 0 || right != 0 || up != 0) {
-                let speed_scale = if i.modifiers.alt { 0.2 } else { 1.0 };
-                walk.camera.apply_wasd_qe(
-                    fwd as f32,
-                    right as f32,
-                    up as f32,
-                    i.stable_dt.clamp(0.0, 0.05) * speed_scale,
-                    i.modifiers.shift && !i.modifiers.alt,
-                );
+            let movement = flight_movement(i, true);
+            if movement != Vec3::ZERO {
+                move_fly_camera(&mut walk.camera, movement, i.stable_dt, i.modifiers);
                 ui.ctx().request_repaint();
             }
         });
@@ -477,12 +496,33 @@ pub fn show_viewport(
     } else if navigation_enabled {
         use egui::Key;
         let (scroll_y, modifiers) = ui.input(|i| (i.raw_scroll_delta.y, i.modifiers));
+        let freelook = resp.dragged_by(egui::PointerButton::Secondary);
+        let can_move = (resp.hovered() || freelook) && !ui.ctx().wants_keyboard_input();
+        let (movement, dt) = ui.input(|input| (flight_movement(input, false), input.stable_dt));
+        if can_move && (freelook || movement != Vec3::ZERO) {
+            if !state.fly_cam_mode || state.timeline_camera {
+                state.begin_fly(state.current_camera_pose(project));
+            }
+            if freelook {
+                let delta = resp.drag_delta();
+                let sensitivity = 0.24 * state.fly_cam.fov_deg / 68.0;
+                state
+                    .fly_cam
+                    .apply_look_delta(delta.x, delta.y, sensitivity);
+                if !modifiers.ctrl {
+                    state.fly_cam.adjust_speed_scroll(scroll_y);
+                }
+            }
+            move_fly_camera(&mut state.fly_cam, movement, dt, modifiers);
+            ui.ctx().request_repaint();
+        }
         let middle_drag = resp.dragged_by(egui::PointerButton::Middle);
-        let zoom_scroll = if resp.hovered() && !modifiers.ctrl {
-            scroll_y
-        } else {
-            0.0
-        };
+        let zoom_scroll =
+            if resp.hovered() && !freelook && movement == Vec3::ZERO && !modifiers.ctrl {
+                scroll_y
+            } else {
+                0.0
+            };
         if middle_drag || zoom_scroll != 0.0 {
             state.ensure_orbit(project);
             let delta = resp.drag_delta();
@@ -558,7 +598,9 @@ pub fn show_viewport(
     }
 
     let camera = state.current_camera_pose(project);
-    let mut tod = project.effective_look_at(project.timeline.playhead_secs, None).time_of_day;
+    let mut tod = project
+        .effective_look_at(project.timeline.playhead_secs, None)
+        .time_of_day;
     let painter = ui.painter_at(rect);
 
     // 2. Render live 3D wgpu HDR scene via `egui_wgpu::CallbackTrait`!
@@ -841,7 +883,7 @@ pub fn show_viewport(
     let hint = if state.walk_active() {
         "WASD+QE | ENTER CONFIRM | ESC CANCEL"
     } else {
-        "MMB ORBIT | SHIFT+MMB PAN | SHIFT+` WALK"
+        "WASD+QE MOVE | RMB LOOK | MMB ORBIT"
     };
     let coord_line = format!(
         "XYZ ({:.0}, {:.0}, {:.0}) · {} ({:.0}%) · TOD {:02.0}:{:02.0}",
@@ -981,6 +1023,50 @@ fn paint_hud_plate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wasd_moves_the_hovered_viewport_and_the_pose_can_be_captured() {
+        let ctx = egui::Context::default();
+        let palette = Palette::for_preset(crate::theme::ThemePreset::SynthTerminal);
+        let mut project = StageProject::demo_citadel();
+        let mut state = ViewportState::default();
+        let original = state.current_camera_pose(&project);
+        let mut frame = |events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_viewport(
+                        ui,
+                        &palette,
+                        &mut project,
+                        &mut state,
+                        None,
+                        false,
+                        0.0,
+                        true,
+                    );
+                });
+            });
+        };
+        frame(vec![egui::Event::PointerMoved(Pos2::new(320.0, 240.0))]);
+        frame(vec![egui::Event::Key {
+            key: egui::Key::W,
+            physical_key: Some(egui::Key::W),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+
+        assert!(state.has_manual_view());
+        let pose = state.current_camera_pose(&project);
+        assert!((pose.position - original.position).dot(original.forward()) > 0.0);
+        let key = project.capture_camera_key(0, pose).unwrap();
+        assert_eq!(project.camera_tracks[0].keyframes[key].position, pose.position);
+    }
 
     #[test]
     fn orbit_and_fly_take_over_without_changing_the_view() {

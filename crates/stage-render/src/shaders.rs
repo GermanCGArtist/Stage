@@ -46,6 +46,8 @@ pub struct FrameUniforms {
     pub lens_effects: [f32; 4],
     /// Streak direction in normalized screen units, vanilla mode, unused.
     pub lens_style: [f32; 4],
+    /// Three rows of four per-source light gains, indexed by SceneLight.
+    pub light_mix: [[f32; 4]; 3],
 }
 
 /// Per-cascade uniforms allow all shadow passes to share one encoder.
@@ -85,6 +87,7 @@ struct FrameUniforms {
     orthographic_view: vec4<f32>,
     lens_effects: vec4<f32>,
     lens_style: vec4<f32>,
+    light_mix: array<vec4<f32>, 3>,
 };
 "#;
 
@@ -419,18 +422,25 @@ fn decode_normal(normal_id: u32) -> vec3<f32> {{
     }}
 }}
 
+fn light_gain(source: u32) -> f32 {{
+    let index = min(source, 11u);
+    return frame.light_mix[index / 4u][index % 4u];
+}}
+
 @vertex
 fn vs_terrain(in: TerrainVsIn) -> TerrainVsOut {{
     let normal_id = in.normal_ao_light & 7u;
     let ao = f32((in.normal_ao_light >> 8u) & 255u) / 255.0;
-    let block_light = f32((in.normal_ao_light >> 16u) & 15u) / 15.0;
+    let baked_source = (in.normal_ao_light >> 28u) & 15u;
+    let block_light = f32((in.normal_ao_light >> 16u) & 15u) / 15.0 * sqrt(light_gain(baked_source));
     let sky_light = f32((in.normal_ao_light >> 20u) & 15u) / 15.0;
     let flags = (in.normal_ao_light >> 24u) & 255u;
 
     let r = f32(in.tint_emissive & 255u) / 255.0;
     let g = f32((in.tint_emissive >> 8u) & 255u) / 255.0;
     let b = f32((in.tint_emissive >> 16u) & 255u) / 255.0;
-    let emissive = f32((in.tint_emissive >> 24u) & 255u) / 255.0;
+    let emitter = (in.normal_ao_light >> 4u) & 15u;
+    let emissive = f32((in.tint_emissive >> 24u) & 255u) / 255.0 * light_gain(emitter);
 
     var wpos = in.pos;
     let t = frame.camera_pos_time.w;
@@ -439,11 +449,6 @@ fn vs_terrain(in: TerrainVsIn) -> TerrainVsOut {{
         wpos.x += sin(t * 2.0 + phase) * 0.042;
         wpos.z += cos(t * 1.65 + phase * 1.2) * 0.032;
     }}
-    if ((flags & 1u) != 0u && normal_id == 0u) {{
-        wpos.y += (sin(t * 2.1 + wpos.x * 0.72 + wpos.z * 0.38) * 0.024
-                 + cos(t * 1.65 - wpos.z * 0.85 + wpos.x * 0.30) * 0.018) - 0.04;
-    }}
-
     var out: TerrainVsOut;
     out.clip_pos = frame.view_proj * vec4<f32>(wpos, 1.0);
     out.world_pos = wpos;
@@ -592,8 +597,12 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
 
     // Warm Torch/Lantern Block Light + HDR Emissive Glow (> 1.0 linear HDR for bloom)
     let bl_curve = block_light * block_light;
-    let warm_block_light = vec3<f32>(1.28, 0.68, 0.26) * bl_curve * 1.25 * mix(0.55, 1.0, ao);
-    let emissive_hdr = base_albedo * (emissive * 5.0) + vec3<f32>(1.0, 0.72, 0.32) * (emissive * emissive * 1.35);
+    let source = in.flags >> 4u;
+    let cool_light = source == 2u || source == 4u || source == 5u || source == 10u;
+    let local_tint = select(vec3<f32>(1.28, 0.68, 0.26), vec3<f32>(0.62, 0.93, 1.24), cool_light);
+    let warm_block_light = local_tint * bl_curve * 1.25 * mix(0.55, 1.0, ao);
+    let texel_glow = smoothstep(0.16, 0.7, max(base_albedo.r, max(base_albedo.g, base_albedo.b)));
+    let emissive_hdr = base_albedo * (emissive * 3.8) + local_tint * (texel_glow * emissive * 0.55);
 
     var lit = base_albedo * (direct_sun + hemi_ambient + warm_block_light)
             + sss
@@ -675,7 +684,9 @@ fn fs_translucent(in: TerrainVsOut) -> @location(0) vec4<f32> {{
 
         let shadow = sample_csm_shadow(in.world_pos, base_normal, sun_dir);
         let skylight = in.ao_sky_block_emissive.y;
-        let light = 0.30 + skylight * (0.25 + 0.45 * sun_vis * mix(0.55, 1.0, shadow));
+        let local_light = in.ao_sky_block_emissive.z;
+        let light = 0.30 + skylight * (0.25 + 0.45 * sun_vis * mix(0.55, 1.0, shadow))
+                    + local_light * local_light * 0.35;
         let deep_blue = vec3<f32>(0.014, 0.080, 0.175);
         let shallow_blue = vec3<f32>(0.045, 0.225, 0.335);
         let biome_tint = mix(vec3<f32>(1.0), clamp(in.tint_rgb * 2.5, vec3<f32>(0.48), vec3<f32>(1.3)), 0.32);

@@ -5,6 +5,9 @@ use stage_assets::{
     BLOCK_FLAG_LOD, BLOCK_FLAG_WATER, BlockRegistryVisuals, FaceDir, RenderLayer, TILE_WHITE,
 };
 
+use stage_types::SceneLight;
+
+use crate::lighting::LightSources;
 use crate::mesher::{ChunkMeshUpload, MeshKind, TerrainVertex};
 use crate::store::ChunkNeighborhood;
 
@@ -14,9 +17,47 @@ struct SurfaceSample {
     solid_y: i32,
     solid_rgb: [u8; 3],
     solid_emissive: u8,
+    emitter: SceneLight,
+    solid_light: SampleLight,
     has_water: bool,
     water_y: i32,
     water_rgb: [u8; 3],
+    water_light: SampleLight,
+    mixed_water: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SampleLight {
+    block: u8,
+    sky: u8,
+    source: SceneLight,
+}
+
+#[derive(Default)]
+struct LightSample {
+    strongest: u8,
+    source_pos: [i32; 3],
+    sky_sum: u16,
+    count: u16,
+}
+
+impl LightSample {
+    fn add(&mut self, pos: [i32; 3], (block, sky): (u8, u8)) {
+        if block > self.strongest {
+            self.strongest = block;
+            self.source_pos = pos;
+        }
+        self.sky_sum += u16::from(sky);
+        self.count += 1;
+    }
+
+    fn finish(&self, sources: &mut LightSources<'_>) -> SampleLight {
+        SampleLight {
+            block: self.strongest,
+            sky: self.sky_sum.checked_div(self.count).unwrap_or(0) as u8,
+            source: sources.at(self.source_pos, self.strongest),
+        }
+    }
 }
 
 /// Normalizes any requested LOD step to supported powers of two (`2`, `4`, or `8`).
@@ -40,9 +81,7 @@ pub fn mesh_chunk_lod(
     raw_step: u8,
 ) -> ChunkMeshUpload {
     let step = normalize_lod_step(raw_step);
-    let step_i = step as i32;
-    let cells = (16 / step) as usize; // 8, 4, or 2
-    let grid_dim = cells + 2; // 1-cell border ring for seamless cliff skirts
+    let mut step_i = i32::from(step);
 
     let center = hood.center();
     let cx = center.cx();
@@ -61,24 +100,28 @@ pub fn mesh_chunk_lod(
         center.max_y() as f32
     };
 
-    let mut upload =
-        ChunkMeshUpload::empty(cx, cz, MeshKind::Lod(step), min_y_bound, max_y_bound);
+    let mut upload = ChunkMeshUpload::empty(cx, cz, MeshKind::Lod(step), min_y_bound, max_y_bound);
 
     if center.min_non_air_y >= center.max_non_air_y {
         return upload;
     }
 
-    // Sample downsampled surface grid including 1-cell border from neighbors.
-    let mut grid = vec![SurfaceSample::default(); grid_dim * grid_dim];
-    for gz in 0..grid_dim {
-        let local_z0 = (gz as i32 - 1) * step_i;
-        for gx in 0..grid_dim {
-            let local_x0 = (gx as i32 - 1) * step_i;
-            grid[gz * grid_dim + gx] = sample_coarse_cell(hood, registry, local_x0, local_z0, step_i);
-        }
+    let mut sources = LightSources::new(hood, registry);
+    let mut grid = sample_grid(hood, registry, step_i, &mut sources);
+    let has_shore = grid.iter().any(|cell| cell.has_water)
+        && grid
+            .iter()
+            .any(|cell| cell.mixed_water || cell.has_solid && !cell.has_water);
+    if has_shore {
+        // Keep the true column footprints on shorelines so a coarse tile cannot paint
+        // water across land or push a dry cliff through the adjacent water surface.
+        step_i = 1;
+        grid = sample_grid(hood, registry, step_i, &mut sources);
     }
+    let cells = (16 / step_i) as usize;
+    let grid_dim = cells + 2;
 
-    let step_f = step as f32;
+    let step_f = step_i as f32;
     let tile_white = TILE_WHITE as f32;
 
     for gz in 0..cells {
@@ -94,12 +137,16 @@ pub fn mesh_chunk_lod(
             if cell.has_solid {
                 let top_y = (cell.solid_y + 1) as f32;
                 let tint = TerrainVertex::pack_tint_emissive(cell.solid_rgb, cell.solid_emissive);
-                let nl_top = TerrainVertex::pack_normal_ao_light(
-                    FaceDir::Up as u8,
-                    255,
-                    cell.solid_emissive >> 4,
-                    15,
-                    BLOCK_FLAG_LOD,
+                let nl_top = TerrainVertex::with_light_sources(
+                    TerrainVertex::pack_normal_ao_light(
+                        FaceDir::Up as u8,
+                        255,
+                        cell.solid_light.block,
+                        cell.solid_light.sky,
+                        BLOCK_FLAG_LOD,
+                    ),
+                    cell.emitter,
+                    cell.solid_light.source,
                 );
 
                 // Top +Y face
@@ -150,12 +197,16 @@ pub fn mesh_chunk_lod(
                         (cell.solid_y + 1 - step_i.max(2)) as f32
                     };
 
-                    let nl_side = TerrainVertex::pack_normal_ao_light(
-                        dir as u8,
-                        220,
-                        cell.solid_emissive >> 4,
-                        14,
-                        BLOCK_FLAG_LOD,
+                    let nl_side = TerrainVertex::with_light_sources(
+                        TerrainVertex::pack_normal_ao_light(
+                            dir as u8,
+                            220,
+                            cell.solid_light.block,
+                            cell.solid_light.sky,
+                            BLOCK_FLAG_LOD,
+                        ),
+                        cell.emitter,
+                        cell.solid_light.source,
                     );
                     let positions: [[f32; 3]; 4] = match dir {
                         FaceDir::East => [
@@ -195,15 +246,19 @@ pub fn mesh_chunk_lod(
                 }
             }
 
-            if cell.has_water && (!cell.has_solid || cell.water_y >= cell.solid_y) {
+            if cell.has_water && (!cell.has_solid || cell.water_y > cell.solid_y) {
                 let wy = (cell.water_y as f32) + 0.88;
                 let tint = TerrainVertex::pack_tint_emissive(cell.water_rgb, 0);
-                let nl_water = TerrainVertex::pack_normal_ao_light(
-                    FaceDir::Up as u8,
-                    255,
-                    0,
-                    15,
-                    BLOCK_FLAG_WATER | BLOCK_FLAG_LOD,
+                let nl_water = TerrainVertex::with_light_sources(
+                    TerrainVertex::pack_normal_ao_light(
+                        FaceDir::Up as u8,
+                        255,
+                        cell.water_light.block,
+                        cell.water_light.sky,
+                        BLOCK_FLAG_WATER | BLOCK_FLAG_LOD,
+                    ),
+                    SceneLight::Other,
+                    cell.water_light.source,
                 );
                 let w_verts = [
                     TerrainVertex {
@@ -239,12 +294,36 @@ pub fn mesh_chunk_lod(
     upload
 }
 
+fn sample_grid(
+    hood: &ChunkNeighborhood,
+    registry: &BlockRegistryVisuals,
+    step: i32,
+    sources: &mut LightSources<'_>,
+) -> Vec<SurfaceSample> {
+    let dim = (16 / step + 2) as usize;
+    let mut grid = Vec::with_capacity(dim * dim);
+    for z in 0..dim {
+        for x in 0..dim {
+            grid.push(sample_coarse_cell(
+                hood,
+                registry,
+                (x as i32 - 1) * step,
+                (z as i32 - 1) * step,
+                step,
+                sources,
+            ));
+        }
+    }
+    grid
+}
+
 fn sample_coarse_cell(
     hood: &ChunkNeighborhood,
     registry: &BlockRegistryVisuals,
     local_x0: i32,
     local_z0: i32,
     step: i32,
+    sources: &mut LightSources<'_>,
 ) -> SurfaceSample {
     // Pick up to 4 representative columns inside the coarse `step x step` footprint
     // for fast, anti-aliased surface height & color averaging.
@@ -269,14 +348,19 @@ fn sample_coarse_cell(
     let mut sg = 0u32;
     let mut sb = 0u32;
     let mut max_emissive = 0u8;
+    let mut emitter = SceneLight::Other;
+    let mut solid_light = LightSample::default();
+    let mut water_light = LightSample::default();
 
     let mut water_count = 0u32;
     let mut best_water_y = i32::MIN;
+    let mut lowest_water_y = i32::MAX;
     let mut wr = 0u32;
     let mut wg = 0u32;
     let mut wb = 0u32;
 
-    for (ox, oz) in offsets {
+    let sample_count = if step == 1 { 1 } else { 4 };
+    for (ox, oz) in offsets.into_iter().take(sample_count) {
         let lx = local_x0 + ox;
         let lz = local_z0 + oz;
         // Clamp neighbor probes to the 3x3 neighborhood range `[-16..31]`
@@ -299,6 +383,9 @@ fn sample_coarse_cell(
                     found_water_here = true;
                     water_count += 1;
                     best_water_y = best_water_y.max(wy);
+                    lowest_water_y = lowest_water_y.min(wy);
+                    let pos = [lx, wy + 1, lz];
+                    water_light.add(pos, hood.get_light(pos[0], pos[1], pos[2]));
                     wr += vis.lod_color[0] as u32;
                     wg += vis.lod_color[1] as u32;
                     wb += vis.lod_color[2] as u32;
@@ -314,7 +401,12 @@ fn sample_coarse_cell(
                 sr += vis.lod_color[0] as u32;
                 sg += vis.lod_color[1] as u32;
                 sb += vis.lod_color[2] as u32;
-                max_emissive = max_emissive.max(vis.emissive);
+                let pos = [lx, wy + 1, lz];
+                solid_light.add(pos, hood.get_light(pos[0], pos[1], pos[2]));
+                if vis.emissive > max_emissive {
+                    max_emissive = vis.emissive;
+                    emitter = registry.light_source(sid);
+                }
                 break;
             }
         }
@@ -330,6 +422,12 @@ fn sample_coarse_cell(
         out.solid_y = best_solid_y;
         out.solid_rgb = [r as u8, g as u8, b as u8];
         out.solid_emissive = max_emissive;
+        out.emitter = emitter;
+        out.solid_light = solid_light.finish(sources);
+        if max_emissive >> 4 > out.solid_light.block {
+            out.solid_light.block = max_emissive >> 4;
+            out.solid_light.source = emitter;
+        }
     }
     if let (Some(r), Some(g), Some(b)) = (
         wr.checked_div(water_count),
@@ -339,6 +437,8 @@ fn sample_coarse_cell(
         out.has_water = true;
         out.water_y = best_water_y;
         out.water_rgb = [r as u8, g as u8, b as u8];
+        out.water_light = water_light.finish(sources);
+        out.mixed_water = water_count < sample_count as u32 || lowest_water_y != best_water_y;
     }
     out
 }
