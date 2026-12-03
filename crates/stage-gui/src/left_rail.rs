@@ -584,7 +584,11 @@ fn ui_looks_tab(
         }
 
         if resp.clicked() {
-            project.look = sample;
+            project.look = LookSettings {
+                style: project.look.style,
+                lens: project.look.lens,
+                ..sample
+            };
             actions.push(LeftRailAction::StatusNotice(format!(
                 "Applied look preset: {}",
                 preset.name()

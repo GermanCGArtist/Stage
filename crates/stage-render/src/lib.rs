@@ -158,6 +158,17 @@ mod tests {
             true,
         );
 
+        let mut look = proj.look;
+        look.lens = stage_types::LensEffects {
+            streaks: 0.8, streak_angle_deg: 27.0, flares: 0.6,
+            vignette: 0.5, chromatic_aberration: 0.4,
+        };
+        look.time_of_day = 12.0;
+        assert!(compute_sun_direction(&look).y > 0.8);
+        look.time_of_day = 0.0;
+        assert!(compute_sun_direction(&look).y < -0.8);
+        look.time_of_day = 10.0;
+
         let frame = RenderFrameParams {
             camera: CameraPose {
                 position: Vec3::new(-45.0, 96.0, 68.0),
@@ -167,7 +178,7 @@ mod tests {
                 fov_deg: 68.0,
             },
             orthographic_height: None,
-            look: proj.look,
+            look,
             time_secs: 1.5,
             render_distance_chunks: 32,
             entities: vec![
@@ -206,10 +217,11 @@ mod tests {
         let sdr_tex = renderer.render_offscreen_sdr(&ctx.device, &ctx.queue, 320, 180, &frame);
         assert_eq!(sdr_tex.format(), wgpu::TextureFormat::Rgba8Unorm);
 
-        let ortho = RenderFrameParams {
+        let mut ortho = RenderFrameParams {
             orthographic_height: Some(125.0),
             ..frame
         };
+        ortho.look.style = stage_types::VisualStyle::Vanilla;
         let ortho_tex = renderer.render_offscreen_sdr(&ctx.device, &ctx.queue, 256, 192, &ortho);
         assert_eq!(ortho_tex.format(), wgpu::TextureFormat::Rgba8Unorm);
 

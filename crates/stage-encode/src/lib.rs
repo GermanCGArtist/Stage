@@ -141,6 +141,7 @@ Encoders:
             peak_nits: 1000.0,
             tonemapper: TonemapperKind::AgxPunchy,
             contrast: 1.08,
+            vanilla: false,
             custom_ffmpeg_path: None,
         };
 
@@ -216,6 +217,7 @@ Encoders:
                 peak_nits: look.peak_nits,
                 tonemapper: look.tonemapper,
                 contrast: look.contrast,
+                vanilla: false,
                 custom_ffmpeg_path: None,
             };
 

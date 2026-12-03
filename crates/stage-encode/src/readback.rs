@@ -55,7 +55,7 @@ struct ColorspaceUniforms {
     peak_nits: f32,
     sdr_white_nits: f32,
     contrast: f32,
-    _pad: f32,
+    vanilla: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +65,7 @@ pub struct ConversionParams {
     pub peak_nits: f32,
     pub sdr_white_nits: f32,
     pub contrast: f32,
+    pub vanilla: bool,
 }
 
 impl Default for ConversionParams {
@@ -75,6 +76,7 @@ impl Default for ConversionParams {
             peak_nits: 1000.0,
             sdr_white_nits: 203.0,
             contrast: 1.05,
+            vanilla: false,
         }
     }
 }
@@ -132,7 +134,7 @@ impl GpuReadbackRing {
                 peak_nits: 1000.0,
                 sdr_white_nits: 203.0,
                 contrast: 1.0,
-                _pad: 0.0,
+                vanilla: 0,
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -270,7 +272,7 @@ impl GpuReadbackRing {
             peak_nits: params.peak_nits,
             sdr_white_nits: params.sdr_white_nits,
             contrast: params.contrast,
-            _pad: 0.0,
+            vanilla: u32::from(params.vanilla),
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
 

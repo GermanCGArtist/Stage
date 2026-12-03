@@ -135,11 +135,46 @@ impl StageProject {
         Some(index)
     }
 
+    pub fn duplicate_camera_key(
+        &mut self,
+        track_index: usize,
+        key_index: usize,
+        time: f64,
+    ) -> Option<usize> {
+        let time = self.timeline.snap_time(time);
+        let tolerance = self.timeline.frame_duration() * 0.5;
+        let track = self.camera_tracks.get_mut(track_index)?;
+        if track.locked
+            || track
+                .keyframes
+                .iter()
+                .any(|key| (key.time_secs - time).abs() < tolerance)
+        {
+            return None;
+        }
+        let mut key = track.keyframes.get(key_index)?.clone();
+        let number = (1..)
+            .find(|n| {
+                !track
+                    .keyframes
+                    .iter()
+                    .any(|key| key.id == format!("key_{n}"))
+            })
+            .unwrap();
+        key.id = format!("key_{number}");
+        key.time_secs = time;
+        let index = track
+            .keyframes
+            .partition_point(|other| other.time_secs < time);
+        track.keyframes.insert(index, key);
+        Some(index)
+    }
+
     pub fn delete_camera_key(&mut self, track_index: usize, key_index: usize) -> bool {
         let Some(track) = self.camera_tracks.get_mut(track_index) else {
             return false;
         };
-        if track.locked || track.keyframes.len() <= 1 || key_index >= track.keyframes.len() {
+        if track.locked || key_index >= track.keyframes.len() {
             return false;
         }
         track.keyframes.remove(key_index);
@@ -150,11 +185,18 @@ impl StageProject {
         let Some(track) = self.camera_tracks.get(track_index) else {
             return false;
         };
-        if track.locked || self.camera_tracks.len() == 1 {
+        if track.locked {
             return false;
         }
         let removed = self.camera_tracks.remove(track_index);
-        let fallback = &self.camera_tracks[0];
+        let Some(fallback) = self
+            .camera_tracks
+            .iter()
+            .find(|track| !track.keyframes.is_empty())
+        else {
+            self.camera_cuts.clear();
+            return true;
+        };
         for cut in &mut self.camera_cuts {
             if cut.track_id == removed.id {
                 cut.track_id.clone_from(&fallback.id);
@@ -202,8 +244,13 @@ impl StageProject {
             cut.end_secs = time;
             end
         } else {
-            if time > 0.0 && self.camera_cuts.is_empty() {
-                let fallback = &self.camera_tracks[0];
+            if time > 0.0
+                && self.camera_cuts.is_empty()
+                && let Some(fallback) = self
+                    .camera_tracks
+                    .iter()
+                    .find(|track| !track.keyframes.is_empty())
+            {
                 self.camera_cuts.push(CameraCut {
                     id: "cut_01".into(),
                     track_id: fallback.id.clone(),
@@ -262,14 +309,14 @@ impl StageProject {
     }
 
     pub fn delete_director_cut(&mut self, index: usize) -> bool {
-        if index >= self.camera_cuts.len() || self.camera_cuts.len() <= 1 {
+        if index >= self.camera_cuts.len() {
             return false;
         }
         let removed = self.camera_cuts.remove(index);
         if index > 0 {
             self.camera_cuts[index - 1].end_secs = removed.end_secs;
-        } else {
-            self.camera_cuts[0].start_secs = removed.start_secs;
+        } else if let Some(next) = self.camera_cuts.first_mut() {
+            next.start_secs = removed.start_secs;
         }
         true
     }
@@ -341,5 +388,56 @@ mod tests {
         let progress =
             eval_time_remap_norm(&timeline.time_remap, time / timeline.target_duration_secs);
         assert!((progress - fraction).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_timeline_can_delete_its_last_key_cut_and_camera() {
+        let mut project = StageProject::demo_citadel();
+        project.camera_tracks.clear();
+        project.camera_cuts.clear();
+        project.timeline.playhead_secs = 0.0;
+        let track = project.create_camera(pose(42.0));
+        assert_eq!(project.assign_director_camera(track), Some(0));
+        assert_eq!(project.duplicate_camera_key(track, 0, 3.0), Some(1));
+        assert_ne!(
+            project.camera_tracks[track].keyframes[0].id,
+            project.camera_tracks[track].keyframes[1].id
+        );
+        assert!(project.delete_camera_key(track, 0));
+        assert!(project.delete_camera_key(track, 0));
+        assert!(project.active_camera_at(3.0).is_none());
+        assert!(project.delete_director_cut(0));
+        assert!(project.delete_camera(track));
+        assert!(project.camera_tracks.is_empty());
+        assert!(project.camera_cuts.is_empty());
+    }
+
+    #[test]
+    fn manual_replay_and_keyed_clocks_resolve_independently() {
+        let mut project = StageProject::demo_citadel();
+        project.look_keyframes.clear();
+        project.timeline.playhead_secs = 2.0;
+        project.capture_sky_cue(22.0, 0.0);
+        project.timeline.playhead_secs = 6.0;
+        project.capture_sky_cue(2.0, 1.0);
+        project.look.clock = Some(crate::ClockSource::Timeline);
+        let look = project.effective_look_at(4.0, Some((12.0, 0.0)));
+        assert_eq!(look.time_of_day, 0.0);
+        assert_eq!(look.weather_rain, 0.5);
+        project.look.clock = Some(crate::ClockSource::Replay);
+        assert_eq!(
+            project
+                .effective_look_at(4.0, Some((12.0, 0.0)))
+                .time_of_day,
+            12.0
+        );
+        project.look.clock = Some(crate::ClockSource::Manual);
+        project.look.time_of_day = 6.25;
+        assert_eq!(
+            project
+                .effective_look_at(4.0, Some((12.0, 0.0)))
+                .time_of_day,
+            6.25
+        );
     }
 }

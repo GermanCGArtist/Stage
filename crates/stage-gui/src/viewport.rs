@@ -558,6 +558,7 @@ pub fn show_viewport(
     }
 
     let camera = state.current_camera_pose(project);
+    let mut tod = project.effective_look_at(project.timeline.playhead_secs, None).time_of_day;
     let painter = ui.painter_at(rect);
 
     // 2. Render live 3D wgpu HDR scene via `egui_wgpu::CallbackTrait`!
@@ -570,6 +571,7 @@ pub fn show_viewport(
             state.show_frustum,
             elapsed_secs,
         );
+        tod = frame_params.look.time_of_day;
         let cb = stage_render::paint_callback(rect, Arc::clone(&eng.renderer), frame_params);
         painter.add(cb);
     } else {
@@ -836,7 +838,6 @@ pub fn show_viewport(
         0.0
     };
     let replay_norm = eval_time_remap_norm(&project.timeline.time_remap, out_norm) as f32;
-    let (tod, _, _) = project.evaluated_sky_at(playhead);
     let hint = if state.walk_active() {
         "WASD+QE | ENTER CONFIRM | ESC CANCEL"
     } else {

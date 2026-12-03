@@ -192,6 +192,8 @@ pub struct StageProject {
     pub camera_cuts: Vec<CameraCut>,
     pub look_keyframes: Vec<LookKeyframe>,
     pub look: LookSettings,
+    #[serde(default)]
+    pub visibility: SceneVisibility,
     pub world: WorldRenderSettings,
     pub resource_packs: Vec<ResourcePackEntry>,
     pub export: ExportSettings,
@@ -401,7 +403,7 @@ impl StageProject {
 
     /// Evaluates interpolated time-of-day and weather from look keyframes if not manually overridden.
     pub fn evaluated_sky_at(&self, time_secs: f64) -> (f32, f32, LookPresetKind) {
-        if self.look.override_time_of_day || self.look_keyframes.is_empty() {
+        if self.look_keyframes.is_empty() {
             return (
                 self.look.time_of_day,
                 self.look.weather_rain,
@@ -426,13 +428,52 @@ impl StageProject {
                 let span = (b.time_secs - a.time_secs).max(1e-6);
                 let t = ((time_secs - a.time_secs) / span).clamp(0.0, 1.0) as f32;
                 let s = t * t * (3.0 - 2.0 * t);
-                let tod = a.time_of_day + (b.time_of_day - a.time_of_day) * s;
+                let hours = (b.time_of_day - a.time_of_day).rem_euclid(24.0);
+                let tod = (a.time_of_day + hours * s).rem_euclid(24.0);
                 let rain = a.weather_rain + (b.weather_rain - a.weather_rain) * s;
                 let preset = if t < 0.5 { a.preset } else { b.preset };
                 return (tod, rain, preset);
             }
         }
         (self.look.time_of_day, self.look.weather_rain, self.look.preset)
+    }
+
+    pub fn effective_look_at(&self, time: f64, replay_sky: Option<(f32, f32)>) -> LookSettings {
+        let mut look = self.look.clone();
+        let timeline_sky = || {
+            let (clock, rain, _) = self.evaluated_sky_at(time);
+            (clock, rain)
+        };
+        let (clock, rain) = match look.clock_source() {
+            ClockSource::Manual => (look.time_of_day, look.weather_rain),
+            ClockSource::Replay => replay_sky.unwrap_or_else(timeline_sky),
+            ClockSource::Timeline => timeline_sky(),
+        };
+        look.time_of_day = clock.rem_euclid(24.0);
+        look.weather_rain = rain;
+        look
+    }
+
+    pub fn capture_sky_cue(&mut self, clock: f32, rain: f32) -> usize {
+        let time_secs = self.timeline.snap_time(self.timeline.playhead_secs);
+        let tolerance = self.timeline.frame_duration() * 0.5;
+        let time_of_day = clock.rem_euclid(24.0);
+        let label = format!("{:02}:{:02}", time_of_day.floor() as u32, (time_of_day.fract() * 60.0).floor() as u32);
+        if let Some((index, key)) = self.look_keyframes.iter_mut().enumerate()
+            .find(|(_, key)| (key.time_secs - time_secs).abs() < tolerance)
+        {
+            key.time_of_day = time_of_day;
+            key.weather_rain = rain;
+            key.label = label;
+            return index;
+        }
+        let number = (1..).find(|n| !self.look_keyframes.iter().any(|k| k.id == format!("sky_{n}"))).unwrap();
+        let index = self.look_keyframes.partition_point(|key| key.time_secs < time_secs);
+        self.look_keyframes.insert(index, LookKeyframe {
+            id: format!("sky_{number}"), time_secs, label, preset: self.look.preset,
+            time_of_day, weather_rain: rain,
+        });
+        index
     }
 
     /// Rich default studio project showcasing a multi-clip Citadel timelapse.
@@ -852,6 +893,7 @@ impl StageProject {
             camera_cuts,
             look_keyframes,
             look,
+            visibility: SceneVisibility::default(),
             world,
             resource_packs,
             export,
@@ -860,7 +902,7 @@ impl StageProject {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlashbackClipRef {
     pub id: String,
     pub name: String,
@@ -1090,8 +1132,54 @@ pub struct LookKeyframe {
     pub weather_rain: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VisualStyle {
+    #[default]
+    Vibrant,
+    Vanilla,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClockSource {
+    Replay,
+    Timeline,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LensEffects {
+    pub streaks: f32,
+    pub streak_angle_deg: f32,
+    pub flares: f32,
+    pub vignette: f32,
+    pub chromatic_aberration: f32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SceneVisibility {
+    pub players: bool,
+    pub mobs: bool,
+    pub other_entities: bool,
+}
+
+impl Default for SceneVisibility {
+    fn default() -> Self {
+        Self { players: true, mobs: true, other_entities: true }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookSettings {
+    #[serde(default)]
+    pub style: VisualStyle,
+    #[serde(default)]
+    pub clock: Option<ClockSource>,
+    #[serde(default)]
+    pub custom_sun: bool,
+    #[serde(default)]
+    pub lens: LensEffects,
     pub preset: LookPresetKind,
     pub hdr_mode: HdrMode,
     pub peak_nits: f32,
@@ -1114,9 +1202,17 @@ pub struct LookSettings {
 }
 
 impl LookSettings {
+    pub fn clock_source(&self) -> ClockSource {
+        self.clock.unwrap_or(if self.override_time_of_day { ClockSource::Manual } else { ClockSource::Replay })
+    }
+
     pub fn from_preset(preset: LookPresetKind) -> Self {
         match preset {
             LookPresetKind::CinematicVibrant => Self {
+                style: VisualStyle::Vibrant,
+                clock: None,
+                custom_sun: false,
+                lens: LensEffects::default(),
                 preset,
                 hdr_mode: HdrMode::Hdr10Pq,
                 peak_nits: 1000.0,
@@ -1138,6 +1234,10 @@ impl LookSettings {
                 weather_rain: 0.0,
             },
             LookPresetKind::GoldenHourHdr => Self {
+                style: VisualStyle::Vibrant,
+                clock: None,
+                custom_sun: false,
+                lens: LensEffects::default(),
                 preset,
                 hdr_mode: HdrMode::Hdr10Pq,
                 peak_nits: 1200.0,
@@ -1159,6 +1259,10 @@ impl LookSettings {
                 weather_rain: 0.0,
             },
             LookPresetKind::NoonArchitect => Self {
+                style: VisualStyle::Vibrant,
+                clock: None,
+                custom_sun: false,
+                lens: LensEffects::default(),
                 preset,
                 hdr_mode: HdrMode::SdrRec709,
                 peak_nits: 400.0,
@@ -1180,6 +1284,10 @@ impl LookSettings {
                 weather_rain: 0.0,
             },
             LookPresetKind::MoodyOvercast => Self {
+                style: VisualStyle::Vibrant,
+                clock: None,
+                custom_sun: false,
+                lens: LensEffects::default(),
                 preset,
                 hdr_mode: HdrMode::Hlg,
                 peak_nits: 800.0,
@@ -1201,6 +1309,10 @@ impl LookSettings {
                 weather_rain: 0.35,
             },
             LookPresetKind::NeonNight | LookPresetKind::Custom => Self {
+                style: VisualStyle::Vibrant,
+                clock: None,
+                custom_sun: false,
+                lens: LensEffects::default(),
                 preset: LookPresetKind::NeonNight,
                 hdr_mode: HdrMode::Hdr10Pq,
                 peak_nits: 1400.0,

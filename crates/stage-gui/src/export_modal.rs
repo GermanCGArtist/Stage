@@ -340,6 +340,7 @@ pub fn show_export_modal(
                                     peak_nits: project.look.peak_nits,
                                     tonemapper: project.look.tonemapper,
                                     contrast: project.look.contrast,
+                                    vanilla: project.look.style == stage_types::VisualStyle::Vanilla,
                                     custom_ffmpeg_path: state.custom_ffmpeg_path.clone(),
                                 };
                                 state.cached_cmd_preview = if let Some(c) = caps {

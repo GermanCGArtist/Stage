@@ -1827,7 +1827,18 @@ impl StageRenderer {
         let frustum = Frustum::from_view_proj(view_proj);
 
         let sun_dir = compute_sun_direction(&frame.look);
-        let (zen, hor, sun_col, sun_int) = Self::compute_sky_palette(&frame.look, sun_dir);
+        let vanilla = frame.look.style == stage_types::VisualStyle::Vanilla;
+        let (mut zen, mut hor, sun_col, sun_int) = Self::compute_sky_palette(&frame.look, sun_dir);
+        if vanilla {
+            let daylight = ((sun_dir.y + 0.13) / 0.24).clamp(0.0, 1.0);
+            let rain = frame.look.weather_rain.clamp(0.0, 1.0);
+            zen = Vec3::new(0.004, 0.008, 0.02).lerp(Vec3::new(0.22, 0.46, 0.95), daylight)
+                .lerp(Vec3::splat(0.20 * daylight), rain * 0.65).to_array();
+            hor = Vec3::new(0.009, 0.014, 0.032).lerp(Vec3::new(0.56, 0.72, 0.95), daylight)
+                .lerp(Vec3::splat(0.32 * daylight), rain * 0.65).to_array();
+        }
+        let lens = frame.look.lens;
+        let (streak_y, streak_x) = lens.streak_angle_deg.to_radians().sin_cos();
 
         let cascades = SHADOW_EXTENTS.map(|extent| {
             compute_world_snapped_cascade_vp(frame.camera.position, sun_dir, extent)
@@ -1886,6 +1897,11 @@ impl StageRenderer {
             } else {
                 [0.0; 4]
             },
+            lens_effects: [
+                lens.streaks.clamp(0.0, 1.0), lens.flares.clamp(0.0, 1.0),
+                lens.vignette.clamp(0.0, 1.0), lens.chromatic_aberration.clamp(0.0, 1.0),
+            ],
+            lens_style: [streak_x / aspect.max(0.05), streak_y, f32::from(vanilla), 0.0],
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -1982,7 +1998,7 @@ impl StageRenderer {
         // PASS 1: Directional shadow cascades
         // ------------------------------------------------------------------
         for (cascade_idx, (light_vp, _)) in cascades.iter().enumerate() {
-            if sun_dir.y <= -0.08 {
+            if vanilla || sun_dir.y <= -0.08 {
                 break;
             }
             self.arena
@@ -2149,56 +2165,58 @@ impl StageRenderer {
         // PASS 3: Bright-Pass + Separable Bloom + Intermediate SDR Tonemap (for FXAA)
         // ------------------------------------------------------------------
         let targets = self.targets.as_ref().unwrap();
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stage_bloom_bright_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.bloom_a_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            rpass.set_pipeline(&self.bloom_bright_pipeline);
-            rpass.set_bind_group(0, &targets.bg_bloom_bright, &[]);
-            rpass.draw(0..3, 0..1);
-        }
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stage_bloom_blur_h"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.bloom_b_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            rpass.set_pipeline(&self.bloom_blur_pipeline);
-            rpass.set_bind_group(0, &targets.bg_bloom_blur_h, &[]);
-            rpass.draw(0..3, 0..1);
-        }
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stage_bloom_blur_v"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.bloom_a_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            rpass.set_pipeline(&self.bloom_blur_pipeline);
-            rpass.set_bind_group(0, &targets.bg_bloom_blur_v, &[]);
-            rpass.draw(0..3, 0..1);
+        if !vanilla && (frame.look.bloom_intensity > 0.0 || lens.streaks > 0.0 || lens.flares > 0.0) {
+            {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("stage_bloom_bright_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.bloom_a_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                rpass.set_pipeline(&self.bloom_bright_pipeline);
+                rpass.set_bind_group(0, &targets.bg_bloom_bright, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+            {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("stage_bloom_blur_h"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.bloom_b_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                rpass.set_pipeline(&self.bloom_blur_pipeline);
+                rpass.set_bind_group(0, &targets.bg_bloom_blur_h, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+            {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("stage_bloom_blur_v"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.bloom_a_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                rpass.set_pipeline(&self.bloom_blur_pipeline);
+                rpass.set_bind_group(0, &targets.bg_bloom_blur_v, &[]);
+                rpass.draw(0..3, 0..1);
+            }
         }
         // Pre-tonemap into `sdr_tonemapped_tex` (sRGB + luma in alpha) so FXAA 3.11 runs cleanly in paint()
         {

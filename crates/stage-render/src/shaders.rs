@@ -42,6 +42,10 @@ pub struct FrameUniforms {
     pub viewport_depth: [f32; 4],
     /// `xyz = camera forward`, `w = orthographic flag`
     pub orthographic_view: [f32; 4],
+    /// Streak strength, flare strength, vignette and chromatic aberration.
+    pub lens_effects: [f32; 4],
+    /// Streak direction in normalized screen units, vanilla mode, unused.
+    pub lens_style: [f32; 4],
 }
 
 /// Per-cascade uniforms allow all shadow passes to share one encoder.
@@ -79,7 +83,24 @@ struct FrameUniforms {
     shadow_texel: vec4<f32>,
     viewport_depth: vec4<f32>,
     orthographic_view: vec4<f32>,
+    lens_effects: vec4<f32>,
+    lens_style: vec4<f32>,
 };
+"#;
+
+const VANILLA_WGSL: &str = r#"
+fn vanilla_light(normal: vec3<f32>, sky: f32, block: f32) -> f32 {
+    let daylight = mix(0.18, 1.0, smoothstep(-0.15, 0.13, frame.sun_dir_tod.y));
+    let brightness = max(block, sky * daylight);
+    let face = dot(abs(normal), vec3<f32>(0.6, select(0.5, 1.0, normal.y >= 0.0), 0.8));
+    return pow((0.07 + 0.93 * brightness) * face, 2.2);
+}
+
+fn vanilla_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+    let distance = length(world_pos - frame.camera_pos_time.xyz);
+    let reach = max(48.0, frame.post_params.w);
+    return mix(color, frame.sky_horizon_fog.rgb, smoothstep(reach * 0.74, reach, distance));
+}
 "#;
 
 const CSM_SAMPLER_WGSL: &str = r#"
@@ -245,6 +266,28 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4<f32> {{
     let horizon = frame.sky_horizon_fog.rgb;
     let sun_col = frame.sun_color_intensity.rgb;
 
+    if (frame.lens_style.z > 0.5) {{
+        let light_dir = select(-sun_dir, sun_dir, sun_dir.y >= -0.02);
+        let reference = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(light_dir.y) > 0.95);
+        let right = normalize(cross(light_dir, reference));
+        let up = cross(right, light_dir);
+        let square = max(abs(dot(ray_dir, right)), abs(dot(ray_dir, up)));
+        let disk = (1.0 - smoothstep(0.036, 0.041, square)) * step(0.0, dot(ray_dir, light_dir));
+        let sun_moon = select(vec3<f32>(0.66, 0.73, 0.88), vec3<f32>(1.0, 0.92, 0.70), sun_dir.y >= -0.02);
+        let sky_gradient = mix(horizon, zenith, smoothstep(-0.08, 0.55, ray_dir.y));
+        var sky = mix(sky_gradient, sun_moon, disk * (1.0 - rain * 0.85));
+        if ((192.0 - frame.camera_pos_time.y) * ray_dir.y > 0.0 && abs(ray_dir.y) > 0.025 && frame.cloud_water.x > 0.02) {{
+            let ray_length = abs(192.0 - frame.camera_pos_time.y) / abs(ray_dir.y);
+            let wind = vec2<f32>(frame.camera_pos_time.w * 0.85, 0.0);
+            let cell = floor((frame.camera_pos_time.xz + ray_dir.xz * ray_length + wind) / 12.0);
+            let mask = step(0.82 - frame.cloud_water.x * 0.58, value_noise(cell / 6.0));
+            let coverage = mask * (1.0 - smoothstep(280.0, 900.0, ray_length)) * (0.66 - rain * 0.35);
+            let daylight = smoothstep(-0.12, 0.12, sun_dir.y);
+            sky = mix(sky, mix(vec3<f32>(0.12, 0.14, 0.21), vec3<f32>(0.79, 0.83, 0.9), daylight), coverage);
+        }}
+        return vec4<f32>(sky, 1.0);
+    }}
+
     // Two-band Rayleigh atmospheric gradient (horizon haze -> mid-sky -> deep zenith)
     let up_elev = clamp(ray_dir.y, 0.0, 1.0);
     let mid_sky = mix(horizon, zenith, 0.42);
@@ -343,6 +386,7 @@ pub fn terrain_wgsl() -> String {
 @group(1) @binding(3) var atlas_specular: texture_2d<f32>;
 
 {CSM_SAMPLER_WGSL}
+{VANILLA_WGSL}
 
 @group(2) @binding(0) var scene_depth: texture_depth_2d;
 
@@ -488,7 +532,6 @@ fn apply_atmospheric_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {{
 fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
     let uvg = compute_atlas_uv_and_grad(in.uv_tile);
     let tex_albedo = textureSampleGrad(atlas_albedo, atlas_sampler, uvg.uv, uvg.dx, uvg.dy);
-    let tex_spec = textureSampleGrad(atlas_specular, atlas_sampler, uvg.uv, uvg.dx, uvg.dy);
 
     if (is_cutout && tex_albedo.a < 0.48) {{
         discard;
@@ -499,6 +542,13 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
     let base_albedo = select(tex_albedo.rgb * in.tint_rgb, in.tint_rgb, is_lod);
 
     let n = normalize(in.normal);
+    if (frame.lens_style.z > 0.5) {{
+        let light = vanilla_light(n, in.ao_sky_block_emissive.y, in.ao_sky_block_emissive.z);
+        let ao = mix(0.55, 1.0, in.ao_sky_block_emissive.x);
+        let color = base_albedo * max(light * ao, in.ao_sky_block_emissive.w);
+        return vec4<f32>(vanilla_fog(color, in.world_pos), 1.0);
+    }}
+    let tex_spec = textureSampleGrad(atlas_specular, atlas_sampler, uvg.uv, uvg.dx, uvg.dy);
     let sun_dir = normalize(frame.sun_dir_tod.xyz);
     let sun_vis = smoothstep(-0.08, 0.12, sun_dir.y);
     let rain = clamp(frame.sky_zenith_rain.w, 0.0, 1.0);
@@ -581,6 +631,14 @@ fn fs_translucent(in: TerrainVsOut) -> @location(0) vec4<f32> {{
     let to_eye = frame.camera_pos_time.xyz - in.world_pos;
     let view_dir = select(normalize(to_eye), -frame.orthographic_view.xyz, frame.orthographic_view.w > 0.5);
     let t = frame.camera_pos_time.w;
+
+    if (frame.lens_style.z > 0.5) {{
+        let texel = textureSampleGrad(atlas_albedo, atlas_sampler, uvg.uv, uvg.dx, uvg.dy);
+        let n = normalize(in.normal);
+        let light = vanilla_light(n, in.ao_sky_block_emissive.y, in.ao_sky_block_emissive.z);
+        let base = select(texel.rgb * in.tint_rgb, vec3<f32>(0.035, 0.18, 0.55) * mix(vec3<f32>(1.0), in.tint_rgb, 0.35), is_water);
+        return vec4<f32>(vanilla_fog(base * light, in.world_pos), select(texel.a, 0.64, is_water));
+    }}
 
     if (is_water) {{
         let base_normal = normalize(in.normal);
@@ -665,6 +723,7 @@ pub fn entity_wgsl() -> String {
 @group(1) @binding(1) var skin_sampler: sampler;
 
 {CSM_SAMPLER_WGSL}
+{VANILLA_WGSL}
 
 struct EntityVsIn {{
     @location(0) pos: vec3<f32>,
@@ -709,6 +768,9 @@ fn fs_entity(in: EntityVsOut) -> @location(0) vec4<f32> {{
     let alpha = select(in.color.a, skin_sample.a, is_skinned);
 
     let n = normalize(in.normal);
+    if (frame.lens_style.z > 0.5) {{
+        return vec4<f32>(vanilla_fog(albedo * vanilla_light(n, 1.0, 0.0), in.world_pos), alpha);
+    }}
     let sun_dir = normalize(frame.sun_dir_tod.xyz);
     let sun_vis = smoothstep(-0.08, 0.12, sun_dir.y);
     let shadow = sample_csm_shadow(in.world_pos, n, sun_dir);
@@ -891,23 +953,63 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {{
     return select(hi, lo, c <= vec3<f32>(0.04045));
 }}
 
+// The blurred bright-pass supplies light to streaks and optical ghosts.
+fn lens_highlights(uv: vec2<f32>) -> vec3<f32> {{
+    let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
+    return textureSampleLevel(tex_secondary, linear_sampler, uv, 0.0).rgb * select(0.0, 1.0, inside);
+}}
+
+fn composite_scene(uv: vec2<f32>) -> vec3<f32> {{
+    var scene = textureSampleLevel(tex_primary, linear_sampler, uv, 0.0).rgb;
+    if (frame.lens_style.z > 0.5) {{ return scene; }}
+    let radial = uv - 0.5;
+    let radius = length(radial);
+    if (frame.lens_effects.w > 0.0) {{
+        let offset = radial * radius * frame.lens_effects.w * 0.018;
+        scene.r = textureSampleLevel(tex_primary, linear_sampler, uv + offset, 0.0).r;
+        scene.b = textureSampleLevel(tex_primary, linear_sampler, uv - offset, 0.0).b;
+    }}
+    if (frame.post_params.x > 0.0) {{
+        scene += lens_highlights(uv) * frame.post_params.x * 0.85;
+    }}
+    if (frame.lens_effects.x > 0.0) {{
+        var streak = vec3<f32>(0.0);
+        for (var i = 1; i <= 12; i += 1) {{
+            let t = f32(i) / 12.0;
+            let offset = frame.lens_style.xy * mix(0.0015, 0.17, t * t);
+            streak += (lens_highlights(uv - offset) + lens_highlights(uv + offset)) * (1.0 - t * 0.65);
+        }}
+        scene += streak * vec3<f32>(0.7, 0.85, 1.0) * frame.lens_effects.x * 0.115;
+    }}
+    if (frame.lens_effects.y > 0.0) {{
+        let ghost_a = lens_highlights(0.5 - radial * 1.35) * vec3<f32>(0.52, 0.76, 1.0);
+        let ghost_b = lens_highlights(0.5 + radial * 2.4) * vec3<f32>(1.0, 0.55, 0.33);
+        let ghost_c = lens_highlights(0.5 - radial * 3.2) * vec3<f32>(0.47, 1.0, 0.72);
+        scene += (ghost_a + ghost_b * 0.45 + ghost_c * 0.55) * frame.lens_effects.y * 0.56
+                 * (1.0 - smoothstep(0.2, 0.72, radius));
+    }}
+    scene *= 1.0 - smoothstep(0.19, 0.71, radius) * frame.lens_effects.z * 0.8;
+    return scene;
+}}
+
 /// Preserves raw graded linear HDR (`Rgba16Float`) + bloom for HDR10 PQ / HLG video export.
 @fragment
 fn fs_composite_hdr(in: FullscreenOut) -> @location(0) vec4<f32> {{
-    let scene = textureSample(tex_primary, linear_sampler, in.uv).rgb;
-    let bloom = textureSample(tex_secondary, linear_sampler, in.uv).rgb;
-    let combined = scene + bloom * frame.post_params.x * 0.85;
-    let graded = apply_color_grade(combined);
+    let scene = composite_scene(in.uv);
+    let graded = select(apply_color_grade(scene), scene, frame.lens_style.z > 0.5);
     return vec4<f32>(max(graded, vec3<f32>(0.0)), 1.0);
 }}
 
 /// Tonemaps HDR + bloom into sRGB intermediate buffer with perceptual luma packed in `.a` for FXAA 3.11.
 @fragment
 fn fs_tonemap_sdr(in: FullscreenOut) -> @location(0) vec4<f32> {{
-    let scene = textureSample(tex_primary, linear_sampler, in.uv).rgb;
-    let bloom = textureSample(tex_secondary, linear_sampler, in.uv).rgb;
-    let combined = scene + bloom * frame.post_params.x * 0.85;
-    let graded = apply_color_grade(combined);
+    let scene = composite_scene(in.uv);
+    let graded = select(apply_color_grade(scene), scene, frame.lens_style.z > 0.5);
+
+    if (frame.lens_style.z > 0.5) {{
+        let srgb = clamp(linear_to_srgb(scene), vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(srgb, dot(srgb, vec3<f32>(0.299, 0.587, 0.114)));
+    }}
 
     let tm_id = u32(round(frame.post_params.y));
     var mapped: vec3<f32>;

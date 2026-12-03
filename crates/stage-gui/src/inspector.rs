@@ -3,7 +3,8 @@
 
 use eframe::egui::{self, Margin, RichText, Vec2};
 use stage_types::{
-    CameraInterpolation, EasingKind, HdrMode, LookPresetKind, StageProject, TonemapperKind,
+    CameraInterpolation, ClockSource, EasingKind, HdrMode, LookPresetKind, StageProject, TonemapperKind,
+    VisualStyle,
 };
 
 use crate::theme::{self, ButtonTone, Palette};
@@ -242,6 +243,75 @@ fn ui_look_hdr_section(ui: &mut egui::Ui, palette: &Palette, project: &mut Stage
     theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
         ui.set_width(ui.available_width());
 
+        ui.horizontal(|ui| {
+            ui.selectable_value(
+                &mut project.look.style,
+                VisualStyle::Vibrant,
+                "Vibrant Visuals",
+            );
+            ui.selectable_value(&mut project.look.style, VisualStyle::Vanilla, "Vanilla");
+        });
+        let mut clock = project.look.clock_source();
+        egui::ComboBox::from_id_salt("clock_source")
+            .selected_text(match clock {
+                ClockSource::Manual => "Manual clock",
+                ClockSource::Timeline => "Sky cues",
+                ClockSource::Replay => "Replay clock",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut clock, ClockSource::Manual, "Manual clock");
+                ui.selectable_value(&mut clock, ClockSource::Timeline, "Sky cues");
+                ui.selectable_value(&mut clock, ClockSource::Replay, "Replay clock");
+            });
+        project.look.clock = Some(clock);
+        if clock != ClockSource::Replay {
+            prop_slider(
+                ui,
+                palette,
+                "TIME",
+                &mut project.look.time_of_day,
+                0.0..=23.999,
+                "h",
+            );
+            prop_slider(
+                ui,
+                palette,
+                "RAIN",
+                &mut project.look.weather_rain,
+                0.0..=1.0,
+                "",
+            );
+            if theme::term_button_compact(ui, palette, "SET SKY CUE", ButtonTone::Focus)
+                .on_hover_text("Keyframe this time and weather at the playhead")
+                .clicked()
+            {
+                project.capture_sky_cue(project.look.time_of_day, project.look.weather_rain);
+                project.look.clock = Some(ClockSource::Timeline);
+            }
+        }
+        let vibrant = project.look.style == VisualStyle::Vibrant;
+        if vibrant {
+            ui.checkbox(&mut project.look.custom_sun, "Custom sun angles");
+            if project.look.custom_sun {
+                prop_slider(
+                    ui,
+                    palette,
+                    "SUN EL",
+                    &mut project.look.sun_elevation_deg,
+                    -80.0..=89.0,
+                    " deg",
+                );
+                prop_slider(
+                    ui,
+                    palette,
+                    "SUN AZ",
+                    &mut project.look.sun_azimuth_deg,
+                    0.0..=360.0,
+                    " deg",
+                );
+            }
+        }
+
         // HDR Output Space pills
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -263,60 +333,120 @@ fn ui_look_hdr_section(ui: &mut egui::Ui, palette: &Palette, project: &mut Stage
             }
         });
 
-        ui.add_space(3.0);
-        let mut touched = false;
-        touched |= prop_slider(ui, palette, "PEAK", &mut project.look.peak_nits, 200.0..=2000.0, "n");
-        touched |= prop_slider(ui, palette, "EXPOS", &mut project.look.exposure_ev, -2.0..=2.0, "EV");
-        touched |= prop_slider(ui, palette, "VIBR", &mut project.look.vibrance, 0.5..=1.8, "x");
-        touched |= prop_slider(ui, palette, "SUN EL", &mut project.look.sun_elevation_deg, -20.0..=85.0, "°");
-        touched |= prop_slider(ui, palette, "SUN AZ", &mut project.look.sun_azimuth_deg, 0.0..=360.0, "°");
-
-        ui.add_space(2.0);
-        theme::term_toggle(
-            ui,
-            palette,
-            &mut project.look.override_time_of_day,
-            "OVERRIDE TIME-OF-DAY",
-            palette.warn,
-        );
-        if project.look.override_time_of_day {
-            touched |= prop_slider(ui, palette, "CLOCK", &mut project.look.time_of_day, 0.0..=24.0, "h");
-        }
-
-        touched |= prop_slider(ui, palette, "CLOUDS", &mut project.look.cloud_coverage, 0.0..=1.0, "");
-        touched |= prop_slider(ui, palette, "FOG", &mut project.look.fog_density, 0.0..=1.0, "");
-        touched |= prop_slider(ui, palette, "WATER", &mut project.look.water_reflection, 0.0..=1.0, "");
-        touched |= prop_slider(ui, palette, "BLOOM", &mut project.look.bloom_intensity, 0.0..=1.0, "");
-
-        if touched {
-            project.look.preset = LookPresetKind::Custom;
-        }
-
-        ui.add_space(3.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-            ui.label(
-                RichText::new("TONEMAP")
-                    .monospace()
-                    .size(10.0)
-                    .color(palette.ink_muted),
+        ui.add_enabled_ui(vibrant, |ui| {
+            ui.add_space(3.0);
+            let mut touched = false;
+            touched |= prop_slider(
+                ui,
+                palette,
+                "PEAK",
+                &mut project.look.peak_nits,
+                200.0..=2000.0,
+                "n",
             );
-            for tm in TonemapperKind::ALL {
-                let short = match tm {
-                    TonemapperKind::AgxPunchy => "AgX",
-                    TonemapperKind::AcesFilmic => "ACES",
-                    TonemapperKind::KhronosPbrNeutral => "PBR-N",
-                    TonemapperKind::ReinhardExtended => "REINH",
-                };
-                let tone = if project.look.tonemapper == tm {
-                    ButtonTone::Focus
-                } else {
-                    ButtonTone::Subtle
-                };
-                if theme::term_button_compact(ui, palette, short, tone).clicked() {
-                    project.look.tonemapper = tm;
-                }
+            touched |= prop_slider(
+                ui,
+                palette,
+                "EXPOS",
+                &mut project.look.exposure_ev,
+                -2.0..=2.0,
+                "EV",
+            );
+            touched |= prop_slider(
+                ui,
+                palette,
+                "VIBR",
+                &mut project.look.vibrance,
+                0.5..=1.8,
+                "x",
+            );
+            touched |= prop_slider(
+                ui,
+                palette,
+                "CLOUDS",
+                &mut project.look.cloud_coverage,
+                0.0..=1.0,
+                "",
+            );
+            touched |= prop_slider(
+                ui,
+                palette,
+                "FOG",
+                &mut project.look.fog_density,
+                0.0..=1.0,
+                "",
+            );
+            touched |= prop_slider(
+                ui,
+                palette,
+                "WATER",
+                &mut project.look.water_reflection,
+                0.0..=1.0,
+                "",
+            );
+            touched |= prop_slider(
+                ui,
+                palette,
+                "BLOOM",
+                &mut project.look.bloom_intensity,
+                0.0..=1.0,
+                "",
+            );
+
+            if touched {
+                project.look.preset = LookPresetKind::Custom;
             }
+
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                ui.label(
+                    RichText::new("TONEMAP")
+                        .monospace()
+                        .size(10.0)
+                        .color(palette.ink_muted),
+                );
+                for tm in TonemapperKind::ALL {
+                    let short = match tm {
+                        TonemapperKind::AgxPunchy => "AgX",
+                        TonemapperKind::AcesFilmic => "ACES",
+                        TonemapperKind::KhronosPbrNeutral => "PBR-N",
+                        TonemapperKind::ReinhardExtended => "REINH",
+                    };
+                    let tone = if project.look.tonemapper == tm {
+                        ButtonTone::Focus
+                    } else {
+                        ButtonTone::Subtle
+                    };
+                    if theme::term_button_compact(ui, palette, short, tone).clicked() {
+                        project.look.tonemapper = tm;
+                    }
+                }
+            });
+            ui.separator();
+            ui.label("Lens effects");
+            let lens = &mut project.look.lens;
+            prop_slider(ui, palette, "STREAKS", &mut lens.streaks, 0.0..=1.0, "");
+            if lens.streaks > 0.0 {
+                prop_slider(
+                    ui,
+                    palette,
+                    "ANGLE",
+                    &mut lens.streak_angle_deg,
+                    0.0..=180.0,
+                    " deg",
+                );
+            }
+            prop_slider(ui, palette, "FLARES", &mut lens.flares, 0.0..=1.0, "");
+            prop_slider(ui, palette, "VIGNETTE", &mut lens.vignette, 0.0..=1.0, "");
+            prop_slider(
+                ui,
+                palette,
+                "FRINGING",
+                &mut lens.chromatic_aberration,
+                0.0..=1.0,
+                "",
+            );
         });
     });
 }

@@ -18,7 +18,7 @@ struct ColorspaceUniforms {
     sdr_white_nits: f32,
     /// Display contrast pivot for SDR mode
     contrast: f32,
-    _pad: f32,
+    vanilla: u32,
 };
 
 @group(0) @binding(0) var<uniform> cfg: ColorspaceUniforms;
@@ -134,6 +134,9 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 
 fn map_sdr_srgb(hdr: vec3<f32>) -> vec3<f32> {
     var mapped: vec3<f32>;
+    if (cfg.vanilla != 0u) {
+        return linear_to_srgb(clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
     switch cfg.tonemapper_id {
         case 0u: { mapped = tonemap_agx_punchy(hdr); }
         case 1u: { mapped = tonemap_aces(hdr); }

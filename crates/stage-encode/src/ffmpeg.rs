@@ -26,6 +26,7 @@ pub struct ExportJobConfig {
     pub peak_nits: f32,
     pub tonemapper: TonemapperKind,
     pub contrast: f32,
+    pub vanilla: bool,
     pub custom_ffmpeg_path: Option<String>,
 }
 
@@ -610,6 +611,7 @@ impl VideoExporter {
                 peak_nits: cfg.peak_nits,
                 sdr_white_nits: 203.0,
                 contrast: cfg.contrast,
+                vanilla: cfg.vanilla,
             },
             scratch_buf: Vec::with_capacity(ring.frame_bytes()),
             spec,

@@ -229,6 +229,7 @@ pub enum EntityKind {
     Minecart,
     Boat,
     Item,
+    GenericMob,
     #[default]
     Other,
 }

@@ -14,13 +14,62 @@ use stage_types::{
 use crate::theme::{self, ButtonTone, Palette, with_alpha};
 use crate::timeline_history::TimelineHistory;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineSelection {
+    Clip(usize),
+    Camera(usize),
+    Key(usize, usize),
+    Cut(usize),
+    Remap(usize),
+    Sky(usize),
+}
+
+impl TimelineSelection {
+    fn delete_label(self) -> &'static str {
+        match self {
+            Self::Clip(_) => "DELETE CLIP",
+            Self::Camera(_) => "DELETE CAMERA",
+            Self::Key(..) => "DELETE KEY",
+            Self::Cut(_) => "DELETE CUT",
+            Self::Remap(_) => "DELETE REMAP POINT",
+            Self::Sky(_) => "DELETE SKY CUE",
+        }
+    }
+
+    fn movable_time(self, project: &StageProject) -> Option<f64> {
+        match self {
+            Self::Key(track, key) => {
+                let track = project.camera_tracks.get(track)?;
+                (!track.locked).then_some(track.keyframes.get(key)?.time_secs)
+            }
+            Self::Cut(index) if index > 0 => Some(project.camera_cuts.get(index)?.start_secs),
+            Self::Sky(index) => Some(project.look_keyframes.get(index)?.time_secs),
+            Self::Remap(index) if index > 0 && index + 1 < project.timeline.time_remap.len() => {
+                Some(
+                    project.timeline.time_remap[index].output_norm
+                        * project.timeline.target_duration_secs,
+                )
+            }
+            _ => None,
+        }
+    }
+}
+
+struct Grab {
+    item: TimelineSelection,
+    origin_x: f32,
+    start_time: f64,
+    duplicate: bool,
+}
+
 pub struct TimelineUiState {
     zoom: f32,
     start_secs: f64,
     dragging_remap_idx: Option<usize>,
     dragging_keyframe: Option<(usize, String)>,
     dragging_cut: Option<usize>,
-    pub selected_cut: Option<usize>,
+    pub selection: Option<TimelineSelection>,
+    grab: Option<Grab>,
     pub reveal_camera: Option<usize>,
     pub history: TimelineHistory,
 }
@@ -33,7 +82,8 @@ impl Default for TimelineUiState {
             dragging_remap_idx: None,
             dragging_keyframe: None,
             dragging_cut: None,
-            selected_cut: None,
+            selection: None,
+            grab: None,
             reveal_camera: None,
             history: TimelineHistory::default(),
         }
@@ -41,6 +91,15 @@ impl Default for TimelineUiState {
 }
 
 impl TimelineUiState {
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        self.grab = None;
+    }
+
+    pub fn is_grabbing(&self) -> bool {
+        self.grab.is_some()
+    }
+
     fn zoom_about(&mut self, zoom: f32, duration: f64, anchor: f64) {
         let old_span = duration / f64::from(self.zoom);
         let fraction = ((anchor - self.start_secs) / old_span).clamp(0.0, 1.0);
@@ -60,11 +119,10 @@ pub enum TimelineAction {
     Redo,
     AddCamera,
     AddKeyframe,
-    DeleteKeyframe,
-    DeleteCamera,
+    Delete(TimelineSelection),
+    Move(TimelineSelection, f64, bool),
     FollowDirector,
     AddCut,
-    DeleteCut,
     AddClip,
     ImportMub,
     SelectClip(usize),
@@ -82,7 +140,7 @@ pub fn show_timeline_dock(
     playing: bool,
     selected_clip_idx: &mut usize,
     selected_camera_idx: &mut usize,
-    selected_keyframe_idx: &mut usize,
+    keyboard_enabled: bool,
 ) -> Vec<TimelineAction> {
     let mut actions = Vec::new();
 
@@ -92,6 +150,58 @@ pub fn show_timeline_dock(
     let mapped_tick = output_time_to_replay_tick(playhead, &project.timeline, total_ticks);
     let avg_speed = average_timelapse_speed(&project.timeline, total_ticks);
     let now_speed = effective_speed_multiplier(playhead, &project.timeline, total_ticks);
+    let owns_keys = keyboard_enabled
+        && !ui.ctx().wants_keyboard_input()
+        && (ui.rect_contains_pointer(ui.max_rect()) || state.grab.is_some());
+    if owns_keys && state.grab.is_none() {
+        use egui::Key;
+        ui.input(|input| {
+            if input.modifiers.command || input.modifiers.alt {
+                return;
+            }
+            let pressed = |key| input.key_pressed(key);
+            if pressed(Key::Home) {
+                state.zoom_about(1.0, duration, playhead);
+            } else if pressed(Key::Num0) {
+                let span = duration / f64::from(state.zoom);
+                state.start_secs = (playhead - span * 0.5).clamp(0.0, duration - span);
+            } else if pressed(Key::ArrowLeft) || pressed(Key::ArrowRight) {
+                let right = pressed(Key::ArrowRight);
+                actions.push(if input.modifiers.shift {
+                    if right {
+                        TimelineAction::JumpEnd
+                    } else {
+                        TimelineAction::JumpStart
+                    }
+                } else {
+                    TimelineAction::StepFrame(if right { 1 } else { -1 })
+                });
+            } else if pressed(Key::I) {
+                actions.push(TimelineAction::AddKeyframe);
+            } else if let Some(item) = state.selection {
+                if pressed(Key::X) || pressed(Key::Delete) {
+                    actions.push(TimelineAction::Delete(item));
+                } else {
+                    let duplicate = input.modifiers.shift
+                        && pressed(Key::D)
+                        && matches!(item, TimelineSelection::Key(..));
+                    if (pressed(Key::G) || duplicate)
+                        && let Some(start_time) = item.movable_time(project)
+                        && let Some(pointer) = input.pointer.hover_pos()
+                    {
+                        state.grab = Some(Grab {
+                            item,
+                            start_time,
+                            origin_x: pointer.x,
+                            duplicate,
+                        });
+                        actions.push(TimelineAction::Scrub);
+                    }
+                }
+            }
+        });
+    }
+    let selecting = state.grab.is_none();
 
     // 1. Transport & Timecode Bar
     ui.horizontal(|ui| {
@@ -236,24 +346,6 @@ pub fn show_timeline_dock(
                 ButtonTone::Secondary,
                 TimelineAction::FollowDirector,
             ),
-            (
-                "DELETE KEY",
-                "Remove the selected keyframe",
-                ButtonTone::Subtle,
-                TimelineAction::DeleteKeyframe,
-            ),
-            (
-                "DELETE CUT",
-                "Remove the selected edit and extend its neighbor",
-                ButtonTone::Subtle,
-                TimelineAction::DeleteCut,
-            ),
-            (
-                "DELETE CAMERA",
-                "Remove the selected camera and reassign its shots",
-                ButtonTone::Subtle,
-                TimelineAction::DeleteCamera,
-            ),
         ] {
             if theme::term_button_compact(ui, palette, label, tone)
                 .on_hover_text(tip)
@@ -261,6 +353,19 @@ pub fn show_timeline_dock(
             {
                 actions.push(action);
             }
+        }
+        let label = state
+            .selection
+            .map_or("DELETE [X]", TimelineSelection::delete_label);
+        if ui
+            .add_enabled(state.selection.is_some(), egui::Button::new(label))
+            .on_hover_text(
+                "Select a clip, camera, key, cut or cue. Press X or Delete to remove it.",
+            )
+            .clicked()
+            && let Some(item) = state.selection
+        {
+            actions.push(TimelineAction::Delete(item));
         }
         if state.zoom > 1.0 {
             let span = duration / f64::from(state.zoom);
@@ -302,7 +407,8 @@ pub fn show_timeline_dock(
         ui.id().with("stage_ruler"),
         Sense::click_and_drag(),
     );
-    if (ruler_resp.clicked() || ruler_resp.dragged())
+    if selecting
+        && (ruler_resp.clicked() || ruler_resp.dragged())
         && let Some(pos) = ruler_resp.interact_pointer_pos()
     {
         project.timeline.playhead_secs = project.timeline.snap_time(x_to_time(ruler_lane, pos.x));
@@ -416,11 +522,12 @@ pub fn show_timeline_dock(
         let mut cursor_ticks = 0.0_f64;
         let clip_click_resp =
             ui.interact(t1_lane, ui.id().with("stage_clips_lane"), Sense::click());
-        let click_pos = if clip_click_resp.clicked() {
-            clip_click_resp.interact_pointer_pos()
-        } else {
-            None
-        };
+        let click_pos =
+            if selecting && (clip_click_resp.clicked() || clip_click_resp.secondary_clicked()) {
+                clip_click_resp.interact_pointer_pos()
+            } else {
+                None
+            };
 
         for (idx, clip) in project.clips.iter().enumerate() {
             if !clip.enabled {
@@ -444,7 +551,7 @@ pub fn show_timeline_dock(
                 Pos2::new((x1 - 1.0).max(x0 + 2.0), t1_lane.bottom() - 3.0),
             );
             let (fg, bg_tint) = palette.slot_color(clip.color_slot);
-            let selected = *selected_clip_idx == idx;
+            let selected = state.selection == Some(TimelineSelection::Clip(idx));
 
             p.rect_filled(
                 block,
@@ -497,9 +604,17 @@ pub fn show_timeline_dock(
                 && block.contains(cp)
             {
                 *selected_clip_idx = idx;
+                state.selection = Some(TimelineSelection::Clip(idx));
                 actions.push(TimelineAction::SelectClip(idx));
             }
         }
+        selection_menu(
+            &clip_click_resp,
+            state
+                .selection
+                .filter(|item| matches!(item, TimelineSelection::Clip(_))),
+            &mut actions,
+        );
     }
 
     ui.add_space(3.0);
@@ -536,8 +651,13 @@ pub fn show_timeline_dock(
     let curve_pad = 5.0;
     let curve_rect = t2_lane.shrink2(Vec2::new(0.0, curve_pad));
 
-    if remap_resp.drag_started()
-        && let Some(pos) = remap_resp.interact_pointer_pos()
+    if selecting
+        && (remap_resp.clicked()
+            || remap_resp.secondary_clicked()
+            || remap_resp.drag_started_by(egui::PointerButton::Primary))
+        && let Some(pos) = ui
+            .input(|input| input.pointer.press_origin())
+            .or_else(|| remap_resp.interact_pointer_pos())
     {
         let mut best: Option<(usize, f32)> = None;
         for (i, pt) in project.timeline.time_remap.iter().enumerate() {
@@ -551,7 +671,8 @@ pub fn show_timeline_dock(
                 best = Some((i, d));
             }
         }
-        state.dragging_remap_idx = best.map(|(i, _)| i);
+        state.selection = best.map(|(index, _)| TimelineSelection::Remap(index));
+        state.dragging_remap_idx = best.filter(|_| remap_resp.drag_started()).map(|(i, _)| i);
     }
     if remap_resp.dragged()
         && let Some(idx) = state.dragging_remap_idx
@@ -577,6 +698,13 @@ pub fn show_timeline_dock(
     if remap_resp.drag_stopped() {
         state.dragging_remap_idx = None;
     }
+    selection_menu(
+        &remap_resp,
+        state
+            .selection
+            .filter(|item| matches!(item, TimelineSelection::Remap(_))),
+        &mut actions,
+    );
 
     {
         let p = ui.painter().with_clip_rect(t2_lane);
@@ -630,7 +758,7 @@ pub fn show_timeline_dock(
                 pt.output_norm * project.timeline.target_duration_secs,
             );
             let y = curve_rect.bottom() - pt.replay_norm as f32 * curve_rect.height();
-            let active = state.dragging_remap_idx == Some(i);
+            let active = state.selection == Some(TimelineSelection::Remap(i));
             let r = if active { 5.0 } else { 3.8 };
             p.rect_filled(
                 Rect::from_center_size(Pos2::new(x, y), Vec2::splat(r * 2.0)),
@@ -658,7 +786,6 @@ pub fn show_timeline_dock(
         time_to_x,
         x_to_time,
         *selected_camera_idx,
-        *selected_keyframe_idx,
         &mut actions,
     );
     ui.add_space(3.0);
@@ -674,18 +801,34 @@ pub fn show_timeline_dock(
     paint_track_header_box(ui, palette, t4_hdr, "04 LOOK / SKY", palette.cf);
 
     let look_click = ui.interact(t4_lane, ui.id().with("stage_look_lane"), Sense::click());
-    if look_click.clicked()
+    if selecting
+        && (look_click.clicked() || look_click.secondary_clicked())
         && let Some(pos) = look_click.interact_pointer_pos()
     {
-        for lk in &project.look_keyframes {
-            let x = time_to_x(t4_lane, lk.time_secs);
-            if (pos.x - x).abs() < 34.0 {
-                project.timeline.playhead_secs = lk.time_secs;
-                actions.push(TimelineAction::Scrub);
-                break;
-            }
+        let nearest = project
+            .look_keyframes
+            .iter()
+            .enumerate()
+            .map(|(index, cue)| (index, (pos.x - time_to_x(t4_lane, cue.time_secs)).abs()))
+            .filter(|(_, distance)| *distance < 32.0)
+            .min_by(|(_, a), (_, b)| a.total_cmp(b));
+        state.selection = nearest.map(|(index, _)| TimelineSelection::Sky(index));
+        if let Some((index, _)) = nearest {
+            let cue = &project.look_keyframes[index];
+            project.timeline.playhead_secs = cue.time_secs;
+            project.look.time_of_day = cue.time_of_day;
+            project.look.weather_rain = cue.weather_rain;
+            actions.push(TimelineAction::Scrub);
         }
     }
+
+    selection_menu(
+        &look_click,
+        state
+            .selection
+            .filter(|item| matches!(item, TimelineSelection::Sky(_))),
+        &mut actions,
+    );
 
     {
         let p = ui.painter().with_clip_rect(t4_lane);
@@ -714,7 +857,12 @@ pub fn show_timeline_dock(
             StrokeKind::Inside,
         );
 
-        for lk in &project.look_keyframes {
+        for (index, lk) in project.look_keyframes.iter().enumerate() {
+            let tint = if state.selection == Some(TimelineSelection::Sky(index)) {
+                palette.warn
+            } else {
+                palette.cf
+            };
             let x = time_to_x(t4_lane, lk.time_secs);
             if x < t4_lane.left() || x > t4_lane.right() {
                 continue;
@@ -724,7 +872,7 @@ pub fn show_timeline_dock(
                     Pos2::new(x, t4_lane.top() + 1.0),
                     Pos2::new(x, t4_lane.bottom() - 1.0),
                 ],
-                Stroke::new(1.5_f32, palette.cf),
+                Stroke::new(1.5_f32, tint),
             );
             let tag = format!("{} {:02.0}h", lk.label, lk.time_of_day);
             let g = p.layout_no_wrap(tag, FontId::monospace(9.0), palette.ink);
@@ -739,7 +887,7 @@ pub fn show_timeline_dock(
             p.rect_stroke(
                 pill,
                 CornerRadius::ZERO,
-                Stroke::new(1.0_f32, palette.cf),
+                Stroke::new(1.0_f32, tint),
                 StrokeKind::Inside,
             );
             p.galley(
@@ -776,6 +924,48 @@ pub fn show_timeline_dock(
         );
     }
 
+    if let Some(grab) = &state.grab {
+        let (pointer_x, cancel, confirm) = ui.input(|input| {
+            (
+                input
+                    .pointer
+                    .latest_pos()
+                    .map_or(grab.origin_x, |pos| pos.x),
+                !keyboard_enabled
+                    || !input.focused
+                    || input.key_pressed(egui::Key::Escape)
+                    || input.pointer.secondary_clicked(),
+                input.key_pressed(egui::Key::Enter) || input.pointer.primary_clicked(),
+            )
+        });
+        let delta = f64::from((pointer_x - grab.origin_x) / ruler_lane.width()) * visible_duration;
+        let time = project.timeline.snap_time(grab.start_time + delta);
+        let x = time_to_x(ruler_lane, time);
+        if ruler_lane.x_range().contains(x) {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(x, ruler_lane.top()),
+                    Pos2::new(x, t4_lane.bottom()),
+                ],
+                Stroke::new(1.5_f32, palette.warn),
+            );
+        }
+        let verb = if grab.duplicate { "DUPLICATE" } else { "MOVE" };
+        ui.painter().text(
+            ruler_hdr.left_center() + Vec2::new(6.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{verb}  {time:.2}s"),
+            FontId::monospace(11.0),
+            palette.warn,
+        );
+        if !cancel && confirm {
+            actions.push(TimelineAction::Move(grab.item, time, grab.duplicate));
+        }
+        if cancel || confirm {
+            state.grab = None;
+        }
+    }
+
     actions
 }
 
@@ -790,13 +980,13 @@ fn draw_camera_lanes(
     time_to_x: impl Fn(Rect, f64) -> f32,
     x_to_time: impl Fn(Rect, f32) -> f64,
     selected_track: usize,
-    selected_key: usize,
     actions: &mut Vec<TimelineAction>,
 ) {
     let (header, lane) = allocate_track_row(ui, total_width, lane_width, 25.0);
     paint_track_header_box(ui, palette, header, "DIRECTOR CUTS", palette.warn);
     let director = ui.interact(lane, ui.id().with("director_cuts"), Sense::click_and_drag());
-    if director.drag_started_by(egui::PointerButton::Primary)
+    if state.grab.is_none()
+        && director.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|input| input.pointer.press_origin())
     {
         state.dragging_cut = project
@@ -811,8 +1001,8 @@ fn draw_camera_lanes(
                     .total_cmp(&(origin.x - time_to_x(lane, b.start_secs)).abs())
             })
             .map(|(index, _)| index);
-        if state.dragging_cut.is_some() {
-            state.selected_cut = state.dragging_cut;
+        if let Some(index) = state.dragging_cut {
+            state.selection = Some(TimelineSelection::Cut(index));
             actions.push(TimelineAction::FollowDirector);
         }
     }
@@ -827,14 +1017,25 @@ fn draw_camera_lanes(
     if director.drag_stopped() {
         state.dragging_cut = None;
     }
-    if director.clicked()
+    if state.grab.is_none()
+        && (director.clicked() || director.secondary_clicked())
         && let Some(pos) = director.interact_pointer_pos()
     {
         let time = project.timeline.snap_time(x_to_time(lane, pos.x));
         project.timeline.playhead_secs = time;
-        state.selected_cut = project.camera_cut_index_at(time);
+        state.selection = project
+            .camera_cut_index_at(time)
+            .map(TimelineSelection::Cut);
         actions.push(TimelineAction::FollowDirector);
     }
+
+    selection_menu(
+        &director,
+        state
+            .selection
+            .filter(|item| matches!(item, TimelineSelection::Cut(_))),
+        actions,
+    );
 
     let painter = ui.painter().with_clip_rect(lane);
     painter.rect_filled(lane, CornerRadius::ZERO, palette.bg);
@@ -853,7 +1054,7 @@ fn draw_camera_lanes(
             Pos2::new(left.max(lane.left()), lane.top() + 2.0),
             Pos2::new(right.min(lane.right()), lane.bottom() - 2.0),
         );
-        let selected = state.selected_cut == Some(index);
+        let selected = state.selection == Some(TimelineSelection::Cut(index));
         painter.rect_filled(segment, CornerRadius::ZERO, bg);
         painter.rect_stroke(
             segment,
@@ -894,9 +1095,17 @@ fn draw_camera_lanes(
                     track.name.clone()
                 };
                 let name_response = ui.interact(header, id.with("name"), Sense::click());
-                if name_response.clicked() {
+                if state.grab.is_none()
+                    && (name_response.clicked() || name_response.secondary_clicked())
+                {
+                    state.selection = Some(TimelineSelection::Camera(index));
                     actions.push(TimelineAction::SelectCameraKeyframe(index, 0));
                 }
+                selection_menu(
+                    &name_response,
+                    Some(TimelineSelection::Camera(index)),
+                    actions,
+                );
                 let painter = ui.painter().with_clip_rect(header);
                 painter.rect_filled(
                     header,
@@ -925,18 +1134,22 @@ fn draw_camera_lanes(
                         .map(|(index, _)| index)
                 };
                 let response = ui.interact(lane, id.with("keys"), Sense::click_and_drag());
-                if response.drag_started_by(egui::PointerButton::Primary)
+                if state.grab.is_none()
+                    && response.drag_started_by(egui::PointerButton::Primary)
                     && let Some(origin) = ui.input(|input| input.pointer.press_origin())
                     && let Some(key) = nearest_key(origin.x)
                 {
                     state.dragging_keyframe =
                         (!track.locked).then(|| (index, track.keyframes[key].id.clone()));
+                    state.selection = Some(TimelineSelection::Key(index, key));
                     actions.push(TimelineAction::SelectCameraKeyframe(index, key));
                 }
-                if response.clicked()
+                if state.grab.is_none()
+                    && (response.clicked() || response.secondary_clicked())
                     && let Some(pos) = response.interact_pointer_pos()
                 {
                     let hit = nearest_key(pos.x);
+                    state.selection = hit.map(|key| TimelineSelection::Key(index, key));
                     project.timeline.playhead_secs = hit.map_or_else(
                         || project.timeline.snap_time(x_to_time(lane, pos.x)),
                         |key| track.keyframes[key].time_secs,
@@ -955,12 +1168,20 @@ fn draw_camera_lanes(
                 {
                     project.timeline.playhead_secs =
                         project.camera_tracks[index].keyframes[key].time_secs;
+                    state.selection = Some(TimelineSelection::Key(index, key));
                     actions.push(TimelineAction::SelectCameraKeyframe(index, key));
                 }
                 if response.drag_stopped() {
                     state.dragging_keyframe = None;
                 }
 
+                selection_menu(
+                    &response,
+                    state.selection.filter(
+                        |item| matches!(item, TimelineSelection::Key(track, _) if *track == index),
+                    ),
+                    actions,
+                );
                 let painter = ui.painter().with_clip_rect(lane);
                 painter.rect_filled(
                     lane,
@@ -981,7 +1202,8 @@ fn draw_camera_lanes(
                         continue;
                     }
                     let y = lane.center().y;
-                    let selected = row_selected && key_index == selected_key;
+                    let selected =
+                        state.selection == Some(TimelineSelection::Key(index, key_index));
                     let radius = if selected { 5.5 } else { 4.5 };
                     painter.add(Shape::convex_polygon(
                         vec![
@@ -996,6 +1218,21 @@ fn draw_camera_lanes(
                 }
             }
         });
+}
+
+fn selection_menu(
+    response: &egui::Response,
+    item: Option<TimelineSelection>,
+    actions: &mut Vec<TimelineAction>,
+) {
+    if let Some(item) = item {
+        response.context_menu(|ui| {
+            if ui.button(item.delete_label()).clicked() {
+                actions.push(TimelineAction::Delete(item));
+                ui.close_menu();
+            }
+        });
+    }
 }
 
 fn allocate_track_row(ui: &mut egui::Ui, width: f32, lane_width: f32, height: f32) -> (Rect, Rect) {

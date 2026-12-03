@@ -557,9 +557,7 @@ pub(crate) fn reversed_camera_projection(fov_deg: f32, aspect: f32, near: f32, f
 
 /// Computes normalized sun direction vector from `LookSettings` (time of day or explicit angles).
 pub fn compute_sun_direction(look: &LookSettings) -> Vec3 {
-    let (elev_deg, azim_deg) = if look.override_time_of_day {
-        // Map time_of_day 0..24h to sun elevation when preset/override is driven by clock or explicit sliders.
-        // Blend cleanly with explicit sun_elevation_deg & sun_azimuth_deg from LookSettings:
+    let (elev_deg, azim_deg) = if look.custom_sun && look.style == stage_types::VisualStyle::Vibrant {
         (look.sun_elevation_deg, look.sun_azimuth_deg)
     } else {
         // Compute natural solar arc from time_of_day (6h = sunrise 0 deg, 12h = zenith 68 deg, 18h = sunset 0 deg)

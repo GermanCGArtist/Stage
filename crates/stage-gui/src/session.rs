@@ -28,7 +28,7 @@ use stage_replay::{
     AsyncReplayEvent, AsyncReplayStream, EntityKind, EntitySnapshot, LocalPlayerPov,
     VirtualTimelinePlayer,
 };
-use stage_types::{CameraPose, ClipSourceKind, StageProject, output_time_to_replay_tick};
+use stage_types::{CameraPose, ClipSourceKind, SceneVisibility, StageProject, output_time_to_replay_tick};
 use stage_world::{WorldMeshManager, WorldMeshUpdates};
 use tracing::{info, warn};
 
@@ -101,7 +101,7 @@ fn map_entity_kind(e: &EntitySnapshot) -> EntityVisualKind {
         EntityKind::Minecart => EntityVisualKind::Minecart,
         EntityKind::Boat => EntityVisualKind::Boat,
         EntityKind::Item => EntityVisualKind::Item,
-        EntityKind::Other => EntityVisualKind::GenericBox,
+        EntityKind::GenericMob | EntityKind::Other => EntityVisualKind::GenericBox,
     }
 }
 
@@ -136,10 +136,22 @@ pub fn convert_entities(
     snaps: &[EntitySnapshot],
     anim_secs: f32,
     sub_tick_alpha: f32,
+    visibility: SceneVisibility,
 ) -> Vec<EntityRenderInstance> {
     let alpha = sub_tick_alpha.clamp(0.0, 1.0);
     snaps
         .iter()
+        .filter(|entity| {
+            if entity.is_player || entity.is_local_player {
+                return visibility.players;
+            }
+            match entity.kind {
+                EntityKind::Player => visibility.players,
+                EntityKind::Villager | EntityKind::Zombie | EntityKind::Skeleton |
+                EntityKind::Creeper | EntityKind::Quadruped | EntityKind::GenericMob => visibility.mobs,
+                _ => visibility.other_entities,
+            }
+        })
         .map(|e| {
             let pos = e.interpolated_position(alpha);
             let yaw_deg = e.interpolated_yaw_deg(alpha);
@@ -164,6 +176,28 @@ pub fn convert_entities(
             }
         })
         .collect()
+}
+
+fn demo_entities(project: &StageProject, anim_secs: f32) -> Vec<EntityRenderInstance> {
+    if !project.clips.iter().any(|clip| clip.enabled) || !project.visibility.players {
+        return Vec::new();
+    }
+    vec![EntityRenderInstance {
+                id: 1,
+                kind: EntityVisualKind::Player,
+                position: [0.0, 68.0, 26.0],
+                yaw_rad: 0.0,
+                pitch_rad: 0.0,
+                body_yaw_rad: 0.0,
+                limb_swing: anim_secs * 4.0,
+                limb_swing_amount: 0.45,
+                scale: 1.0,
+                color_rgba: [56, 189, 248, 255],
+                sneaking: false,
+                skin_hash: None,
+                slim_arms: false,
+                username: Some("Steve".into()),
+            }]
 }
 
 pub struct ActiveExportJob {
@@ -431,19 +465,23 @@ impl SessionEngine {
         project: &mut StageProject,
         initialize_cameras: bool,
     ) -> Result<String> {
-        if project.is_demo_project() {
+        let has_enabled_clips = project.clips.iter().any(|clip| clip.enabled);
+        if project.is_demo_project() || !has_enabled_clips {
             self.stream = None;
             self.world = None;
             self.pending_gpu_uploads.clear();
             self.last_requested_tick = None;
             self.live_entities.clear();
             self.live_local_player = None;
+            self.live_world_tod_hours = None;
             let mut r = self.renderer.lock();
             r.clear_chunks();
+            if has_enabled_clips {
             for chunk in build_demo_citadel_chunks() {
                 r.upload_chunk(&self.device, chunk, Vec3::new(0.0, 90.0, 90.0));
             }
-            return Ok("Loaded Demo Citadel 3D scene".into());
+            }
+            return Ok(if has_enabled_clips { "Loaded Demo Citadel 3D scene" } else { "Timeline has no enabled clips" }.into());
         }
 
         let mut player = VirtualTimelinePlayer::from_clip_refs(&project.clips)
@@ -701,7 +739,7 @@ impl SessionEngine {
             let r_stats = self.renderer.lock().stats();
             project.telemetry.fps = self.smoothed_fps;
             project.telemetry.frame_time_ms = 1000.0 / self.smoothed_fps.max(1.0);
-            project.telemetry.chunks_full = r_stats.chunks_full.max(1);
+            project.telemetry.chunks_full = r_stats.chunks_full;
             project.telemetry.chunks_lod = r_stats.chunks_lod;
             project.telemetry.vram_used_mb =
                 ((r_stats.vram_bytes / (1024 * 1024)) as u32).max(16);
@@ -713,38 +751,14 @@ impl SessionEngine {
             self.sync_entity_skins_to_gpu();
         }
 
-        // Compose effective LookSettings (respecting override_time_of_day vs replay/keyframe sky)
-        let mut eff_look = project.look.clone();
-        if !eff_look.override_time_of_day {
-            if let Some(tod) = self.live_world_tod_hours {
-                eff_look.time_of_day = tod;
-                eff_look.weather_rain = self.live_rain_level;
-            } else {
-                let (tod, rain, _) = project.evaluated_sky_at(project.timeline.playhead_secs);
-                eff_look.time_of_day = tod;
-                eff_look.weather_rain = rain;
-            }
-        }
-
+        let eff_look = project.effective_look_at(
+            project.timeline.playhead_secs,
+            self.live_world_tod_hours.map(|tod| (tod, self.live_rain_level)),
+        );
         let entities = if self.is_real_replay_loaded() {
-            convert_entities(&self.live_entities, elapsed_secs, sub_tick_alpha)
+            convert_entities(&self.live_entities, elapsed_secs, sub_tick_alpha, project.visibility)
         } else {
-            vec![EntityRenderInstance {
-                id: 1,
-                kind: EntityVisualKind::Player,
-                position: [0.0, 68.0, 26.0],
-                yaw_rad: 0.0,
-                pitch_rad: 0.0,
-                body_yaw_rad: 0.0,
-                limb_swing: elapsed_secs * 4.0,
-                limb_swing_amount: 0.45,
-                scale: 1.0,
-                color_rgba: [56, 189, 248, 255],
-                sneaking: false,
-                skin_hash: None,
-                slim_arms: false,
-                username: Some("Steve".into()),
-            }]
+            demo_entities(project, elapsed_secs)
         };
 
         let active_eval = project
@@ -794,7 +808,8 @@ impl SessionEngine {
         let caps_clone = self.capabilities.clone();
         let cached_assets = self.cached_assets.clone();
         let mut skin_bank_clone = self.skin_bank.clone();
-        let is_demo = project.is_demo_project();
+        let has_enabled_clips = project.clips.iter().any(|clip| clip.enabled);
+        let is_demo = project.is_demo_project() || !has_enabled_clips;
 
         let total_frames = (project.timeline.target_duration_secs
             * project.export.fps.max(1) as f64)
@@ -807,6 +822,7 @@ impl SessionEngine {
             peak_nits: project.look.peak_nits,
             tonemapper: project.look.tonemapper,
             contrast: project.look.contrast,
+            vanilla: project.look.style == stage_types::VisualStyle::Vanilla,
             custom_ffmpeg_path,
         };
 
@@ -840,7 +856,9 @@ impl SessionEngine {
 
                     let mut replay_state: Option<(VirtualTimelinePlayer, WorldMeshManager)> = None;
                     if is_demo {
-                        for chunk in build_demo_citadel_chunks() {
+                        for chunk in build_demo_citadel_chunks().into_iter()
+                            .filter(|_| has_enabled_clips)
+                        {
                             renderer.upload_chunk(&gpu.device, chunk, Vec3::new(0.0, 90.0, 90.0));
                         }
                     } else {
@@ -880,6 +898,7 @@ impl SessionEngine {
                     let fps = project_clone.export.fps.max(1) as f64;
                     let mut raw_entities: Vec<EntitySnapshot> = Vec::new();
                     let mut last_tick: Option<u64> = None;
+                    let mut replay_sky = None;
 
                     for f in 0..total_frames {
                         if cancel_worker.load(Ordering::Relaxed) {
@@ -896,13 +915,6 @@ impl SessionEngine {
                                 roll_deg: 0.0,
                                 fov_deg: 68.0,
                             });
-
-                        let mut eff_look = project_clone.look.clone();
-                        if !eff_look.override_time_of_day {
-                            let (tod, rain, _) = project_clone.evaluated_sky_at(t_secs);
-                            eff_look.time_of_day = tod;
-                            eff_look.weather_rain = rain;
-                        }
 
                         let mut sub_alpha = 1.0_f32;
                         if let Some((player, world)) = &mut replay_state {
@@ -938,11 +950,7 @@ impl SessionEngine {
                                     );
                                 }
                                 raw_entities = delta.entities;
-                                if !eff_look.override_time_of_day {
-                                    eff_look.time_of_day =
-                                        mc_ticks_to_hours(delta.time_of_day_ticks);
-                                    eff_look.weather_rain = delta.rain_level;
-                                }
+                                replay_sky = Some((mc_ticks_to_hours(delta.time_of_day_ticks), delta.rain_level));
                                 let upd = world.flush_sync(cam_pose.position);
                                 for (cx, cz, kind) in upd.removals {
                                     renderer.remove_chunk_kind(cx, cz, convert_mesh_kind(kind));
@@ -958,7 +966,12 @@ impl SessionEngine {
                             }
                         }
 
-                        let entities = convert_entities(&raw_entities, t_secs as f32, sub_alpha);
+                        let eff_look = project_clone.effective_look_at(t_secs, replay_sky);
+                        let entities = if is_demo {
+                            demo_entities(&project_clone, t_secs as f32)
+                        } else {
+                            convert_entities(&raw_entities, t_secs as f32, sub_alpha, project_clone.visibility)
+                        };
                         let frame = RenderFrameParams {
                             camera: cam_pose,
                             orthographic_height: None,

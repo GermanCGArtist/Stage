@@ -1,11 +1,14 @@
 use std::collections::VecDeque;
 
-use stage_types::{CameraCut, CameraTrack, LookKeyframe, StageProject, TimeRemapPoint};
+use stage_types::{
+    CameraCut, CameraTrack, FlashbackClipRef, LookKeyframe, StageProject, TimeRemapPoint,
+};
 
 const HISTORY_LIMIT: usize = 64;
 
 struct TimelineEdit {
     duration: f64,
+    clips: Vec<FlashbackClipRef>,
     tracks: Vec<CameraTrack>,
     cuts: Vec<CameraCut>,
     remap: Vec<TimeRemapPoint>,
@@ -16,6 +19,7 @@ impl TimelineEdit {
     fn capture(project: &StageProject) -> Self {
         Self {
             duration: project.timeline.target_duration_secs,
+            clips: project.clips.clone(),
             tracks: project.camera_tracks.clone(),
             cuts: project.camera_cuts.clone(),
             remap: project.timeline.time_remap.clone(),
@@ -25,6 +29,7 @@ impl TimelineEdit {
 
     fn matches(&self, project: &StageProject) -> bool {
         self.duration == project.timeline.target_duration_secs
+            && self.clips == project.clips
             && self.tracks == project.camera_tracks
             && self.cuts == project.camera_cuts
             && self.remap == project.timeline.time_remap
@@ -34,6 +39,7 @@ impl TimelineEdit {
     fn restore(&self, project: &mut StageProject) {
         project.timeline.target_duration_secs = self.duration;
         project.timeline.playhead_secs = project.timeline.playhead_secs.clamp(0.0, self.duration);
+        project.clips.clone_from(&self.clips);
         project.camera_tracks.clone_from(&self.tracks);
         project.camera_cuts.clone_from(&self.cuts);
         project.timeline.time_remap.clone_from(&self.remap);
