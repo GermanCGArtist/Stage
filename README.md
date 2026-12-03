@@ -6,6 +6,8 @@ Stage turns Minecraft Flashback recordings into cinematic timelapses. It stitche
 
 Download and extract your platform's ZIP from [GitHub Releases](https://github.com/GermanCGArtist/Stage/releases). Run `stage.exe` on Windows, open `Stage.app` on macOS, or run `./stage` on Linux. The macOS application is ad-hoc signed and may require approval in System Settings on first launch.
 
+Release builds include FFmpeg for video export. Stage prepares a private copy in your user cache the first time it needs it. You can still select a different FFmpeg executable in **Export Video**. The bundled FFmpeg includes GPL-licensed encoders and runs as a standalone program. Its license, exact source archives, and build recipe are in `ThirdParty/FFmpeg` in the release ZIP. [FFmpeg licensing](https://ffmpeg.org/legal.html)
+
 Install the corresponding Minecraft client version through your launcher to give Stage access to vanilla textures. FFmpeg is needed for video export. The demo can run without either.
 
 ## Edit a timelapse
@@ -41,5 +43,7 @@ Install stable Rust, then run:
 ```sh
 cargo build --locked --release -p stage-gui
 ```
+
+On Windows, run `target\release\stage.exe`. A regular Cargo build uses an FFmpeg already installed on your system. To reproduce the bundled build, run `bash scripts/build_ffmpeg.sh target/bundled-ffmpeg` with the native compiler, CMake, Ninja, GNU Make, NASM, and pkg-config, then set `STAGE_BUNDLED_FFMPEG` to the absolute path of the resulting executable before running Cargo.
 
 The binary is in `target/release/`. On Linux, install the desktop build dependencies used by [the release workflow](.github/workflows/release.yml).

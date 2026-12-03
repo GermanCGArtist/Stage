@@ -18,6 +18,20 @@ pub use readback::{
     rec709_to_rec2020, rgb_to_ycbcr_bt2020_10bit,
 };
 
+fn background_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let command = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    let command = {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = command;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

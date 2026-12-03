@@ -2,11 +2,12 @@
 //! (NVENC, Apple VideoToolbox, and CPU software encoders).
 
 use std::path::PathBuf;
-use std::process::Command;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use stage_types::{EncodeBackend, HdrMode, VideoCodec};
+
+use crate::background_command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolvedBackend {
@@ -176,7 +177,7 @@ pub fn nvidia_gpu_supports_av1_nvenc(gpu_name: &str) -> bool {
 }
 
 fn probe_nvidia_smi() -> (Option<String>, Option<u32>) {
-    let Ok(out) = Command::new("nvidia-smi")
+    let Ok(out) = background_command("nvidia-smi")
         .args([
             "--query-gpu=name,memory.total",
             "--format=csv,noheader,nounits",
@@ -200,7 +201,7 @@ fn probe_nvidia_smi() -> (Option<String>, Option<u32>) {
 
 #[cfg(target_os = "macos")]
 fn probe_macos_gpu() -> Option<String> {
-    let out = Command::new("sysctl")
+    let out = background_command("sysctl")
         .args(["-n", "machdep.cpu.brand_string"])
         .output()
         .ok()?;
@@ -214,7 +215,7 @@ fn probe_macos_gpu() -> Option<String> {
 }
 
 fn probe_hw_encoder_usable(ffmpeg_path: &str, encoder: &str) -> bool {
-    let Ok(out) = Command::new(ffmpeg_path)
+    let Ok(out) = background_command(ffmpeg_path)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -293,7 +294,7 @@ fn probe_single_ffmpeg(
     let mut ffmpeg_minor = 0;
     let mut available_encoders = Vec::new();
 
-    if let Ok(ver_out) = Command::new(&ffmpeg_path).arg("-version").output()
+    if let Ok(ver_out) = background_command(&ffmpeg_path).arg("-version").output()
         && ver_out.status.success()
     {
         ffmpeg_found = true;
@@ -305,7 +306,7 @@ fn probe_single_ffmpeg(
     }
 
     if ffmpeg_found
-        && let Ok(enc_out) = Command::new(&ffmpeg_path)
+        && let Ok(enc_out) = background_command(&ffmpeg_path)
             .args(["-hide_banner", "-encoders"])
             .output()
         && enc_out.status.success()

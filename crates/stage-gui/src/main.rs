@@ -1,14 +1,17 @@
 //! Stage — Native Minecraft Flashback Timelapse Renderer & Studio UI.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod export_modal;
 mod inspector;
 mod left_rail;
 mod mub_import_modal;
 mod session;
+mod startup;
 mod theme;
 mod timeline;
 mod timeline_history;
 mod updates;
+mod video_tools;
 mod viewport;
 
 use std::path::{Path, PathBuf};
@@ -161,12 +164,18 @@ struct StageApp {
 }
 
 impl StageApp {
-    fn new(cc: &eframe::CreationContext<'_>, cli: CliArgs) -> Self {
-        let session = cc.wgpu_render_state.as_ref().map(|rs| {
+    fn initialize(
+        render_state: Option<egui_wgpu::RenderState>,
+        cli: CliArgs,
+        progress: impl Fn(&'static str),
+    ) -> Self {
+        progress("Preparing graphics");
+        let session = render_state.map(|rs| {
             SessionEngine::new(
-                rs.device.clone(),
-                rs.queue.clone(),
+                rs.device,
+                rs.queue,
                 rs.target_format,
+                &progress,
             )
         });
 
@@ -181,7 +190,7 @@ impl StageApp {
             session,
             started_at: Instant::now(),
             theme: cli.theme,
-            theme_applied: None,
+            theme_applied: Some(cli.theme),
             show_left_rail: true,
             show_right_inspector: true,
             left_tab: LeftTab::Clips,
@@ -206,8 +215,14 @@ impl StageApp {
         };
 
         app.timeline.history.reset(&app.project);
-        app.rescan_mub_sessions();
+        if cli.open_mub_modal {
+            progress("Finding recorded sessions");
+            app.rescan_mub_sessions();
+        }
 
+        if cli.open_project.is_some() || cli.open_zip.is_some() || cli.open_dir.is_some() {
+            progress("Opening replay and preparing terrain");
+        }
         if let Some(proj_path) = cli.open_project {
             app.load_stage_project_file(&proj_path);
         } else if let Some(zip_path) = cli.open_zip {
@@ -1390,18 +1405,38 @@ impl eframe::App for StageApp {
     }
 }
 
+fn init_logging() {
+    let subscriber = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    );
+    #[cfg(target_os = "windows")]
+    if let Some(log) = windows_log_file() {
+        subscriber.with_ansi(false).with_writer(std::sync::Mutex::new(log)).init();
+        return;
+    }
+    subscriber.init();
+}
+
+#[cfg(target_os = "windows")]
+fn windows_log_file() -> Option<std::fs::File> {
+    let folder = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Stage").join("logs");
+    std::fs::create_dir_all(&folder).ok()?;
+    std::fs::OpenOptions::new().create(true).append(true).open(folder.join("stage.log")).ok()
+}
+
 fn main() -> eframe::Result<()> {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
         println!("Stage {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    init_logging();
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        tracing::error!("{panic}");
+        default_panic_hook(panic);
+    }));
 
     let cli = parse_cli_args();
     let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
@@ -1439,9 +1474,13 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "Stage",
         options,
-        Box::new(move |cc| Ok(Box::new(StageApp::new(cc, cli)))),
-    )
+        Box::new(move |cc| Ok(Box::new(startup::StartupApp::new(cc, cli)))),
+    );
+    if let Err(error) = &result {
+        tracing::error!(%error, "Stage could not open the studio");
+    }
+    result
 }

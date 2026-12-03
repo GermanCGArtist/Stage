@@ -70,7 +70,7 @@ try {
         }
 
         Write-Host ">> Capturing $($shot.Name) ($($shot.Theme)$($(if ($shot.Modal) { " + modal:$($shot.Modal)" })))" -ForegroundColor Cyan
-        & $exePath @cliArgs
+        & $exePath @cliArgs | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "$exePath exited with code $LASTEXITCODE while capturing $($shot.Name)"
         }

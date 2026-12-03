@@ -17,7 +17,7 @@ use stage_assets::{
 };
 use stage_encode::{
     EncoderCapabilityReport, ExportJobConfig, ExportProgress, ExportStatus, ResolvedBackend,
-    VideoExporter, probe_capabilities,
+    VideoExporter,
 };
 use stage_render::{
     AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, HeadlessGpuContext,
@@ -239,7 +239,11 @@ impl SessionEngine {
         device: wgpu::Device,
         queue: wgpu::Queue,
         target_format: wgpu::TextureFormat,
+        progress: &impl Fn(&'static str),
     ) -> Self {
+        let encoder_probe = std::thread::Builder::new()
+            .name("stage-encoder-probe".into())
+            .spawn(|| crate::video_tools::probe(None));
         let mut renderer = StageRenderer::new(&device, &queue, target_format);
         for chunk in build_demo_citadel_chunks() {
             renderer.upload_chunk(&device, chunk, Vec3::new(0.0, 90.0, 90.0));
@@ -250,7 +254,11 @@ impl SessionEngine {
         renderer.upload_player_skins(&device, &queue, &skin_uploads);
         let uploaded_skin_revision = skin_bank.revision();
 
-        let capabilities = probe_capabilities(None);
+        progress("Checking video encoders");
+        let capabilities = match encoder_probe {
+            Ok(probe) => probe.join().expect("encoder probe stopped unexpectedly"),
+            Err(_) => crate::video_tools::probe(None),
+        };
         info!(
             "Stage encoder probe: gpu={:?}, ffmpeg={} ({:?})",
             capabilities.gpu_name, capabilities.ffmpeg_path, capabilities.ffmpeg_version
@@ -295,7 +303,7 @@ impl SessionEngine {
     }
 
     pub fn reprobe_encoders(&mut self, custom_ffmpeg_path: Option<&str>) {
-        self.capabilities = probe_capabilities(custom_ffmpeg_path);
+        self.capabilities = crate::video_tools::probe(custom_ffmpeg_path);
         info!(
             "Re-probed encoders: gpu={:?}, ffmpeg={} ({:?})",
             self.capabilities.gpu_name,

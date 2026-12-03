@@ -3,7 +3,7 @@
 
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crossbeam_channel::Sender;
 use stage_types::{ExportSettings, HdrMode, TonemapperKind, VideoCodec};
 
+use crate::background_command;
 use crate::probe::{EncoderCapabilityReport, ResolvedBackend, SelectedEncoder, select_encoder};
 use crate::readback::{ConversionParams, GpuReadbackRing, PixelOutputFormat};
 
@@ -474,7 +475,7 @@ impl FfmpegSession {
             })?;
         }
 
-        let mut child = Command::new(&spec.program)
+        let mut child = background_command(&spec.program)
             .args(&spec.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

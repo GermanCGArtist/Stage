@@ -41,6 +41,7 @@ jobs:
             arch: aarch64
             binary: stage
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       CARGO_INCREMENTAL: "0"
@@ -52,7 +53,34 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libxi-dev libxrandr-dev libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y pkg-config cmake nasm ninja-build libx11-dev libxcursor-dev libxi-dev libxrandr-dev libwayland-dev libxkbcommon-dev
+      - name: Install macOS FFmpeg build tools
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          command -v nasm || brew install nasm
+          command -v pkg-config || brew install pkgconf
+          command -v ninja || brew install ninja
+      - name: Set up the Windows FFmpeg toolchain
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: >-
+            make curl tar gzip xz
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+      - name: Build bundled FFmpeg on Windows
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash scripts/build_ffmpeg.sh target/bundled-ffmpeg
+      - name: Build bundled FFmpeg on macOS and Linux
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/build_ffmpeg.sh target/bundled-ffmpeg
       - name: Verify the release version
         shell: bash
         run: |
@@ -62,14 +90,18 @@ jobs:
           test "$STAGE_TAG" = "v$version"
           printf 'STAGE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
       - name: Build Stage
-        run: cargo +stable build --locked --release -p stage-gui
+        shell: bash
+        run: |
+          set -euo pipefail
+          export STAGE_BUNDLED_FFMPEG="$(python -c 'from pathlib import Path; import os; print((Path("target/bundled-ffmpeg") / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")).resolve())')"
+          cargo +stable build --locked --release -p stage-gui
       - name: Smoke-test and package the native binary
         shell: bash
         run: |
           set -euo pipefail
           binary="target/release/${{ matrix.binary }}"
           test "$("$binary" --version | tr -d '\r')" = "Stage $STAGE_VERSION"
-          python scripts/package_release.py --binary "$binary" --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" --version "$STAGE_VERSION" --output dist
+          python scripts/package_release.py --binary "$binary" --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" --version "$STAGE_VERSION" --ffmpeg-bundle target/bundled-ffmpeg --output dist
       - uses: actions/upload-artifact@v4
         with:
           name: Stage-${{ matrix.platform }}-${{ matrix.arch }}
