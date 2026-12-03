@@ -1,0 +1,18 @@
+[package]
+name = "stage-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+rayon.workspace = true
+hashbrown.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+stage-types = { path = "../stage-types" }
+stage-assets = { path = "../stage-assets" }
+stage-replay = { path = "../stage-replay" }

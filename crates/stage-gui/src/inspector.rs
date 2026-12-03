@@ -1,0 +1,451 @@
+//! Collapsible right studio inspector:
+//! Camera & Keyframe Transform/FOV/DOF/Easing, Vibrant Visuals & HDR, and World/Streaming Performance.
+
+use eframe::egui::{self, Margin, RichText, Vec2};
+use stage_types::{
+    CameraInterpolation, EasingKind, HdrMode, LookPresetKind, StageProject, TonemapperKind,
+};
+
+use crate::theme::{self, ButtonTone, Palette};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    #[default]
+    All,
+    Camera,
+    LookHdr,
+    World,
+}
+
+impl InspectorTab {
+    pub const ALL_TABS: [(Self, &'static str); 4] = [
+        (Self::All, "ALL"),
+        (Self::Camera, "CAM"),
+        (Self::LookHdr, "LOOK/HDR"),
+        (Self::World, "WORLD"),
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorAction {
+    JumpToPlayer,
+    FrameWorld,
+}
+
+pub fn show_inspector(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    tab: &mut InspectorTab,
+    selected_camera_idx: usize,
+    selected_keyframe_idx: &mut usize,
+) -> Vec<InspectorAction> {
+    let mut actions = Vec::new();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (t, lbl) in InspectorTab::ALL_TABS {
+            if theme::term_tab(ui, palette, lbl, *tab == t).clicked() {
+                *tab = t;
+            }
+        }
+    });
+    theme::term_divider(ui, palette);
+
+    egui::ScrollArea::vertical()
+        .id_salt("stage_right_inspector_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if matches!(*tab, InspectorTab::All | InspectorTab::Camera) {
+                ui_camera_section(
+                    ui,
+                    palette,
+                    project,
+                    selected_camera_idx,
+                    selected_keyframe_idx,
+                    &mut actions,
+                );
+                ui.add_space(6.0);
+            }
+            if matches!(*tab, InspectorTab::All | InspectorTab::LookHdr) {
+                ui_look_hdr_section(ui, palette, project);
+                ui.add_space(6.0);
+            }
+            if matches!(*tab, InspectorTab::All | InspectorTab::World) {
+                ui_world_section(ui, palette, project);
+                ui.add_space(4.0);
+            }
+        });
+    actions
+}
+
+fn ui_camera_section(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    selected_camera_idx: usize,
+    selected_keyframe_idx: &mut usize,
+    actions: &mut Vec<InspectorAction>,
+) {
+    theme::section_header(ui, "CAMERA / KEYFRAME", palette.player);
+    ui.add_space(3.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if theme::term_button_compact(ui, palette, "JUMP TO PLAYER [F]", ButtonTone::Player)
+            .clicked()
+        {
+            actions.push(InspectorAction::JumpToPlayer);
+        }
+        if theme::term_button_compact(ui, palette, "FRAME WORLD", ButtonTone::Secondary).clicked() {
+            actions.push(InspectorAction::FrameWorld);
+        }
+    });
+    ui.add_space(4.0);
+
+    let Some(track) = project.camera_tracks.get_mut(selected_camera_idx) else {
+        ui.label(
+            RichText::new("No camera track selected.")
+                .monospace()
+                .size(11.0)
+                .color(palette.ink_muted),
+        );
+        return;
+    };
+
+    theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
+        ui.set_width(ui.available_width());
+
+        // Track name & Interpolation selector
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&track.name)
+                    .monospace()
+                    .size(11.0)
+                    .strong()
+                    .color(palette.ink),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::term_badge(
+                    ui,
+                    &format!("{} KFs", track.keyframes.len()),
+                    palette.player,
+                    palette.player_bg,
+                );
+            });
+        });
+        ui.add_space(3.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for mode in CameraInterpolation::ALL {
+                let tone = if track.interpolation == mode {
+                    ButtonTone::Focus
+                } else {
+                    ButtonTone::Subtle
+                };
+                if theme::term_button_compact(ui, palette, mode.label(), tone).clicked() {
+                    track.interpolation = mode;
+                }
+            }
+        });
+
+        if track.keyframes.is_empty() {
+            return;
+        }
+        if *selected_keyframe_idx >= track.keyframes.len() {
+            *selected_keyframe_idx = track.keyframes.len() - 1;
+        }
+
+        ui.add_space(4.0);
+        // Keyframe selector strip
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("KF:")
+                    .monospace()
+                    .size(10.0)
+                    .color(palette.ink_muted),
+            );
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for i in 0..track.keyframes.len() {
+                let tone = if *selected_keyframe_idx == i {
+                    ButtonTone::Player
+                } else {
+                    ButtonTone::Subtle
+                };
+                if theme::term_button_compact(ui, palette, &format!("#{}", i + 1), tone).clicked() {
+                    *selected_keyframe_idx = i;
+                }
+            }
+        });
+
+        let kf = &mut track.keyframes[*selected_keyframe_idx];
+        ui.add_space(4.0);
+
+        // XYZ Transform row
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("X").monospace().size(10.0).color(palette.danger));
+            ui.add(egui::DragValue::new(&mut kf.position.x).speed(1.0).max_decimals(1));
+            ui.label(RichText::new("Y").monospace().size(10.0).color(palette.mr));
+            ui.add(egui::DragValue::new(&mut kf.position.y).speed(1.0).max_decimals(1));
+            ui.label(RichText::new("Z").monospace().size(10.0).color(palette.player));
+            ui.add(egui::DragValue::new(&mut kf.position.z).speed(1.0).max_decimals(1));
+        });
+
+        // Rotation row
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("YAW").monospace().size(10.0).color(palette.ink_muted));
+            ui.add(egui::DragValue::new(&mut kf.yaw_deg).speed(0.5).suffix("°").max_decimals(1));
+            ui.label(RichText::new("PIT").monospace().size(10.0).color(palette.ink_muted));
+            ui.add(
+                egui::DragValue::new(&mut kf.pitch_deg)
+                    .range(-89.0..=89.0)
+                    .speed(0.5)
+                    .suffix("°")
+                    .max_decimals(1),
+            );
+        });
+
+        // Lens / FOV / DOF
+        prop_slider(ui, palette, "FOV", &mut kf.fov_deg, 24.0..=110.0, "°");
+        prop_slider(ui, palette, "FOCUS", &mut kf.focus_distance, 10.0..=400.0, "m");
+        prop_slider(ui, palette, "APERT", &mut kf.aperture_fstop, 1.4..=16.0, "f/");
+
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+            ui.label(
+                RichText::new("EASE")
+                    .monospace()
+                    .size(10.0)
+                    .color(palette.ink_muted),
+            );
+            for ease in EasingKind::ALL {
+                let tone = if kf.easing == ease {
+                    ButtonTone::Bot
+                } else {
+                    ButtonTone::Subtle
+                };
+                if theme::term_button_compact(ui, palette, ease.label(), tone).clicked() {
+                    kf.easing = ease;
+                }
+            }
+        });
+    });
+}
+
+fn ui_look_hdr_section(ui: &mut egui::Ui, palette: &Palette, project: &mut StageProject) {
+    theme::section_header(ui, "VIBRANT VISUALS & HDR", palette.warn);
+    ui.add_space(3.0);
+
+    theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
+        ui.set_width(ui.available_width());
+
+        // HDR Output Space pills
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for mode in HdrMode::ALL {
+                let lbl = match mode {
+                    HdrMode::SdrRec709 => "SDR",
+                    HdrMode::Hdr10Pq => "HDR10 PQ",
+                    HdrMode::Hlg => "HLG",
+                };
+                let tone = if project.look.hdr_mode == mode {
+                    ButtonTone::Warn
+                } else {
+                    ButtonTone::Subtle
+                };
+                if theme::term_button_compact(ui, palette, lbl, tone).clicked() {
+                    project.look.hdr_mode = mode;
+                    project.export.hdr_mode = mode;
+                }
+            }
+        });
+
+        ui.add_space(3.0);
+        let mut touched = false;
+        touched |= prop_slider(ui, palette, "PEAK", &mut project.look.peak_nits, 200.0..=2000.0, "n");
+        touched |= prop_slider(ui, palette, "EXPOS", &mut project.look.exposure_ev, -2.0..=2.0, "EV");
+        touched |= prop_slider(ui, palette, "VIBR", &mut project.look.vibrance, 0.5..=1.8, "x");
+        touched |= prop_slider(ui, palette, "SUN EL", &mut project.look.sun_elevation_deg, -20.0..=85.0, "°");
+        touched |= prop_slider(ui, palette, "SUN AZ", &mut project.look.sun_azimuth_deg, 0.0..=360.0, "°");
+
+        ui.add_space(2.0);
+        theme::term_toggle(
+            ui,
+            palette,
+            &mut project.look.override_time_of_day,
+            "OVERRIDE TIME-OF-DAY",
+            palette.warn,
+        );
+        if project.look.override_time_of_day {
+            touched |= prop_slider(ui, palette, "CLOCK", &mut project.look.time_of_day, 0.0..=24.0, "h");
+        }
+
+        touched |= prop_slider(ui, palette, "CLOUDS", &mut project.look.cloud_coverage, 0.0..=1.0, "");
+        touched |= prop_slider(ui, palette, "FOG", &mut project.look.fog_density, 0.0..=1.0, "");
+        touched |= prop_slider(ui, palette, "WATER", &mut project.look.water_reflection, 0.0..=1.0, "");
+        touched |= prop_slider(ui, palette, "BLOOM", &mut project.look.bloom_intensity, 0.0..=1.0, "");
+
+        if touched {
+            project.look.preset = LookPresetKind::Custom;
+        }
+
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+            ui.label(
+                RichText::new("TONEMAP")
+                    .monospace()
+                    .size(10.0)
+                    .color(palette.ink_muted),
+            );
+            for tm in TonemapperKind::ALL {
+                let short = match tm {
+                    TonemapperKind::AgxPunchy => "AgX",
+                    TonemapperKind::AcesFilmic => "ACES",
+                    TonemapperKind::KhronosPbrNeutral => "PBR-N",
+                    TonemapperKind::ReinhardExtended => "REINH",
+                };
+                let tone = if project.look.tonemapper == tm {
+                    ButtonTone::Focus
+                } else {
+                    ButtonTone::Subtle
+                };
+                if theme::term_button_compact(ui, palette, short, tone).clicked() {
+                    project.look.tonemapper = tm;
+                }
+            }
+        });
+    });
+}
+
+fn ui_world_section(ui: &mut egui::Ui, palette: &Palette, project: &mut StageProject) {
+    theme::section_header(ui, "WORLD & STREAMING PERF", palette.mr);
+    ui.add_space(3.0);
+
+    theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
+        ui.set_width(ui.available_width());
+
+        prop_slider_u32(
+            ui,
+            palette,
+            "RENDER",
+            &mut project.world.render_distance_chunks,
+            8..=256,
+            "ch",
+        );
+        prop_slider_u32(
+            ui,
+            palette,
+            "NEAR",
+            &mut project.world.near_detail_chunks,
+            8..=64,
+            "ch",
+        );
+
+        ui.add_space(3.0);
+        theme::term_toggle(
+            ui,
+            palette,
+            &mut project.world.keep_unloaded_chunks,
+            "Keep Unloaded Chunks",
+            palette.mr,
+        );
+        ui.add_space(2.0);
+        theme::term_toggle(
+            ui,
+            palette,
+            &mut project.world.distant_horizons_lods,
+            "Distant Horizons LODs",
+            palette.player,
+        );
+
+        ui.add_space(4.0);
+        prop_slider_u32(
+            ui,
+            palette,
+            "VRAM",
+            &mut project.world.vram_budget_mb,
+            2048..=24576,
+            "MB",
+        );
+        prop_slider_u32(
+            ui,
+            palette,
+            "RAM",
+            &mut project.world.ram_budget_mb,
+            4096..=65536,
+            "MB",
+        );
+        prop_slider_u32(
+            ui,
+            palette,
+            "WORKERS",
+            &mut project.world.worker_threads,
+            1..=32,
+            "T",
+        );
+    });
+}
+
+fn prop_slider(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.allocate_ui(Vec2::new(48.0, 18.0), |ui| {
+            ui.label(
+                RichText::new(label)
+                    .monospace()
+                    .size(10.0)
+                    .color(palette.ink_muted),
+            );
+        });
+        let slider_w = (ui.available_width() - 62.0).max(70.0);
+        ui.spacing_mut().slider_width = slider_w;
+        let resp = ui.add(
+            egui::Slider::new(val, range)
+                .suffix(suffix)
+                .max_decimals(2)
+                .clamping(egui::SliderClamping::Always),
+        );
+        if resp.changed() {
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn prop_slider_u32(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    val: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    suffix: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui(Vec2::new(50.0, 18.0), |ui| {
+            ui.label(
+                RichText::new(label)
+                    .monospace()
+                    .size(10.0)
+                    .color(palette.ink_muted),
+            );
+        });
+        let slider_w = (ui.available_width() - 64.0).max(70.0);
+        ui.spacing_mut().slider_width = slider_w;
+        ui.add(
+            egui::Slider::new(val, range)
+                .suffix(suffix)
+                .clamping(egui::SliderClamping::Always),
+        );
+    });
+}

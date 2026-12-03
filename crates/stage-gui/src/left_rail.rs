@@ -1,0 +1,627 @@
+//! Collapsible terminal left rail with 4 studio tabs:
+//! `01 CLIPS`, `02 CAMERAS`, `03 PACKS`, and `04 LOOKS`.
+
+use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use stage_types::{
+    CameraInterpolation, CameraKeyframe, CameraTrack, ClipSourceKind, EasingKind,
+    FlashbackClipRef, LookPresetKind, LookSettings, StageProject, format_bytes, format_replay_hms,
+};
+
+use crate::theme::{self, ButtonTone, Palette};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftTab {
+    Clips,
+    Cameras,
+    Packs,
+    Looks,
+}
+
+impl LeftTab {
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::Clips, "01 CLIPS"),
+        (Self::Cameras, "02 CAMS"),
+        (Self::Packs, "03 PACKS"),
+        (Self::Looks, "04 LOOKS"),
+    ];
+}
+
+pub enum LeftRailAction {
+    AddClip,
+    ImportFromMub,
+    AddResourcePackZip,
+    AddCameraKeyframe,
+    SelectClip(usize),
+    SelectCamera(usize),
+    StatusNotice(String),
+}
+
+pub fn show_left_rail(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    active_tab: &mut LeftTab,
+    selected_clip_idx: &mut usize,
+    selected_camera_idx: &mut usize,
+) -> Vec<LeftRailAction> {
+    let mut actions = Vec::new();
+
+    // 4-tab terminal strip
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (tab, label) in LeftTab::ALL {
+            if theme::term_tab(ui, palette, label, *active_tab == tab).clicked() {
+                *active_tab = tab;
+            }
+        }
+    });
+    theme::term_divider(ui, palette);
+
+    egui::ScrollArea::vertical()
+        .id_salt("stage_left_rail_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| match *active_tab {
+            LeftTab::Clips => {
+                ui_clips_tab(ui, palette, project, selected_clip_idx, &mut actions);
+            }
+            LeftTab::Cameras => {
+                ui_cameras_tab(ui, palette, project, selected_camera_idx, &mut actions);
+            }
+            LeftTab::Packs => {
+                ui_packs_tab(ui, palette, project, &mut actions);
+            }
+            LeftTab::Looks => {
+                ui_looks_tab(ui, palette, project, &mut actions);
+            }
+        });
+
+    actions
+}
+
+fn ui_clips_tab(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    selected_clip_idx: &mut usize,
+    actions: &mut Vec<LeftRailAction>,
+) {
+    ui.horizontal(|ui| {
+        theme::section_header(ui, "FLASHBACK CLIPS", palette.player);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{} STITCHED", project.clips.len()))
+                    .monospace()
+                    .size(10.0)
+                    .color(palette.ink_muted),
+            );
+        });
+    });
+    ui.add_space(3.0);
+
+    ui.horizontal(|ui| {
+        if theme::term_button_compact(ui, palette, "+ ADD CLIP", ButtonTone::Focus).clicked() {
+            actions.push(LeftRailAction::AddClip);
+        }
+        if theme::term_button_compact(ui, palette, "IMPORT MUB", ButtonTone::Bot).clicked() {
+            actions.push(LeftRailAction::ImportFromMub);
+        }
+    });
+    ui.add_space(6.0);
+
+    let mut swap_req: Option<(usize, usize)> = None;
+    let total_clips = project.clips.len();
+
+    for (idx, clip) in project.clips.iter_mut().enumerate() {
+        let selected = *selected_clip_idx == idx;
+        let (slot_fg, slot_bg) = palette.slot_color(clip.color_slot);
+        let bg = if selected { palette.raised } else { palette.surface };
+        let border = if selected { slot_fg } else { palette.border };
+
+        let resp = theme::term_box(ui, bg, border, Margin::same(7), |ui| {
+            ui.set_width(ui.available_width());
+            // Top line: color accent bar + clip name + enable toggle
+            ui.horizontal(|ui| {
+                let (bar_r, _) = ui.allocate_exact_size(Vec2::new(4.0, 14.0), Sense::hover());
+                ui.painter().rect_filled(bar_r, CornerRadius::ZERO, slot_fg);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&clip.name)
+                            .monospace()
+                            .size(11.0)
+                            .strong()
+                            .color(if clip.enabled { palette.ink } else { palette.ink_muted }),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.add_space(3.0);
+
+            // Badges: Bot + MC version + chunks
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                theme::term_badge(ui, &clip.bot_name, slot_fg, slot_bg);
+                theme::term_badge_bordered(
+                    ui,
+                    &format!("MC {}", clip.mc_version),
+                    palette.ink_dim,
+                    palette.bg,
+                    palette.border,
+                );
+            });
+            ui.add_space(3.0);
+
+            // Duration / Size + Reorder/Toggle controls
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {}",
+                        format_replay_hms(clip.effective_ticks() as f64),
+                        format_bytes(clip.file_size_bytes)
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(palette.ink_dim),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let on_lbl = if clip.enabled { "ON" } else { "OFF" };
+                    let on_tone = if clip.enabled { ButtonTone::Mr } else { ButtonTone::Subtle };
+                    if theme::term_button_compact(ui, palette, on_lbl, on_tone).clicked() {
+                        clip.enabled = !clip.enabled;
+                    }
+                    if idx + 1 < total_clips
+                        && theme::term_button_compact(ui, palette, "v", ButtonTone::Subtle).clicked()
+                    {
+                        swap_req = Some((idx, idx + 1));
+                    }
+                    if idx > 0
+                        && theme::term_button_compact(ui, palette, "^", ButtonTone::Subtle).clicked()
+                    {
+                        swap_req = Some((idx, idx - 1));
+                    }
+                });
+            });
+        })
+        .response
+        .interact(Sense::click());
+
+        if resp.clicked() {
+            *selected_clip_idx = idx;
+            actions.push(LeftRailAction::SelectClip(idx));
+        }
+        ui.add_space(4.0);
+    }
+
+    if let Some((a, b)) = swap_req {
+        project.clips.swap(a, b);
+        if *selected_clip_idx == a {
+            *selected_clip_idx = b;
+        } else if *selected_clip_idx == b {
+            *selected_clip_idx = a;
+        }
+    }
+
+    // Selected clip quick trim summary
+    if let Some(clip) = project.clips.get_mut(*selected_clip_idx) {
+        ui.add_space(4.0);
+        theme::term_divider(ui, palette);
+        theme::section_header(ui, "CLIP TRIM", palette.meta);
+        ui.add_space(3.0);
+        theme::term_box(ui, palette.bg, palette.border, Margin::same(7), |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("IN TICK ")
+                        .monospace()
+                        .size(10.0)
+                        .color(palette.ink_muted),
+                );
+                let max_in = clip.trim_out_ticks.saturating_sub(200);
+                ui.add(
+                    egui::DragValue::new(&mut clip.trim_in_ticks)
+                        .range(0..=max_in)
+                        .speed(200),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("OUT TICK")
+                        .monospace()
+                        .size(10.0)
+                        .color(palette.ink_muted),
+                );
+                let min_out = (clip.trim_in_ticks + 200).min(clip.total_ticks);
+                ui.add(
+                    egui::DragValue::new(&mut clip.trim_out_ticks)
+                        .range(min_out..=clip.total_ticks)
+                        .speed(200),
+                );
+            });
+            ui.label(
+                RichText::new(format!(
+                    "DATA VER {} · {} CHUNKS",
+                    clip.data_version, clip.chunk_count
+                ))
+                .monospace()
+                .size(10.0)
+                .color(palette.ink_muted),
+            );
+        });
+    }
+}
+
+fn ui_cameras_tab(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    selected_camera_idx: &mut usize,
+    actions: &mut Vec<LeftRailAction>,
+) {
+    theme::section_header(ui, "CAMERA TRACKS", palette.bot);
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        if theme::term_button_compact(ui, palette, "+ ADD CAM", ButtonTone::Focus).clicked() {
+            let n = project.camera_tracks.len() + 1;
+            let t0 = project.timeline.playhead_secs;
+            project.camera_tracks.push(CameraTrack {
+                id: format!("cam_{n:02}"),
+                name: format!("CAM-{n:02} CUSTOM"),
+                color_slot: (n as u8) % 4,
+                visible: true,
+                locked: false,
+                interpolation: CameraInterpolation::CatmullRom,
+                keyframes: vec![CameraKeyframe {
+                    id: format!("kf_{n}01"),
+                    time_secs: t0,
+                    position: glam::Vec3::new(0.0, 120.0, 160.0),
+                    yaw_deg: 0.0,
+                    pitch_deg: -20.0,
+                    roll_deg: 0.0,
+                    fov_deg: 60.0,
+                    focal_length_mm: 35.0,
+                    focus_distance: 150.0,
+                    aperture_fstop: 2.8,
+                    easing: EasingKind::EaseInOut,
+                }],
+            });
+            *selected_camera_idx = project.camera_tracks.len() - 1;
+            actions.push(LeftRailAction::StatusNotice(format!("Added CAM-{n:02}")));
+        }
+        if theme::term_button_compact(ui, palette, "+ KEYFRAME (K)", ButtonTone::Player).clicked() {
+            actions.push(LeftRailAction::AddCameraKeyframe);
+        }
+    });
+    ui.add_space(6.0);
+
+    for (idx, track) in project.camera_tracks.iter_mut().enumerate() {
+        let selected = *selected_camera_idx == idx;
+        let (fg, bg_tint) = palette.slot_color(track.color_slot);
+        let bg = if selected { palette.raised } else { palette.surface };
+        let border = if selected { fg } else { palette.border };
+
+        let resp = theme::term_box(ui, bg, border, Margin::same(7), |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (dot_r, _) = ui.allocate_exact_size(Vec2::new(6.0, 12.0), Sense::hover());
+                ui.painter().rect_filled(dot_r, CornerRadius::ZERO, fg);
+                ui.label(
+                    RichText::new(&track.name)
+                        .monospace()
+                        .size(11.0)
+                        .strong()
+                        .color(palette.ink),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let vis_lbl = if track.visible { "VIS" } else { "HID" };
+                    let vis_tone = if track.visible { ButtonTone::Mr } else { ButtonTone::Subtle };
+                    if theme::term_button_compact(ui, palette, vis_lbl, vis_tone).clicked() {
+                        track.visible = !track.visible;
+                    }
+                });
+            });
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                theme::term_badge(ui, track.interpolation.label(), fg, bg_tint);
+                ui.label(
+                    RichText::new(format!("{} KFs", track.keyframes.len()))
+                        .monospace()
+                        .size(10.0)
+                        .color(palette.ink_dim),
+                );
+            });
+        })
+        .response
+        .interact(Sense::click());
+
+        if resp.clicked() {
+            *selected_camera_idx = idx;
+            actions.push(LeftRailAction::SelectCamera(idx));
+        }
+        ui.add_space(4.0);
+    }
+
+    ui.add_space(4.0);
+    theme::term_divider(ui, palette);
+    theme::section_header(ui, "DIRECTOR CUTS", palette.warn);
+    ui.add_space(3.0);
+    for cut in &project.camera_cuts {
+        theme::term_box(ui, palette.bg, palette.border, Margin::symmetric(7, 5), |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&cut.label)
+                        .monospace()
+                        .size(10.5)
+                        .color(palette.ink),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.0}s–{:.0}s", cut.start_secs, cut.end_secs))
+                            .monospace()
+                            .size(10.0)
+                            .color(palette.ink_muted),
+                    );
+                });
+            });
+        });
+        ui.add_space(3.0);
+    }
+}
+
+fn ui_packs_tab(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    actions: &mut Vec<LeftRailAction>,
+) {
+    theme::section_header(ui, "RESOURCE PACK STACK", palette.mr);
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        if theme::term_button_compact(ui, palette, "+ ADD .ZIP PACK", ButtonTone::Mr).clicked() {
+            actions.push(LeftRailAction::AddResourcePackZip);
+        }
+        ui.label(
+            RichText::new("TOP = PRIORITY")
+                .monospace()
+                .size(9.5)
+                .color(palette.ink_muted),
+        );
+    });
+    ui.add_space(6.0);
+
+    let mut swap_req: Option<(usize, usize)> = None;
+    let pack_count = project.resource_packs.len();
+
+    for (idx, pack) in project.resource_packs.iter_mut().enumerate() {
+        let border = if pack.enabled {
+            if pack.lab_pbr { palette.mr } else { palette.border_hi }
+        } else {
+            palette.border
+        };
+        theme::term_box(ui, palette.surface, border, Margin::same(7), |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&pack.name)
+                            .monospace()
+                            .size(11.0)
+                            .strong()
+                            .color(if pack.enabled { palette.ink } else { palette.ink_muted }),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&pack.filename)
+                        .monospace()
+                        .size(9.5)
+                        .color(palette.ink_muted),
+                )
+                .truncate(),
+            );
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                if pack.lab_pbr {
+                    theme::term_badge(ui, "LabPBR", palette.mr, palette.mr_bg);
+                }
+                if pack.is_vanilla {
+                    theme::term_badge(ui, "BASE 1.21.4", palette.meta, palette.meta_bg);
+                }
+                theme::term_badge_bordered(
+                    ui,
+                    &format!("{}x · {:.1}MB", pack.resolution_px, pack.size_mb),
+                    palette.ink_dim,
+                    palette.bg,
+                    palette.border,
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if !pack.is_vanilla {
+                    let mut on = pack.enabled;
+                    let lbl = if on { "ACTIVE" } else { "MUTED" };
+                    if theme::term_toggle(ui, palette, &mut on, lbl, palette.mr).clicked() {
+                        pack.enabled = on;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if idx + 1 < pack_count
+                            && theme::term_button_compact(ui, palette, "v", ButtonTone::Subtle).clicked()
+                        {
+                            swap_req = Some((idx, idx + 1));
+                        }
+                        if idx > 0
+                            && theme::term_button_compact(ui, palette, "^", ButtonTone::Subtle).clicked()
+                        {
+                            swap_req = Some((idx, idx - 1));
+                        }
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("LOCKED BASE ASSETS")
+                            .monospace()
+                            .size(9.5)
+                            .color(palette.ink_muted),
+                    );
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    if let Some((a, b)) = swap_req
+        && !project.resource_packs[a].is_vanilla
+        && !project.resource_packs[b].is_vanilla
+    {
+        project.resource_packs.swap(a, b);
+    }
+}
+
+fn look_swatches(preset: LookPresetKind) -> [Color32; 5] {
+    match preset {
+        LookPresetKind::CinematicVibrant => [
+            Color32::from_rgb(28, 108, 212),
+            Color32::from_rgb(132, 206, 250),
+            Color32::from_rgb(255, 224, 156),
+            Color32::from_rgb(66, 174, 114),
+            Color32::from_rgb(46, 62, 88),
+        ],
+        LookPresetKind::GoldenHourHdr => [
+            Color32::from_rgb(56, 48, 108),
+            Color32::from_rgb(238, 116, 62),
+            Color32::from_rgb(255, 194, 88),
+            Color32::from_rgb(198, 92, 54),
+            Color32::from_rgb(38, 30, 52),
+        ],
+        LookPresetKind::NoonArchitect => [
+            Color32::from_rgb(76, 148, 224),
+            Color32::from_rgb(194, 224, 248),
+            Color32::from_rgb(245, 246, 244),
+            Color32::from_rgb(122, 134, 148),
+            Color32::from_rgb(66, 76, 88),
+        ],
+        LookPresetKind::MoodyOvercast => [
+            Color32::from_rgb(58, 68, 82),
+            Color32::from_rgb(112, 124, 138),
+            Color32::from_rgb(154, 166, 178),
+            Color32::from_rgb(76, 98, 92),
+            Color32::from_rgb(36, 42, 52),
+        ],
+        LookPresetKind::NeonNight | LookPresetKind::Custom => [
+            Color32::from_rgb(14, 20, 44),
+            Color32::from_rgb(52, 72, 146),
+            Color32::from_rgb(56, 212, 248),
+            Color32::from_rgb(248, 186, 78),
+            Color32::from_rgb(168, 98, 242),
+        ],
+    }
+}
+
+fn ui_looks_tab(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    actions: &mut Vec<LeftRailAction>,
+) {
+    theme::section_header(ui, "VIBRANT HDR LOOK PRESETS", palette.warn);
+    ui.add_space(4.0);
+
+    for preset in LookPresetKind::PRESETS {
+        let selected = project.look.preset == preset;
+        let sample = LookSettings::from_preset(preset);
+        let swatches = look_swatches(preset);
+
+        let desired = Vec2::new(ui.available_width().max(180.0), 66.0);
+        let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            let border = if selected {
+                palette.focus
+            } else if resp.hovered() {
+                palette.ink_dim
+            } else {
+                palette.border_hi
+            };
+            let fill = if selected {
+                palette.raised
+            } else if resp.hovered() {
+                palette.surface
+            } else {
+                palette.bg
+            };
+            p.rect_filled(rect, CornerRadius::ZERO, fill);
+            p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+
+            // 5-color HDR grade swatch bar
+            let pad = 8.0;
+            let bar_w = rect.width() - pad * 2.0;
+            let sw_w = bar_w / 5.0;
+            for (i, col) in swatches.into_iter().enumerate() {
+                let r = Rect::from_min_size(
+                    Pos2::new(rect.left() + pad + i as f32 * sw_w, rect.top() + pad),
+                    Vec2::new(sw_w - 2.0, 10.0),
+                );
+                p.rect_filled(r, CornerRadius::ZERO, col);
+            }
+
+            let name_g = p.layout_no_wrap(
+                preset.name().to_string(),
+                FontId::monospace(11.0),
+                palette.ink,
+            );
+            p.galley(Pos2::new(rect.left() + pad, rect.top() + 24.0), name_g, palette.ink);
+
+            let right_tag = if selected {
+                "[x] ACTIVE".to_string()
+            } else {
+                format!("{:.0}N", sample.peak_nits)
+            };
+            let right_col = if selected { palette.focus } else { palette.warn };
+            let tag_g = p.layout_no_wrap(right_tag, FontId::monospace(10.0), right_col);
+            p.galley(
+                Pos2::new(rect.right() - pad - tag_g.size().x, rect.top() + 25.0),
+                tag_g,
+                right_col,
+            );
+
+            let sub_g = p.layout_no_wrap(
+                preset.subtitle().to_string(),
+                FontId::monospace(9.5),
+                palette.ink_muted,
+            );
+            p.galley(Pos2::new(rect.left() + pad, rect.top() + 43.0), sub_g, palette.ink_muted);
+        }
+
+        if resp.clicked() {
+            project.look = sample;
+            actions.push(LeftRailAction::StatusNotice(format!(
+                "Applied look preset: {}",
+                preset.name()
+            )));
+        }
+        ui.add_space(5.0);
+    }
+}
+
+pub fn make_demo_extra_clip(next_num: usize) -> FlashbackClipRef {
+    FlashbackClipRef {
+        id: format!("clip_{next_num:02}"),
+        name: format!("clip_{next_num:02}_landscape"),
+        path: format!("replays/citadel/clip_{next_num:02}_landscape.zip"),
+        mc_version: "1.21.4".into(),
+        data_version: 4189,
+        bot_name: format!("TerraBot-{next_num:02}"),
+        total_ticks: 24_000,
+        trim_in_ticks: 0,
+        trim_out_ticks: 24_000,
+        file_size_bytes: 94_200_000,
+        chunk_count: 164,
+        color_slot: (next_num as u8) % 4,
+        enabled: true,
+        source_kind: ClipSourceKind::Demo,
+    }
+}

@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/stage-types",
+    "crates/stage-gui",
+    "crates/stage-replay",
+    "crates/stage-assets",
+    "crates/stage-world",
+    "crates/stage-render",
+    "crates/stage-encode",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+glam = { version = "0.29", features = ["serde"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "persistence"] }
+egui = "0.31"
+image = { version = "0.25", default-features = false, features = ["png"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "24"
+egui-wgpu = "0.31"
+bytemuck = { version = "1.21", features = ["derive"] }
+zip = "2.2"
+flate2 = "1.0"
+rayon = "1.10"
+hashbrown = "0.15"
+parking_lot = "0.12"
+rfd = "0.15"
+directories = "6.0"
+crossbeam-channel = "0.5"

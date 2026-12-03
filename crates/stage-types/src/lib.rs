@@ -1,0 +1,1798 @@
+//! Core data model, deterministic time-remap math, and camera spline evaluation for Stage.
+
+use glam::{Mat4, Vec3};
+use serde::{Deserialize, Serialize};
+
+/// Minecraft server/replay tick rate (20 ticks per second).
+pub const TICKS_PER_SECOND: f64 = 20.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ClipSourceKind {
+    #[default]
+    Demo,
+    FlashbackZip,
+    FlashbackDir,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CameraPose {
+    pub position: Vec3,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub roll_deg: f32,
+    pub fov_deg: f32,
+}
+
+impl CameraPose {
+    /// Forward unit vector in right-handed Minecraft-style world coordinates
+    /// (yaw 0 looks toward -Z, yaw +90 looks toward +X, pitch + looks up).
+    pub fn forward(&self) -> Vec3 {
+        let yaw = self.yaw_deg.to_radians();
+        let pitch = self.pitch_deg.to_radians();
+        let cp = pitch.cos();
+        Vec3::new(yaw.sin() * cp, pitch.sin(), -yaw.cos() * cp).normalize_or_zero()
+    }
+
+    pub fn right(&self) -> Vec3 {
+        let fwd = self.forward();
+        let r = fwd.cross(Vec3::Y);
+        if r.length_squared() < 1e-6 {
+            Vec3::X
+        } else {
+            r.normalize()
+        }
+    }
+
+    pub fn up(&self) -> Vec3 {
+        self.right().cross(self.forward()).normalize_or_zero()
+    }
+
+    pub fn view_matrix(&self) -> Mat4 {
+        let fwd = self.forward();
+        let roll = self.roll_deg.to_radians();
+        let base_up = self.up();
+        let rolled_up = if roll.abs() > 1e-4 {
+            (base_up * roll.cos() + self.right() * roll.sin()).normalize_or_zero()
+        } else {
+            base_up
+        };
+        Mat4::look_to_rh(self.position, fwd, rolled_up)
+    }
+}
+
+impl From<EvaluatedCamera> for CameraPose {
+    fn from(c: EvaluatedCamera) -> Self {
+        Self {
+            position: c.position,
+            yaw_deg: c.yaw_deg,
+            pitch_deg: c.pitch_deg,
+            roll_deg: c.roll_deg,
+            fov_deg: c.fov_deg,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FlyCamState {
+    pub position: Vec3,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub fov_deg: f32,
+    pub move_speed: f32,
+}
+
+impl Default for FlyCamState {
+    fn default() -> Self {
+        Self {
+            position: Vec3::new(-42.0, 118.0, 192.0),
+            yaw_deg: 12.0,
+            pitch_deg: -21.0,
+            fov_deg: 68.0,
+            move_speed: 48.0,
+        }
+    }
+}
+
+impl FlyCamState {
+    pub fn pose(&self) -> CameraPose {
+        CameraPose {
+            position: self.position,
+            yaw_deg: self.yaw_deg,
+            pitch_deg: self.pitch_deg,
+            roll_deg: 0.0,
+            fov_deg: self.fov_deg,
+        }
+    }
+
+    pub fn sync_from_pose(&mut self, pose: CameraPose) {
+        self.position = pose.position;
+        self.yaw_deg = pose.yaw_deg;
+        self.pitch_deg = pose.pitch_deg.clamp(-89.0, 89.0);
+        self.fov_deg = pose.fov_deg.clamp(15.0, 130.0);
+    }
+
+    pub fn look_at(&mut self, target: Vec3) {
+        let dir = (target - self.position).normalize_or_zero();
+        if dir.length_squared() > 1e-6 {
+            self.pitch_deg = dir.y.clamp(-0.999, 0.999).asin().to_degrees();
+            self.yaw_deg = dir.x.atan2(-dir.z).to_degrees();
+        }
+    }
+
+    pub fn apply_look_delta(&mut self, dx: f32, dy: f32, sensitivity: f32) {
+        self.yaw_deg = (self.yaw_deg + dx * sensitivity).rem_euclid(360.0);
+        if self.yaw_deg > 180.0 {
+            self.yaw_deg -= 360.0;
+        }
+        self.pitch_deg = (self.pitch_deg - dy * sensitivity).clamp(-89.0, 89.0);
+    }
+
+    pub fn apply_wasd_qe(
+        &mut self,
+        forward_axis: f32,
+        right_axis: f32,
+        up_axis: f32,
+        dt_secs: f32,
+        boost: bool,
+    ) {
+        let pose = self.pose();
+        let fwd = pose.forward();
+        let right = pose.right();
+        let mut vel = fwd * forward_axis + right * right_axis + Vec3::Y * up_axis;
+        if vel.length_squared() > 1e-6 {
+            vel = vel.normalize();
+            let speed = self.move_speed * if boost { 3.0 } else { 1.0 };
+            self.position += vel * speed * dt_secs.max(0.0);
+        }
+    }
+
+    pub fn adjust_speed_scroll(&mut self, scroll_y: f32) {
+        if scroll_y.abs() > 0.01 {
+            let factor = 1.12_f32.powf((scroll_y / 40.0).clamp(-4.0, 4.0));
+            self.move_speed = (self.move_speed * factor).clamp(4.0, 400.0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MubClipSummary {
+    pub path: String,
+    pub name: String,
+    pub bot_name: String,
+    pub mc_version: String,
+    pub data_version: u32,
+    pub total_ticks: u64,
+    pub file_size_bytes: u64,
+    pub source_kind: ClipSourceKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MubSessionSummary {
+    pub session_id: String,
+    pub project_name: String,
+    pub job_id: String,
+    pub session_dir: String,
+    pub mc_version: String,
+    pub is_spliced: bool,
+    pub total_ticks: u64,
+    pub total_bytes: u64,
+    pub bots: Vec<String>,
+    pub clips: Vec<MubClipSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageProject {
+    pub name: String,
+    pub mc_version: String,
+    pub clips: Vec<FlashbackClipRef>,
+    pub timeline: TimelineConfig,
+    pub camera_tracks: Vec<CameraTrack>,
+    pub camera_cuts: Vec<CameraCut>,
+    pub look_keyframes: Vec<LookKeyframe>,
+    pub look: LookSettings,
+    pub world: WorldRenderSettings,
+    pub resource_packs: Vec<ResourcePackEntry>,
+    pub export: ExportSettings,
+    pub telemetry: RenderTelemetry,
+}
+
+impl StageProject {
+    /// Saves the complete Stage project (clips, trims, time-remap, cameras, cuts, looks,
+    /// world budgets, resource packs, export settings) as pretty-printed `.stage.json`.
+    pub fn save_to_file(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(path, json)
+    }
+
+    /// Loads a `.stage.json` project file from disk.
+    pub fn load_from_file(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        let data = std::fs::read_to_string(path)?;
+        serde_json::from_str(&data)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    /// Returns true if all clips in this project are synthetic demo placeholders.
+    pub fn is_demo_project(&self) -> bool {
+        self.clips
+            .iter()
+            .all(|c| c.source_kind == ClipSourceKind::Demo)
+    }
+
+    /// Creates a real Stage project from discovered or user-selected Flashback clips,
+    /// centered around `spawn_pos` with ready-to-edit orbit/hero camera tracks.
+    pub fn from_real_clips(
+        name: String,
+        mc_version: String,
+        clips: Vec<FlashbackClipRef>,
+        spawn_pos: Vec3,
+    ) -> Self {
+        let mut proj = Self::demo_citadel();
+        proj.name = name;
+        proj.mc_version = mc_version;
+        proj.clips = clips;
+
+        let total_secs = proj.total_replay_secs();
+        let target = if total_secs <= 30.0 {
+            total_secs.max(10.0)
+        } else {
+            60.0
+        };
+        proj.timeline.target_duration_secs = target;
+        proj.timeline.playhead_secs = 0.0;
+        proj.timeline.time_remap = vec![
+            TimeRemapPoint {
+                output_norm: 0.0,
+                replay_norm: 0.0,
+                easing: EasingKind::Linear,
+            },
+            TimeRemapPoint {
+                output_norm: 1.0,
+                replay_norm: 1.0,
+                easing: EasingKind::Linear,
+            },
+        ];
+
+        // Anchor default orbit track around actual replay spawn/world center
+        let c = spawn_pos;
+        let k1 = CameraKeyframe {
+            id: "kf_101".into(),
+            time_secs: 0.0,
+            position: c + Vec3::new(-48.0, 34.0, 54.0),
+            yaw_deg: 42.0,
+            pitch_deg: -24.0,
+            roll_deg: 0.0,
+            fov_deg: 70.0,
+            focal_length_mm: 35.0,
+            focus_distance: 72.0,
+            aperture_fstop: 4.0,
+            easing: EasingKind::EaseInOut,
+        };
+        let k2 = CameraKeyframe {
+            id: "kf_102".into(),
+            time_secs: target * 0.5,
+            position: c + Vec3::new(0.0, 46.0, 68.0),
+            yaw_deg: 0.0,
+            pitch_deg: -28.0,
+            roll_deg: 0.0,
+            fov_deg: 66.0,
+            focal_length_mm: 35.0,
+            focus_distance: 76.0,
+            aperture_fstop: 3.5,
+            easing: EasingKind::EaseInOut,
+        };
+        let k3 = CameraKeyframe {
+            id: "kf_103".into(),
+            time_secs: target,
+            position: c + Vec3::new(56.0, 42.0, 46.0),
+            yaw_deg: -48.0,
+            pitch_deg: -24.0,
+            roll_deg: 0.0,
+            fov_deg: 62.0,
+            focal_length_mm: 40.0,
+            focus_distance: 72.0,
+            aperture_fstop: 2.8,
+            easing: EasingKind::EaseOut,
+        };
+        proj.camera_tracks = vec![CameraTrack {
+            id: "cam_01".into(),
+            name: "CAM-01 ORBIT".into(),
+            color_slot: 0,
+            visible: true,
+            locked: false,
+            interpolation: CameraInterpolation::CatmullRom,
+            keyframes: vec![k1, k2, k3],
+        }];
+        proj.camera_cuts = vec![CameraCut {
+            id: "cut_01".into(),
+            track_id: "cam_01".into(),
+            start_secs: 0.0,
+            end_secs: target,
+            label: "CAM-01 WIDE ORBIT".into(),
+        }];
+        proj.look_keyframes = vec![
+            LookKeyframe {
+                id: "lk_01".into(),
+                time_secs: 0.0,
+                label: "VIBRANT DAY".into(),
+                preset: LookPresetKind::CinematicVibrant,
+                time_of_day: 10.2,
+                weather_rain: 0.0,
+            },
+            LookKeyframe {
+                id: "lk_02".into(),
+                time_secs: target,
+                label: "GOLDEN HOUR".into(),
+                preset: LookPresetKind::GoldenHourHdr,
+                time_of_day: 17.4,
+                weather_rain: 0.0,
+            },
+        ];
+        proj
+    }
+
+    /// Total stitched replay duration across all enabled clips in Minecraft ticks.
+    pub fn total_replay_ticks(&self) -> u64 {
+        self.clips
+            .iter()
+            .filter(|c| c.enabled)
+            .map(FlashbackClipRef::effective_ticks)
+            .sum()
+    }
+
+    /// Total stitched replay duration in real-time seconds (at 20 TPS).
+    pub fn total_replay_secs(&self) -> f64 {
+        self.total_replay_ticks() as f64 / TICKS_PER_SECOND
+    }
+
+    /// Returns `(clip_index, local_tick_in_clip)` for a global stitched replay tick.
+    pub fn locate_clip_at_tick(&self, replay_tick: f64) -> Option<(usize, f64)> {
+        let mut cursor = 0.0_f64;
+        for (idx, clip) in self.clips.iter().enumerate() {
+            if !clip.enabled {
+                continue;
+            }
+            let len = clip.effective_ticks() as f64;
+            if replay_tick <= cursor + len || idx + 1 == self.clips.len() {
+                return Some((idx, (replay_tick - cursor).clamp(0.0, len)));
+            }
+            cursor += len;
+        }
+        None
+    }
+
+    /// Rescale target video duration while preserving relative keyframe, cut, and playhead timing.
+    pub fn set_target_duration(&mut self, new_duration_secs: f64) {
+        let clamped = new_duration_secs.clamp(5.0, 3600.0);
+        let old = self.timeline.target_duration_secs.max(1e-6);
+        let scale = clamped / old;
+        self.timeline.target_duration_secs = clamped;
+        self.timeline.playhead_secs = (self.timeline.playhead_secs * scale).clamp(0.0, clamped);
+        for track in &mut self.camera_tracks {
+            for kf in &mut track.keyframes {
+                kf.time_secs = (kf.time_secs * scale).clamp(0.0, clamped);
+            }
+        }
+        for cut in &mut self.camera_cuts {
+            cut.start_secs = (cut.start_secs * scale).clamp(0.0, clamped);
+            cut.end_secs = (cut.end_secs * scale).clamp(cut.start_secs, clamped);
+        }
+        for lk in &mut self.look_keyframes {
+            lk.time_secs = (lk.time_secs * scale).clamp(0.0, clamped);
+        }
+    }
+
+    /// Evaluates which camera track is live at `time_secs` (using director cuts, falling back to track 0).
+    pub fn active_camera_at(&self, time_secs: f64) -> Option<(&CameraTrack, EvaluatedCamera)> {
+        let cut_track_id = self
+            .camera_cuts
+            .iter()
+            .find(|c| time_secs >= c.start_secs && time_secs <= c.end_secs)
+            .map(|c| c.track_id.as_str());
+
+        let track = cut_track_id
+            .and_then(|id| self.camera_tracks.iter().find(|t| t.id == id))
+            .or_else(|| self.camera_tracks.first())?;
+
+        let eval = evaluate_camera_track(track, time_secs)?;
+        Some((track, eval))
+    }
+
+    /// Evaluates interpolated time-of-day and weather from look keyframes if not manually overridden.
+    pub fn evaluated_sky_at(&self, time_secs: f64) -> (f32, f32, LookPresetKind) {
+        if self.look.override_time_of_day || self.look_keyframes.is_empty() {
+            return (
+                self.look.time_of_day,
+                self.look.weather_rain,
+                self.look.preset,
+            );
+        }
+        let mut sorted: Vec<&LookKeyframe> = self.look_keyframes.iter().collect();
+        sorted.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+
+        if time_secs <= sorted[0].time_secs {
+            let k = sorted[0];
+            return (k.time_of_day, k.weather_rain, k.preset);
+        }
+        let last = sorted[sorted.len() - 1];
+        if time_secs >= last.time_secs {
+            return (last.time_of_day, last.weather_rain, last.preset);
+        }
+        for pair in sorted.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            if time_secs >= a.time_secs && time_secs <= b.time_secs {
+                let span = (b.time_secs - a.time_secs).max(1e-6);
+                let t = ((time_secs - a.time_secs) / span).clamp(0.0, 1.0) as f32;
+                let s = t * t * (3.0 - 2.0 * t);
+                let tod = a.time_of_day + (b.time_of_day - a.time_of_day) * s;
+                let rain = a.weather_rain + (b.weather_rain - a.weather_rain) * s;
+                let preset = if t < 0.5 { a.preset } else { b.preset };
+                return (tod, rain, preset);
+            }
+        }
+        (self.look.time_of_day, self.look.weather_rain, self.look.preset)
+    }
+
+    /// Rich default studio project showcasing a multi-clip Citadel timelapse.
+    pub fn demo_citadel() -> Self {
+        let clips = vec![
+            FlashbackClipRef {
+                id: "clip_01".into(),
+                name: "clip_01_foundation".into(),
+                path: "replays/citadel/clip_01_foundation.zip".into(),
+                mc_version: "1.21.4".into(),
+                data_version: 4189,
+                bot_name: "BuilderBot-01".into(),
+                total_ticks: 48_000, // 40 min
+                trim_in_ticks: 0,
+                trim_out_ticks: 48_000,
+                file_size_bytes: 184_520_000,
+                chunk_count: 148,
+                color_slot: 0,
+                enabled: true,
+                source_kind: ClipSourceKind::Demo,
+            },
+            FlashbackClipRef {
+                id: "clip_02".into(),
+                name: "clip_02_walls".into(),
+                path: "replays/citadel/clip_02_walls.zip".into(),
+                mc_version: "1.21.4".into(),
+                data_version: 4189,
+                bot_name: "MasonBot-02".into(),
+                total_ticks: 72_000, // 60 min
+                trim_in_ticks: 1_200,
+                trim_out_ticks: 72_000,
+                file_size_bytes: 296_110_000,
+                chunk_count: 192,
+                color_slot: 1,
+                enabled: true,
+                source_kind: ClipSourceKind::Demo,
+            },
+            FlashbackClipRef {
+                id: "clip_03".into(),
+                name: "clip_03_spires".into(),
+                path: "replays/citadel/clip_03_spires.zip".into(),
+                mc_version: "1.21.4".into(),
+                data_version: 4189,
+                bot_name: "ArchBot-03".into(),
+                total_ticks: 64_800, // 54 min
+                trim_in_ticks: 0,
+                trim_out_ticks: 64_800,
+                file_size_bytes: 248_900_000,
+                chunk_count: 210,
+                color_slot: 2,
+                enabled: true,
+                source_kind: ClipSourceKind::Demo,
+            },
+            FlashbackClipRef {
+                id: "clip_04".into(),
+                name: "clip_04_finishing".into(),
+                path: "replays/citadel/clip_04_finishing.zip".into(),
+                mc_version: "1.21.4".into(),
+                data_version: 4189,
+                bot_name: "DetailBot-04".into(),
+                total_ticks: 36_000, // 30 min
+                trim_in_ticks: 0,
+                trim_out_ticks: 34_800,
+                file_size_bytes: 142_300_000,
+                chunk_count: 224,
+                color_slot: 3,
+                enabled: true,
+                source_kind: ClipSourceKind::Demo,
+            },
+        ];
+
+        let timeline = TimelineConfig {
+            target_duration_secs: 90.0,
+            playhead_secs: 24.18,
+            fps: 60,
+            looping: true,
+            time_remap: vec![
+                TimeRemapPoint {
+                    output_norm: 0.0,
+                    replay_norm: 0.0,
+                    easing: EasingKind::EaseOut,
+                },
+                TimeRemapPoint {
+                    output_norm: 0.18,
+                    replay_norm: 0.12,
+                    easing: EasingKind::EaseInOut,
+                },
+                TimeRemapPoint {
+                    output_norm: 0.45,
+                    replay_norm: 0.56,
+                    easing: EasingKind::EaseInOut,
+                },
+                TimeRemapPoint {
+                    output_norm: 0.72,
+                    replay_norm: 0.86,
+                    easing: EasingKind::EaseOut,
+                },
+                TimeRemapPoint {
+                    output_norm: 1.0,
+                    replay_norm: 1.0,
+                    easing: EasingKind::Linear,
+                },
+            ],
+        };
+
+        let cam_orbit = CameraTrack {
+            id: "cam_01".into(),
+            name: "CAM-01 ORBIT".into(),
+            color_slot: 0,
+            visible: true,
+            locked: false,
+            interpolation: CameraInterpolation::CatmullRom,
+            keyframes: vec![
+                CameraKeyframe {
+                    id: "kf_101".into(),
+                    time_secs: 0.0,
+                    position: Vec3::new(-145.0, 96.0, 165.0),
+                    yaw_deg: -42.0,
+                    pitch_deg: -16.0,
+                    roll_deg: 0.0,
+                    fov_deg: 70.0,
+                    focal_length_mm: 35.0,
+                    focus_distance: 185.0,
+                    aperture_fstop: 4.0,
+                    easing: EasingKind::EaseOut,
+                },
+                CameraKeyframe {
+                    id: "kf_102".into(),
+                    time_secs: 24.0,
+                    position: Vec3::new(-42.0, 118.0, 192.0),
+                    yaw_deg: -12.0,
+                    pitch_deg: -21.0,
+                    roll_deg: 0.0,
+                    fov_deg: 68.0,
+                    focal_length_mm: 35.0,
+                    focus_distance: 168.0,
+                    aperture_fstop: 3.5,
+                    easing: EasingKind::EaseInOut,
+                },
+                CameraKeyframe {
+                    id: "kf_103".into(),
+                    time_secs: 54.0,
+                    position: Vec3::new(128.0, 134.0, 148.0),
+                    yaw_deg: 38.0,
+                    pitch_deg: -24.0,
+                    roll_deg: 1.2,
+                    fov_deg: 62.0,
+                    focal_length_mm: 40.0,
+                    focus_distance: 155.0,
+                    aperture_fstop: 2.8,
+                    easing: EasingKind::EaseInOut,
+                },
+                CameraKeyframe {
+                    id: "kf_104".into(),
+                    time_secs: 90.0,
+                    position: Vec3::new(182.0, 148.0, -36.0),
+                    yaw_deg: 96.0,
+                    pitch_deg: -19.0,
+                    roll_deg: 0.0,
+                    fov_deg: 58.0,
+                    focal_length_mm: 50.0,
+                    focus_distance: 170.0,
+                    aperture_fstop: 2.8,
+                    easing: EasingKind::EaseIn,
+                },
+            ],
+        };
+
+        let cam_hero = CameraTrack {
+            id: "cam_02".into(),
+            name: "CAM-02 HERO".into(),
+            color_slot: 1,
+            visible: true,
+            locked: false,
+            interpolation: CameraInterpolation::CubicBezier,
+            keyframes: vec![
+                CameraKeyframe {
+                    id: "kf_201".into(),
+                    time_secs: 30.0,
+                    position: Vec3::new(18.0, 72.0, 112.0),
+                    yaw_deg: 8.0,
+                    pitch_deg: 6.0,
+                    roll_deg: 0.0,
+                    fov_deg: 50.0,
+                    focal_length_mm: 50.0,
+                    focus_distance: 108.0,
+                    aperture_fstop: 2.0,
+                    easing: EasingKind::EaseInOut,
+                },
+                CameraKeyframe {
+                    id: "kf_202".into(),
+                    time_secs: 60.0,
+                    position: Vec3::new(36.0, 152.0, 96.0),
+                    yaw_deg: 20.0,
+                    pitch_deg: -14.0,
+                    roll_deg: 0.0,
+                    fov_deg: 52.0,
+                    focal_length_mm: 50.0,
+                    focus_distance: 94.0,
+                    aperture_fstop: 2.2,
+                    easing: EasingKind::EaseOut,
+                },
+            ],
+        };
+
+        let cam_detail = CameraTrack {
+            id: "cam_03".into(),
+            name: "CAM-03 SPIRE".into(),
+            color_slot: 2,
+            visible: true,
+            locked: false,
+            interpolation: CameraInterpolation::CatmullRom,
+            keyframes: vec![
+                CameraKeyframe {
+                    id: "kf_301".into(),
+                    time_secs: 60.0,
+                    position: Vec3::new(-16.0, 178.0, 62.0),
+                    yaw_deg: -14.0,
+                    pitch_deg: -12.0,
+                    roll_deg: 0.0,
+                    fov_deg: 42.0,
+                    focal_length_mm: 85.0,
+                    focus_distance: 64.0,
+                    aperture_fstop: 1.8,
+                    easing: EasingKind::EaseInOut,
+                },
+                CameraKeyframe {
+                    id: "kf_302".into(),
+                    time_secs: 90.0,
+                    position: Vec3::new(48.0, 196.0, 42.0),
+                    yaw_deg: 46.0,
+                    pitch_deg: -18.0,
+                    roll_deg: 0.0,
+                    fov_deg: 45.0,
+                    focal_length_mm: 85.0,
+                    focus_distance: 72.0,
+                    aperture_fstop: 2.0,
+                    easing: EasingKind::EaseOut,
+                },
+            ],
+        };
+
+        let camera_cuts = vec![
+            CameraCut {
+                id: "cut_01".into(),
+                track_id: "cam_01".into(),
+                start_secs: 0.0,
+                end_secs: 34.0,
+                label: "CAM-01 WIDE ORBIT".into(),
+            },
+            CameraCut {
+                id: "cut_02".into(),
+                track_id: "cam_02".into(),
+                start_secs: 34.0,
+                end_secs: 62.0,
+                label: "CAM-02 HERO CRANE".into(),
+            },
+            CameraCut {
+                id: "cut_03".into(),
+                track_id: "cam_03".into(),
+                start_secs: 62.0,
+                end_secs: 78.0,
+                label: "CAM-03 SPIRE MACRO".into(),
+            },
+            CameraCut {
+                id: "cut_04".into(),
+                track_id: "cam_01".into(),
+                start_secs: 78.0,
+                end_secs: 90.0,
+                label: "CAM-01 FINALE".into(),
+            },
+        ];
+
+        let look_keyframes = vec![
+            LookKeyframe {
+                id: "lk_01".into(),
+                time_secs: 0.0,
+                label: "DAWN MIST".into(),
+                preset: LookPresetKind::GoldenHourHdr,
+                time_of_day: 6.4,
+                weather_rain: 0.0,
+            },
+            LookKeyframe {
+                id: "lk_02".into(),
+                time_secs: 28.0,
+                label: "VIBRANT NOON".into(),
+                preset: LookPresetKind::CinematicVibrant,
+                time_of_day: 11.2,
+                weather_rain: 0.0,
+            },
+            LookKeyframe {
+                id: "lk_03".into(),
+                time_secs: 60.0,
+                label: "GOLDEN SUNSET".into(),
+                preset: LookPresetKind::GoldenHourHdr,
+                time_of_day: 17.8,
+                weather_rain: 0.0,
+            },
+            LookKeyframe {
+                id: "lk_04".into(),
+                time_secs: 82.0,
+                label: "NEON TWILIGHT".into(),
+                preset: LookPresetKind::NeonNight,
+                time_of_day: 20.6,
+                weather_rain: 0.15,
+            },
+        ];
+
+        let look = LookSettings::from_preset(LookPresetKind::CinematicVibrant);
+
+        let world = WorldRenderSettings {
+            render_distance_chunks: 128,
+            near_detail_chunks: 32,
+            keep_unloaded_chunks: true,
+            distant_horizons_lods: true,
+            lod_quality: 3,
+            vram_budget_mb: 12_288,
+            ram_budget_mb: 16_384,
+            worker_threads: 12,
+            shadow_resolution: 4096,
+            msaa_samples: 4,
+        };
+
+        let resource_packs = vec![
+            ResourcePackEntry {
+                id: "pack_pbr_01".into(),
+                name: "Patrix 32x Architecture".into(),
+                filename: "Patrix_1.21.4_32x_LabPBR.zip".into(),
+                mc_version: "1.21.4".into(),
+                enabled: true,
+                is_vanilla: false,
+                lab_pbr: true,
+                resolution_px: 32,
+                size_mb: 86.4,
+            },
+            ResourcePackEntry {
+                id: "pack_pbr_02".into(),
+                name: "AVPBR Foliage & Stone".into(),
+                filename: "AVPBR_R1.6_1.21.4.zip".into(),
+                mc_version: "1.21.4".into(),
+                enabled: true,
+                is_vanilla: false,
+                lab_pbr: true,
+                resolution_px: 16,
+                size_mb: 42.1,
+            },
+            ResourcePackEntry {
+                id: "pack_ctm_03".into(),
+                name: "Connected Glass & Timber".into(),
+                filename: "StageCTM_1.21.4.zip".into(),
+                mc_version: "1.21.4".into(),
+                enabled: false,
+                is_vanilla: false,
+                lab_pbr: false,
+                resolution_px: 16,
+                size_mb: 11.8,
+            },
+            ResourcePackEntry {
+                id: "pack_vanilla".into(),
+                name: "Vanilla 1.21.4 Assets".into(),
+                filename: "minecraft-1.21.4-client.jar".into(),
+                mc_version: "1.21.4".into(),
+                enabled: true,
+                is_vanilla: true,
+                lab_pbr: false,
+                resolution_px: 16,
+                size_mb: 24.6,
+            },
+        ];
+
+        let export = ExportSettings {
+            resolution: ResolutionPreset::Uhd4k,
+            custom_width: 3840,
+            custom_height: 2160,
+            fps: 60,
+            codec: VideoCodec::Hevc,
+            backend: EncodeBackend::Auto,
+            hdr_mode: HdrMode::Hdr10Pq,
+            crf_or_cq: 18,
+            bitrate_mbps: 65,
+            audio_enabled: false,
+            output_path: r"F:\Renders\Citadel_MegaBuild_4K60_HDR10.mp4".into(),
+        };
+
+        let telemetry = RenderTelemetry {
+            fps: 144.0,
+            frame_time_ms: 6.9,
+            chunks_full: 48,
+            chunks_lod: 144,
+            vram_used_mb: 5_420,
+            vram_budget_mb: 12_288,
+            ram_used_mb: 6_840,
+            ram_budget_mb: 16_384,
+            active_workers: 12,
+        };
+
+        Self {
+            name: "Citadel Mega-Build Timelapse".into(),
+            mc_version: "1.21.4".into(),
+            clips,
+            timeline,
+            camera_tracks: vec![cam_orbit, cam_hero, cam_detail],
+            camera_cuts,
+            look_keyframes,
+            look,
+            world,
+            resource_packs,
+            export,
+            telemetry,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlashbackClipRef {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub mc_version: String,
+    pub data_version: u32,
+    pub bot_name: String,
+    pub total_ticks: u64,
+    pub trim_in_ticks: u64,
+    pub trim_out_ticks: u64,
+    pub file_size_bytes: u64,
+    pub chunk_count: u32,
+    pub color_slot: u8,
+    pub enabled: bool,
+    #[serde(default)]
+    pub source_kind: ClipSourceKind,
+}
+
+impl FlashbackClipRef {
+    pub fn effective_ticks(&self) -> u64 {
+        let end = self.trim_out_ticks.min(self.total_ticks);
+        end.saturating_sub(self.trim_in_ticks.min(end))
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.effective_ticks() as f64 / TICKS_PER_SECOND
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineConfig {
+    pub target_duration_secs: f64,
+    pub playhead_secs: f64,
+    pub fps: u32,
+    pub looping: bool,
+    pub time_remap: Vec<TimeRemapPoint>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TimeRemapPoint {
+    /// Normalized output timeline position in `0.0..=1.0`.
+    pub output_norm: f64,
+    /// Normalized stitched replay progress in `0.0..=1.0`.
+    pub replay_norm: f64,
+    pub easing: EasingKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CameraTrack {
+    pub id: String,
+    pub name: String,
+    pub color_slot: u8,
+    pub visible: bool,
+    pub locked: bool,
+    pub interpolation: CameraInterpolation,
+    pub keyframes: Vec<CameraKeyframe>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CameraKeyframe {
+    pub id: String,
+    pub time_secs: f64,
+    pub position: Vec3,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub roll_deg: f32,
+    pub fov_deg: f32,
+    pub focal_length_mm: f32,
+    pub focus_distance: f32,
+    pub aperture_fstop: f32,
+    pub easing: EasingKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvaluatedCamera {
+    pub position: Vec3,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub roll_deg: f32,
+    pub fov_deg: f32,
+    pub focal_length_mm: f32,
+    pub focus_distance: f32,
+    pub aperture_fstop: f32,
+}
+
+impl From<&CameraKeyframe> for EvaluatedCamera {
+    fn from(k: &CameraKeyframe) -> Self {
+        Self {
+            position: k.position,
+            yaw_deg: k.yaw_deg,
+            pitch_deg: k.pitch_deg,
+            roll_deg: k.roll_deg,
+            fov_deg: k.fov_deg,
+            focal_length_mm: k.focal_length_mm,
+            focus_distance: k.focus_distance,
+            aperture_fstop: k.aperture_fstop,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CameraCut {
+    pub id: String,
+    pub track_id: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CameraInterpolation {
+    Linear,
+    CatmullRom,
+    CubicBezier,
+}
+
+impl CameraInterpolation {
+    pub const ALL: [Self; 3] = [Self::Linear, Self::CatmullRom, Self::CubicBezier];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "LINEAR",
+            Self::CatmullRom => "CATMULL-ROM",
+            Self::CubicBezier => "CUBIC BEZIER",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EasingKind {
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    Hold,
+}
+
+impl EasingKind {
+    pub const ALL: [Self; 5] = [
+        Self::Linear,
+        Self::EaseIn,
+        Self::EaseOut,
+        Self::EaseInOut,
+        Self::Hold,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "LINEAR",
+            Self::EaseIn => "EASE IN",
+            Self::EaseOut => "EASE OUT",
+            Self::EaseInOut => "EASE IN/OUT",
+            Self::Hold => "HOLD",
+        }
+    }
+
+    pub fn apply(self, t: f64) -> f64 {
+        let u = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => u,
+            Self::EaseIn => u * u * u,
+            Self::EaseOut => {
+                let inv = 1.0 - u;
+                1.0 - inv * inv * inv
+            }
+            Self::EaseInOut => u * u * (3.0 - 2.0 * u),
+            Self::Hold => {
+                if u >= 1.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LookPresetKind {
+    CinematicVibrant,
+    GoldenHourHdr,
+    NoonArchitect,
+    MoodyOvercast,
+    NeonNight,
+    Custom,
+}
+
+impl LookPresetKind {
+    pub const PRESETS: [Self; 5] = [
+        Self::CinematicVibrant,
+        Self::GoldenHourHdr,
+        Self::NoonArchitect,
+        Self::MoodyOvercast,
+        Self::NeonNight,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CinematicVibrant => "CINEMATIC VIBRANT",
+            Self::GoldenHourHdr => "GOLDEN HOUR HDR",
+            Self::NoonArchitect => "NOON ARCHITECT",
+            Self::MoodyOvercast => "MOODY OVERCAST",
+            Self::NeonNight => "NEON NIGHT",
+            Self::Custom => "CUSTOM GRADE",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::CinematicVibrant => "Punchy AgX · Azure Sky · Crisp Bounce",
+            Self::GoldenHourHdr => "Low Amber Sun · 1000-Nit Rim Glow",
+            Self::NoonArchitect => "High Neutral Key · Clean Form Read",
+            Self::MoodyOvercast => "Soft Volumetric Fog · Wet Stone",
+            Self::NeonNight => "Emissive Lanterns · Deep Indigo Sky",
+            Self::Custom => "User Tuned Look Profile",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookKeyframe {
+    pub id: String,
+    pub time_secs: f64,
+    pub label: String,
+    pub preset: LookPresetKind,
+    pub time_of_day: f32,
+    pub weather_rain: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookSettings {
+    pub preset: LookPresetKind,
+    pub hdr_mode: HdrMode,
+    pub peak_nits: f32,
+    pub exposure_ev: f32,
+    pub vibrance: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub sun_elevation_deg: f32,
+    pub sun_azimuth_deg: f32,
+    pub override_time_of_day: bool,
+    pub time_of_day: f32,
+    pub cloud_coverage: f32,
+    pub cloud_density: f32,
+    pub fog_density: f32,
+    pub water_reflection: f32,
+    pub water_caustics: f32,
+    pub bloom_intensity: f32,
+    pub tonemapper: TonemapperKind,
+    pub weather_rain: f32,
+}
+
+impl LookSettings {
+    pub fn from_preset(preset: LookPresetKind) -> Self {
+        match preset {
+            LookPresetKind::CinematicVibrant => Self {
+                preset,
+                hdr_mode: HdrMode::Hdr10Pq,
+                peak_nits: 1000.0,
+                exposure_ev: 0.25,
+                vibrance: 1.32,
+                saturation: 1.12,
+                contrast: 1.08,
+                sun_elevation_deg: 34.0,
+                sun_azimuth_deg: 138.0,
+                override_time_of_day: true,
+                time_of_day: 9.8,
+                cloud_coverage: 0.44,
+                cloud_density: 0.72,
+                fog_density: 0.24,
+                water_reflection: 0.88,
+                water_caustics: 0.65,
+                bloom_intensity: 0.36,
+                tonemapper: TonemapperKind::AgxPunchy,
+                weather_rain: 0.0,
+            },
+            LookPresetKind::GoldenHourHdr => Self {
+                preset,
+                hdr_mode: HdrMode::Hdr10Pq,
+                peak_nits: 1200.0,
+                exposure_ev: 0.35,
+                vibrance: 1.42,
+                saturation: 1.18,
+                contrast: 1.12,
+                sun_elevation_deg: 11.5,
+                sun_azimuth_deg: 248.0,
+                override_time_of_day: true,
+                time_of_day: 17.6,
+                cloud_coverage: 0.52,
+                cloud_density: 0.80,
+                fog_density: 0.36,
+                water_reflection: 0.94,
+                water_caustics: 0.55,
+                bloom_intensity: 0.54,
+                tonemapper: TonemapperKind::AgxPunchy,
+                weather_rain: 0.0,
+            },
+            LookPresetKind::NoonArchitect => Self {
+                preset,
+                hdr_mode: HdrMode::SdrRec709,
+                peak_nits: 400.0,
+                exposure_ev: 0.0,
+                vibrance: 1.08,
+                saturation: 1.02,
+                contrast: 1.04,
+                sun_elevation_deg: 64.0,
+                sun_azimuth_deg: 165.0,
+                override_time_of_day: true,
+                time_of_day: 12.5,
+                cloud_coverage: 0.26,
+                cloud_density: 0.55,
+                fog_density: 0.14,
+                water_reflection: 0.76,
+                water_caustics: 0.72,
+                bloom_intensity: 0.18,
+                tonemapper: TonemapperKind::KhronosPbrNeutral,
+                weather_rain: 0.0,
+            },
+            LookPresetKind::MoodyOvercast => Self {
+                preset,
+                hdr_mode: HdrMode::Hlg,
+                peak_nits: 800.0,
+                exposure_ev: -0.15,
+                vibrance: 0.92,
+                saturation: 0.88,
+                contrast: 1.15,
+                sun_elevation_deg: 24.0,
+                sun_azimuth_deg: 112.0,
+                override_time_of_day: true,
+                time_of_day: 15.2,
+                cloud_coverage: 0.86,
+                cloud_density: 0.92,
+                fog_density: 0.58,
+                water_reflection: 0.82,
+                water_caustics: 0.25,
+                bloom_intensity: 0.28,
+                tonemapper: TonemapperKind::AcesFilmic,
+                weather_rain: 0.35,
+            },
+            LookPresetKind::NeonNight | LookPresetKind::Custom => Self {
+                preset: LookPresetKind::NeonNight,
+                hdr_mode: HdrMode::Hdr10Pq,
+                peak_nits: 1400.0,
+                exposure_ev: 0.45,
+                vibrance: 1.48,
+                saturation: 1.24,
+                contrast: 1.18,
+                sun_elevation_deg: -18.0,
+                sun_azimuth_deg: 292.0,
+                override_time_of_day: true,
+                time_of_day: 21.8,
+                cloud_coverage: 0.38,
+                cloud_density: 0.64,
+                fog_density: 0.42,
+                water_reflection: 0.96,
+                water_caustics: 0.40,
+                bloom_intensity: 0.68,
+                tonemapper: TonemapperKind::AgxPunchy,
+                weather_rain: 0.1,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HdrMode {
+    SdrRec709,
+    Hdr10Pq,
+    Hlg,
+}
+
+impl HdrMode {
+    pub const ALL: [Self; 3] = [Self::SdrRec709, Self::Hdr10Pq, Self::Hlg];
+
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            Self::SdrRec709 => "SDR REC.709",
+            Self::Hdr10Pq => "HDR 10-BIT PQ",
+            Self::Hlg => "HDR10 HLG",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SdrRec709 => "SDR Rec.709 (8-bit)",
+            Self::Hdr10Pq => "HDR10 PQ (ST.2084)",
+            Self::Hlg => "HLG (Rec.2100)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TonemapperKind {
+    AgxPunchy,
+    AcesFilmic,
+    KhronosPbrNeutral,
+    ReinhardExtended,
+}
+
+impl TonemapperKind {
+    pub const ALL: [Self; 4] = [
+        Self::AgxPunchy,
+        Self::AcesFilmic,
+        Self::KhronosPbrNeutral,
+        Self::ReinhardExtended,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AgxPunchy => "AgX Punchy",
+            Self::AcesFilmic => "ACES Filmic",
+            Self::KhronosPbrNeutral => "Khronos PBR Neutral",
+            Self::ReinhardExtended => "Reinhard Ext",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldRenderSettings {
+    pub render_distance_chunks: u32,
+    pub near_detail_chunks: u32,
+    pub keep_unloaded_chunks: bool,
+    pub distant_horizons_lods: bool,
+    pub lod_quality: u8,
+    pub vram_budget_mb: u32,
+    pub ram_budget_mb: u32,
+    pub worker_threads: u32,
+    pub shadow_resolution: u32,
+    pub msaa_samples: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourcePackEntry {
+    pub id: String,
+    pub name: String,
+    pub filename: String,
+    pub mc_version: String,
+    pub enabled: bool,
+    pub is_vanilla: bool,
+    pub lab_pbr: bool,
+    pub resolution_px: u32,
+    pub size_mb: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportSettings {
+    pub resolution: ResolutionPreset,
+    pub custom_width: u32,
+    pub custom_height: u32,
+    pub fps: u32,
+    pub codec: VideoCodec,
+    pub backend: EncodeBackend,
+    pub hdr_mode: HdrMode,
+    pub crf_or_cq: u8,
+    pub bitrate_mbps: u32,
+    pub audio_enabled: bool,
+    pub output_path: String,
+}
+
+impl ExportSettings {
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self.resolution {
+            ResolutionPreset::Fhd1080p => (1920, 1080),
+            ResolutionPreset::Qhd1440p => (2560, 1440),
+            ResolutionPreset::Uhd4k => (3840, 2160),
+            ResolutionPreset::Custom => (self.custom_width.max(320), self.custom_height.max(180)),
+        }
+    }
+
+    pub fn estimated_file_size_mb(&self, duration_secs: f64) -> f64 {
+        let mbps = match self.codec {
+            VideoCodec::ProRes422 => self.bitrate_mbps.max(180) as f64,
+            VideoCodec::ProRes4444 => self.bitrate_mbps.max(330) as f64,
+            _ => self.bitrate_mbps as f64,
+        };
+        (mbps * duration_secs) / 8.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Av1,
+    ProRes422,
+    ProRes4444,
+}
+
+impl VideoCodec {
+    pub const ALL: [Self; 5] = [
+        Self::H264,
+        Self::Hevc,
+        Self::Av1,
+        Self::ProRes422,
+        Self::ProRes4444,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264 / AVC",
+            Self::Hevc => "H.265 / HEVC 10-bit",
+            Self::Av1 => "AV1 10-bit",
+            Self::ProRes422 => "ProRes 422 HQ",
+            Self::ProRes4444 => "ProRes 4444 XQ",
+        }
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::ProRes422 | Self::ProRes4444 => "mov",
+            _ => "mp4",
+        }
+    }
+
+    pub const fn supports_hdr10(self) -> bool {
+        !matches!(self, Self::H264)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncodeBackend {
+    Auto,
+    NvidiaNvenc,
+    AppleVideoToolbox,
+    Software,
+}
+
+impl EncodeBackend {
+    pub const ALL: [Self; 4] = [
+        Self::Auto,
+        Self::NvidiaNvenc,
+        Self::AppleVideoToolbox,
+        Self::Software,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::NvidiaNvenc => "NVIDIA NVENC",
+            Self::AppleVideoToolbox => "APPLE VIDEOTOOLBOX",
+            Self::Software => "SOFTWARE (CPU)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResolutionPreset {
+    Fhd1080p,
+    Qhd1440p,
+    Uhd4k,
+    Custom,
+}
+
+impl ResolutionPreset {
+    pub const ALL: [Self; 4] = [Self::Fhd1080p, Self::Qhd1440p, Self::Uhd4k, Self::Custom];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fhd1080p => "1080p FHD",
+            Self::Qhd1440p => "1440p QHD",
+            Self::Uhd4k => "4K UHD",
+            Self::Custom => "CUSTOM",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderTelemetry {
+    pub fps: f32,
+    pub frame_time_ms: f32,
+    pub chunks_full: u32,
+    pub chunks_lod: u32,
+    pub vram_used_mb: u32,
+    pub vram_budget_mb: u32,
+    pub ram_used_mb: u32,
+    pub ram_budget_mb: u32,
+    pub active_workers: u32,
+}
+
+/// Evaluates the normalized time-remap curve `u in [0, 1] -> replay_norm in [0, 1]`.
+pub fn eval_time_remap_norm(points: &[TimeRemapPoint], output_norm: f64) -> f64 {
+    let u = output_norm.clamp(0.0, 1.0);
+    if points.is_empty() {
+        return u;
+    }
+    if points.len() == 1 {
+        return points[0].replay_norm.clamp(0.0, 1.0);
+    }
+
+    let mut sorted = points.to_vec();
+    sorted.sort_by(|a, b| a.output_norm.total_cmp(&b.output_norm));
+
+    if u <= sorted[0].output_norm {
+        return sorted[0].replay_norm.clamp(0.0, 1.0);
+    }
+    let last = sorted[sorted.len() - 1];
+    if u >= last.output_norm {
+        return last.replay_norm.clamp(0.0, 1.0);
+    }
+
+    for pair in sorted.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if u >= a.output_norm && u <= b.output_norm {
+            let span = (b.output_norm - a.output_norm).max(1e-9);
+            let local_t = ((u - a.output_norm) / span).clamp(0.0, 1.0);
+            let eased = a.easing.apply(local_t);
+            let v = a.replay_norm + (b.replay_norm - a.replay_norm) * eased;
+            return v.clamp(0.0, 1.0);
+        }
+    }
+
+    u
+}
+
+/// Deterministic mapping from final output video time (seconds) to stitched replay tick.
+pub fn output_time_to_replay_tick(
+    output_secs: f64,
+    timeline: &TimelineConfig,
+    total_replay_ticks: u64,
+) -> f64 {
+    if total_replay_ticks == 0 || timeline.target_duration_secs <= 0.0 {
+        return 0.0;
+    }
+    let u = (output_secs / timeline.target_duration_secs).clamp(0.0, 1.0);
+    let replay_norm = eval_time_remap_norm(&timeline.time_remap, u);
+    replay_norm * total_replay_ticks as f64
+}
+
+/// Average timelapse speed multiplier across the entire video (`replay_secs / output_secs`).
+pub fn average_timelapse_speed(timeline: &TimelineConfig, total_replay_ticks: u64) -> f64 {
+    if timeline.target_duration_secs <= 0.0 || total_replay_ticks == 0 {
+        return 1.0;
+    }
+    (total_replay_ticks as f64 / TICKS_PER_SECOND) / timeline.target_duration_secs
+}
+
+/// Instantaneous effective timelapse speed multiplier at `output_secs` (via central difference).
+pub fn effective_speed_multiplier(
+    output_secs: f64,
+    timeline: &TimelineConfig,
+    total_replay_ticks: u64,
+) -> f64 {
+    let dur = timeline.target_duration_secs;
+    if dur <= 0.0 || total_replay_ticks == 0 {
+        return 0.0;
+    }
+    let eps = (dur * 0.002).clamp(1e-4, 0.05);
+    let t0 = (output_secs - eps).max(0.0);
+    let t1 = (output_secs + eps).min(dur);
+    let dt = (t1 - t0).max(1e-6);
+    let tick0 = output_time_to_replay_tick(t0, timeline, total_replay_ticks);
+    let tick1 = output_time_to_replay_tick(t1, timeline, total_replay_ticks);
+    let d_replay_secs = (tick1 - tick0) / TICKS_PER_SECOND;
+    (d_replay_secs / dt).max(0.0)
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn shortest_angle_delta_deg(from: f32, to: f32) -> f32 {
+    let mut d = (to - from) % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    } else if d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+fn catmull_rom_vec3(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+fn cubic_bezier_vec3(p0: Vec3, c1: Vec3, c2: Vec3, p3: Vec3, t: f32) -> Vec3 {
+    let u = 1.0 - t;
+    let u2 = u * u;
+    let t2 = t * t;
+    p0 * (u2 * u) + c1 * (3.0 * u2 * t) + c2 * (3.0 * u * t2) + p3 * (t2 * t)
+}
+
+/// Evaluates a camera track deterministically at `time_secs` using its interpolation mode.
+pub fn evaluate_camera_track(track: &CameraTrack, time_secs: f64) -> Option<EvaluatedCamera> {
+    if track.keyframes.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&CameraKeyframe> = track.keyframes.iter().collect();
+    sorted.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+
+    if sorted.len() == 1 || time_secs <= sorted[0].time_secs {
+        return Some(EvaluatedCamera::from(sorted[0]));
+    }
+    let last_idx = sorted.len() - 1;
+    if time_secs >= sorted[last_idx].time_secs {
+        return Some(EvaluatedCamera::from(sorted[last_idx]));
+    }
+
+    let mut seg_idx = 0usize;
+    for i in 0..last_idx {
+        if time_secs >= sorted[i].time_secs && time_secs <= sorted[i + 1].time_secs {
+            seg_idx = i;
+            break;
+        }
+    }
+
+    let k1 = sorted[seg_idx];
+    let k2 = sorted[seg_idx + 1];
+    let span = (k2.time_secs - k1.time_secs).max(1e-9);
+    let raw_t = ((time_secs - k1.time_secs) / span).clamp(0.0, 1.0);
+    let eased_t = k1.easing.apply(raw_t) as f32;
+
+    let k0 = sorted[seg_idx.saturating_sub(1)];
+    let k3 = sorted[(seg_idx + 2).min(last_idx)];
+
+    let position = match track.interpolation {
+        CameraInterpolation::Linear => k1.position.lerp(k2.position, eased_t),
+        CameraInterpolation::CatmullRom => {
+            catmull_rom_vec3(k0.position, k1.position, k2.position, k3.position, eased_t)
+        }
+        CameraInterpolation::CubicBezier => {
+            // Smooth auto-tangents derived from neighboring keyframes (Catmull-to-Bezier form).
+            let c1 = k1.position + (k2.position - k0.position) / 6.0;
+            let c2 = k2.position - (k3.position - k1.position) / 6.0;
+            cubic_bezier_vec3(k1.position, c1, c2, k2.position, eased_t)
+        }
+    };
+
+    let yaw_deg = k1.yaw_deg + shortest_angle_delta_deg(k1.yaw_deg, k2.yaw_deg) * eased_t;
+    let pitch_deg = lerp_f32(k1.pitch_deg, k2.pitch_deg, eased_t);
+    let roll_deg = lerp_f32(k1.roll_deg, k2.roll_deg, eased_t);
+    let fov_deg = lerp_f32(k1.fov_deg, k2.fov_deg, eased_t);
+    let focal_length_mm = lerp_f32(k1.focal_length_mm, k2.focal_length_mm, eased_t);
+    let focus_distance = lerp_f32(k1.focus_distance, k2.focus_distance, eased_t);
+    let aperture_fstop = lerp_f32(k1.aperture_fstop, k2.aperture_fstop, eased_t);
+
+    Some(EvaluatedCamera {
+        position,
+        yaw_deg,
+        pitch_deg,
+        roll_deg,
+        fov_deg,
+        focal_length_mm,
+        focus_distance,
+        aperture_fstop,
+    })
+}
+
+/// Formats seconds as `MM:SS.cc` (e.g., `00:24.18`).
+pub fn format_timecode(secs: f64) -> String {
+    let clamped = secs.max(0.0);
+    let total_centis = (clamped * 100.0).round() as u64;
+    let centis = total_centis % 100;
+    let total_secs = total_centis / 100;
+    let s = total_secs % 60;
+    let m = total_secs / 60;
+    format!("{m:02}:{s:02}.{centis:02}")
+}
+
+/// Formats Minecraft ticks as `HH:MM:SS` (at 20 TPS).
+pub fn format_replay_hms(ticks: f64) -> String {
+    let secs = (ticks.max(0.0) / TICKS_PER_SECOND).round() as u64;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Formats byte size nicely (`248.9 MB` / `1.24 GB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const GB: f64 = 1_073_741_824.0;
+    const MB: f64 = 1_048_576.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else {
+        format!("{:.1} MB", b / MB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_remap_is_monotonic_and_matches_endpoints() {
+        let proj = StageProject::demo_citadel();
+        let total = proj.total_replay_ticks();
+        assert!(total > 100_000);
+
+        let start = output_time_to_replay_tick(0.0, &proj.timeline, total);
+        let end = output_time_to_replay_tick(
+            proj.timeline.target_duration_secs,
+            &proj.timeline,
+            total,
+        );
+        assert!((start - 0.0).abs() < 1e-6);
+        assert!((end - total as f64).abs() < 1e-3);
+
+        let mut prev = -1.0_f64;
+        for step in 0..=100 {
+            let t = proj.timeline.target_duration_secs * (step as f64 / 100.0);
+            let tick = output_time_to_replay_tick(t, &proj.timeline, total);
+            assert!(
+                tick >= prev - 1e-6,
+                "remap must be non-decreasing: prev={prev} cur={tick} at t={t}"
+            );
+            prev = tick;
+        }
+    }
+
+    #[test]
+    fn target_duration_rescale_updates_speed_proportionally() {
+        let mut proj = StageProject::demo_citadel();
+        let total = proj.total_replay_ticks();
+        let speed_90 = average_timelapse_speed(&proj.timeline, total);
+        let inst_90 = effective_speed_multiplier(30.0, &proj.timeline, total);
+        assert!(inst_90 > 0.0);
+
+        proj.set_target_duration(45.0);
+        let speed_45 = average_timelapse_speed(&proj.timeline, total);
+        assert!((speed_45 - speed_90 * 2.0).abs() < 1e-4);
+        assert!((proj.timeline.playhead_secs - 12.09).abs() < 0.02);
+    }
+
+    #[test]
+    fn catmull_rom_and_bezier_camera_eval_hit_keyframes_and_wrap_yaw() {
+        let track = CameraTrack {
+            id: "test".into(),
+            name: "TEST".into(),
+            color_slot: 0,
+            visible: true,
+            locked: false,
+            interpolation: CameraInterpolation::CatmullRom,
+            keyframes: vec![
+                CameraKeyframe {
+                    id: "a".into(),
+                    time_secs: 0.0,
+                    position: Vec3::new(0.0, 10.0, 0.0),
+                    yaw_deg: 170.0,
+                    pitch_deg: -10.0,
+                    roll_deg: 0.0,
+                    fov_deg: 70.0,
+                    focal_length_mm: 35.0,
+                    focus_distance: 100.0,
+                    aperture_fstop: 4.0,
+                    easing: EasingKind::Linear,
+                },
+                CameraKeyframe {
+                    id: "b".into(),
+                    time_secs: 10.0,
+                    position: Vec3::new(100.0, 20.0, 50.0),
+                    yaw_deg: -170.0,
+                    pitch_deg: -20.0,
+                    roll_deg: 0.0,
+                    fov_deg: 50.0,
+                    focal_length_mm: 50.0,
+                    focus_distance: 80.0,
+                    aperture_fstop: 2.8,
+                    easing: EasingKind::Linear,
+                },
+                CameraKeyframe {
+                    id: "c".into(),
+                    time_secs: 20.0,
+                    position: Vec3::new(200.0, 15.0, 0.0),
+                    yaw_deg: -150.0,
+                    pitch_deg: -15.0,
+                    roll_deg: 0.0,
+                    fov_deg: 60.0,
+                    focal_length_mm: 40.0,
+                    focus_distance: 90.0,
+                    aperture_fstop: 2.8,
+                    easing: EasingKind::Linear,
+                },
+            ],
+        };
+
+        let at_0 = evaluate_camera_track(&track, 0.0).unwrap();
+        assert!((at_0.position - Vec3::new(0.0, 10.0, 0.0)).length() < 1e-4);
+
+        let at_mid = evaluate_camera_track(&track, 5.0).unwrap();
+        // Shortest path from +170 to -170 passes through +180
+        assert!((at_mid.yaw_deg - 180.0).abs() < 1e-3);
+        assert!((at_mid.fov_deg - 60.0).abs() < 1e-3);
+
+        let at_10 = evaluate_camera_track(&track, 10.0).unwrap();
+        assert!((at_10.position - Vec3::new(100.0, 20.0, 50.0)).length() < 1e-3);
+
+        let mut bez = track.clone();
+        bez.interpolation = CameraInterpolation::CubicBezier;
+        let bez_mid = evaluate_camera_track(&bez, 5.0).unwrap();
+        assert!(bez_mid.position.x > 0.0 && bez_mid.position.x < 100.0);
+        assert!(bez_mid.position.z > 0.0);
+    }
+
+    #[test]
+    fn project_json_roundtrip() {
+        let proj = StageProject::demo_citadel();
+        let json = serde_json::to_string(&proj).expect("serialize");
+        let parsed: StageProject = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.name, proj.name);
+        assert_eq!(parsed.clips.len(), 4);
+        assert_eq!(parsed.camera_tracks.len(), 3);
+        assert_eq!(parsed.resource_packs.len(), 4);
+
+        let tmp = std::env::temp_dir().join("stage_test_roundtrip.stage.json");
+        proj.save_to_file(&tmp).expect("save_to_file");
+        let loaded = StageProject::load_from_file(&tmp).expect("load_from_file");
+        assert_eq!(loaded.name, proj.name);
+        assert_eq!(loaded.timeline.time_remap.len(), proj.timeline.time_remap.len());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn timecode_formatting() {
+        assert_eq!(format_timecode(24.18), "00:24.18");
+        assert_eq!(format_timecode(90.0), "01:30.00");
+        assert_eq!(format_replay_hms(72_000.0), "01:00:00");
+    }
+
+    #[test]
+    fn fly_cam_and_pose_math() {
+        let mut cam = FlyCamState {
+            position: Vec3::ZERO,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            fov_deg: 70.0,
+            move_speed: 20.0,
+        };
+        assert!((cam.pose().forward() - Vec3::NEG_Z).length() < 1e-4);
+        cam.apply_wasd_qe(1.0, 0.0, 0.0, 1.0, false);
+        assert!((cam.position - Vec3::new(0.0, 0.0, -20.0)).length() < 1e-3);
+        cam.apply_wasd_qe(0.0, 0.0, 1.0, 0.5, true);
+        assert!((cam.position.y - 30.0).abs() < 1e-3);
+        let before = cam.move_speed;
+        cam.adjust_speed_scroll(80.0);
+        assert!(cam.move_speed > before);
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "stage-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+glam.workspace = true
+hashbrown.workspace = true
+parking_lot.workspace = true
+stage-types = { path = "../stage-types" }
+thiserror.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+image.workspace = true

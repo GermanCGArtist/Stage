@@ -1,0 +1,1054 @@
+//! Interactive 3D wgpu HDR viewport with Blender-style navigation,
+//! camera spline/frustum gizmos, safe frames, rule-of-thirds, and ModsUndBots HUD overlays.
+
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
+use glam::Vec3;
+use stage_types::{CameraPose, FlyCamState, StageProject, eval_time_remap_norm};
+
+use crate::session::SessionEngine;
+use crate::theme::{self, Palette, rgba, with_alpha};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafeFrameMode {
+    Off,
+    Aspect16x9,
+    Aspect21x9,
+}
+
+impl SafeFrameMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "SAFE: OFF",
+            Self::Aspect16x9 => "SAFE 16:9",
+            Self::Aspect21x9 => "SAFE 21:9",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Aspect16x9,
+            Self::Aspect16x9 => Self::Aspect21x9,
+            Self::Aspect21x9 => Self::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    Perspective,
+    Orthographic,
+    Axis,
+}
+
+struct WalkNavigation {
+    camera: FlyCamState,
+    roll_deg: f32,
+    confirm: Option<bool>,
+}
+
+pub struct ViewportState {
+    pub orbit_yaw_deg: f32,
+    pub orbit_pitch_deg: f32,
+    pub orbit_distance: f32,
+    pub orbit_target: Vec3,
+    navigation_roll_deg: f32,
+    projection: Projection,
+    timeline_camera: bool,
+    walk: Option<WalkNavigation>,
+    pub pointer_over_viewport: bool,
+    manual_orbit_active: bool,
+    fly_cam_mode: bool,
+    pub fly_cam: FlyCamState,
+    pub show_splines: bool,
+    pub show_frustum: bool,
+    pub show_thirds: bool,
+    pub safe_frame: SafeFrameMode,
+}
+
+impl Default for ViewportState {
+    fn default() -> Self {
+        let mut fly_cam = FlyCamState {
+            position: Vec3::new(-45.0, 96.0, 68.0),
+            yaw_deg: 34.0,
+            pitch_deg: -18.0,
+            fov_deg: 68.0,
+            move_speed: 36.0,
+        };
+        fly_cam.look_at(Vec3::new(0.0, 78.0, 0.0));
+        Self {
+            orbit_yaw_deg: -34.0,
+            orbit_pitch_deg: 21.0,
+            orbit_distance: 88.0,
+            orbit_target: Vec3::new(0.0, 76.0, 0.0),
+            navigation_roll_deg: 0.0,
+            projection: Projection::Perspective,
+            timeline_camera: false,
+            walk: None,
+            pointer_over_viewport: false,
+            manual_orbit_active: false,
+            fly_cam_mode: false,
+            fly_cam,
+            show_splines: true,
+            show_frustum: true,
+            show_thirds: true,
+            safe_frame: SafeFrameMode::Aspect16x9,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewportAction {
+    JumpToPlayer,
+    FrameWorld,
+}
+
+impl ViewportState {
+    /// Resets orbit & fly-cam around a new world anchor (e.g. after loading a real Flashback replay).
+    pub fn focus_world_anchor(&mut self, anchor: Vec3, project: &StageProject) {
+        self.orbit_target = anchor + Vec3::new(0.0, 10.0, 0.0);
+        self.orbit_distance = 72.0;
+        self.timeline_camera = false;
+        self.projection = Projection::Perspective;
+        self.manual_orbit_active = false;
+        self.fly_cam_mode = false;
+        if let Some((_, eval)) = project.active_camera_at(project.timeline.playhead_secs) {
+            self.fly_cam.sync_from_pose(CameraPose::from(eval));
+        } else {
+            self.fly_cam.position = anchor + Vec3::new(-44.0, 38.0, 52.0);
+            self.fly_cam.look_at(self.orbit_target);
+        }
+    }
+
+    /// Jumps Free Fly-Cam into a crisp 3/4 view aimed directly at `player_pos`.
+    pub fn jump_to_target(&mut self, cam_pos: Vec3, look_target: Vec3) {
+        self.timeline_camera = false;
+        self.projection = Projection::Perspective;
+        self.fly_cam.position = cam_pos;
+        self.navigation_roll_deg = 0.0;
+        self.fly_cam.look_at(look_target);
+        self.fly_cam_mode = true;
+        self.manual_orbit_active = false;
+        self.orbit_target = look_target;
+        self.orbit_distance = (cam_pos - look_target).length().clamp(12.0, 320.0);
+    }
+
+    pub fn frame_target(&mut self, cam_pos: Vec3, look_target: Vec3) {
+        self.jump_to_target(cam_pos, look_target);
+        self.begin_orbit(self.fly_cam.pose(), look_target);
+    }
+
+    pub fn has_manual_view(&self) -> bool {
+        !self.timeline_camera && (self.fly_cam_mode || self.manual_orbit_active)
+    }
+
+    pub fn walk_active(&self) -> bool {
+        self.walk.is_some()
+    }
+
+    pub fn capture_walk_buttons(&mut self, raw_input: &mut egui::RawInput) {
+        let Some(walk) = &mut self.walk else { return };
+        raw_input.events.retain(|event| {
+            if let egui::Event::PointerButton {
+                button, pressed, ..
+            } = event
+            {
+                if *pressed && walk.confirm.is_none() {
+                    walk.confirm = match button {
+                        egui::PointerButton::Primary => Some(true),
+                        egui::PointerButton::Secondary => Some(false),
+                        _ => None,
+                    };
+                }
+                return false;
+            }
+            true
+        });
+    }
+
+    /// Returns the live camera pose currently viewed in the viewport.
+    pub fn current_camera_pose(&self, project: &StageProject, is_real_replay: bool) -> CameraPose {
+        if let Some(walk) = &self.walk {
+            return CameraPose {
+                roll_deg: walk.roll_deg,
+                ..walk.camera.pose()
+            };
+        }
+        if self.timeline_camera
+            && let Some((_, eval)) = project.active_camera_at(project.timeline.playhead_secs)
+        {
+            return CameraPose::from(eval);
+        }
+        if self.fly_cam_mode {
+            return CameraPose {
+                roll_deg: self.navigation_roll_deg,
+                ..self.fly_cam.pose()
+            };
+        }
+        if self.manual_orbit_active {
+            let yaw = self.orbit_yaw_deg.to_radians();
+            let pitch = self.orbit_pitch_deg.to_radians();
+            let eye = self.orbit_target
+                + Vec3::new(
+                    self.orbit_distance * pitch.cos() * yaw.sin(),
+                    self.orbit_distance * pitch.sin(),
+                    self.orbit_distance * pitch.cos() * yaw.cos(),
+                );
+            return CameraPose {
+                position: eye,
+                yaw_deg: -self.orbit_yaw_deg,
+                pitch_deg: -self.orbit_pitch_deg,
+                roll_deg: self.navigation_roll_deg,
+                fov_deg: self.fly_cam.fov_deg,
+            };
+        }
+        if is_real_replay {
+            if let Some((_, eval)) = project.active_camera_at(project.timeline.playhead_secs) {
+                return CameraPose::from(eval);
+            }
+            return self.fly_cam.pose();
+        }
+        // In Demo Citadel mode, smoothly orbit around the real wgpu 3D demo citadel at (0, 78, 0)
+        let frac = if project.timeline.target_duration_secs > 0.0 {
+            (project.timeline.playhead_secs / project.timeline.target_duration_secs) as f32
+        } else {
+            0.25
+        };
+        let angle = -0.65 + frac * 1.45;
+        let eye = Vec3::new(
+            angle.sin() * 76.0,
+            94.0 + (frac * std::f32::consts::PI).sin() * 10.0,
+            angle.cos() * 76.0,
+        );
+        let mut tmp = FlyCamState {
+            position: eye,
+            fov_deg: 68.0,
+            ..Default::default()
+        };
+        tmp.look_at(Vec3::new(0.0, 76.0, 0.0));
+        tmp.pose()
+    }
+
+    fn begin_orbit(&mut self, pose: CameraPose, focus: Vec3) {
+        if self.timeline_camera {
+            self.timeline_camera = false;
+            self.projection = Projection::Perspective;
+        }
+        let forward = pose.forward();
+        let offset = focus - pose.position;
+        let depth = offset.dot(forward);
+        self.orbit_distance = if depth > 1.0 {
+            depth
+        } else {
+            offset.length().max(1.0)
+        };
+        self.orbit_target = pose.position + forward * self.orbit_distance;
+        self.orbit_yaw_deg = -pose.yaw_deg;
+        self.orbit_pitch_deg = -pose.pitch_deg;
+        self.fly_cam.fov_deg = pose.fov_deg;
+        self.navigation_roll_deg = pose.roll_deg;
+        self.manual_orbit_active = true;
+        self.fly_cam_mode = false;
+    }
+
+    fn ensure_orbit(&mut self, project: &StageProject, is_real_replay: bool) {
+        if !self.manual_orbit_active || self.timeline_camera {
+            self.begin_orbit(
+                self.current_camera_pose(project, is_real_replay),
+                self.orbit_target,
+            );
+        }
+    }
+
+    fn begin_fly(&mut self, pose: CameraPose) {
+        self.fly_cam.sync_from_pose(pose);
+        self.navigation_roll_deg = pose.roll_deg;
+        self.timeline_camera = false;
+        self.projection = Projection::Perspective;
+        self.fly_cam_mode = true;
+        self.manual_orbit_active = false;
+    }
+
+    fn toggle_timeline_camera(&mut self, project: &StageProject, is_real_replay: bool) {
+        if self.timeline_camera {
+            self.timeline_camera = false;
+        } else if is_real_replay && !self.has_manual_view() {
+            self.ensure_orbit(project, is_real_replay);
+        } else if project
+            .active_camera_at(project.timeline.playhead_secs)
+            .is_some()
+        {
+            self.timeline_camera = true;
+        }
+    }
+
+    fn orbit(&mut self, yaw_delta: f32, pitch_delta: f32) {
+        if yaw_delta == 0.0 && pitch_delta == 0.0 {
+            return;
+        }
+        self.orbit_yaw_deg = (self.orbit_yaw_deg + yaw_delta).rem_euclid(360.0);
+        self.orbit_pitch_deg = (self.orbit_pitch_deg + pitch_delta).clamp(-90.0, 90.0);
+        if self.projection == Projection::Axis {
+            self.projection = Projection::Perspective;
+        }
+    }
+
+    fn pan(&mut self, delta: Vec2, height: f32, pose: CameraPose) {
+        let view = pose.view_matrix();
+        let scale = self.view_height() / height.max(1.0);
+        self.orbit_target +=
+            (view.row(1).truncate() * delta.y - view.row(0).truncate() * delta.x) * scale;
+    }
+
+    fn view_height(&self) -> f32 {
+        2.0 * self.orbit_distance * (self.fly_cam.fov_deg.to_radians() * 0.5).tan()
+    }
+
+    fn orthographic_height(&self) -> Option<f32> {
+        (self.manual_orbit_active
+            && !self.timeline_camera
+            && self.walk.is_none()
+            && self.projection != Projection::Perspective)
+            .then(|| self.view_height())
+    }
+
+    fn zoom(&mut self, amount: f32) {
+        self.orbit_distance = (self.orbit_distance * (-amount * 0.0025).exp()).clamp(1.0, 4096.0);
+    }
+
+    fn start_walk(&mut self, pose: CameraPose, ctx: &egui::Context) {
+        let mut camera = self.fly_cam;
+        camera.sync_from_pose(pose);
+        self.walk = Some(WalkNavigation {
+            camera,
+            roll_deg: pose.roll_deg,
+            confirm: None,
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(
+            egui::viewport::CursorGrab::Confined,
+        ));
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+    }
+
+    fn update_walk(&mut self, ui: &egui::Ui, navigation_enabled: bool) {
+        let Some(walk) = &mut self.walk else { return };
+        let finish = ui.input(|i| {
+            if !navigation_enabled || !i.focused || i.key_pressed(egui::Key::Escape) {
+                Some(false)
+            } else if i.key_pressed(egui::Key::Enter) {
+                Some(true)
+            } else {
+                walk.confirm
+            }
+        });
+        if let Some(confirm) = finish {
+            let pose = CameraPose {
+                roll_deg: walk.roll_deg,
+                ..walk.camera.pose()
+            };
+            let speed = walk.camera.move_speed;
+            self.walk = None;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CursorGrab(
+                    egui::viewport::CursorGrab::None,
+                ));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+            if confirm {
+                self.begin_fly(pose);
+                self.fly_cam.move_speed = speed;
+            }
+            return;
+        }
+
+        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        ui.input(|i| {
+            let delta = i.pointer.motion().unwrap_or_else(|| i.pointer.delta());
+            let sensitivity = 0.20 * (walk.camera.fov_deg / 68.0);
+            walk.camera.apply_look_delta(delta.x, delta.y, sensitivity);
+            walk.camera.adjust_speed_scroll(i.raw_scroll_delta.y);
+
+            use egui::Key;
+            let fwd = (i.key_down(Key::W) || i.key_down(Key::ArrowUp)) as i32
+                - (i.key_down(Key::S) || i.key_down(Key::ArrowDown)) as i32;
+            let right = (i.key_down(Key::D) || i.key_down(Key::ArrowRight)) as i32
+                - (i.key_down(Key::A) || i.key_down(Key::ArrowLeft)) as i32;
+            let up = i.key_down(Key::E) as i32 - i.key_down(Key::Q) as i32;
+            if !i.modifiers.command && (fwd != 0 || right != 0 || up != 0) {
+                let speed_scale = if i.modifiers.alt { 0.2 } else { 1.0 };
+                walk.camera.apply_wasd_qe(
+                    fwd as f32,
+                    right as f32,
+                    up as f32,
+                    i.stable_dt.clamp(0.0, 0.05) * speed_scale,
+                    i.modifiers.shift && !i.modifiers.alt,
+                );
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+
+    fn apply_view_key(
+        &mut self,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+        pose: CameraPose,
+        height: f32,
+    ) {
+        use egui::Key;
+        match key {
+            Key::Num1 | Key::Num3 | Key::Num7 => {
+                let (yaw, pitch) = match key {
+                    Key::Num3 => (90.0, 0.0),
+                    Key::Num7 => (0.0, 90.0),
+                    _ => (0.0, 0.0),
+                };
+                self.orbit_yaw_deg = yaw
+                    + if modifiers.ctrl && key != Key::Num7 {
+                        180.0
+                    } else {
+                        0.0
+                    };
+                self.orbit_pitch_deg = if modifiers.ctrl { -pitch } else { pitch };
+                self.navigation_roll_deg = 0.0;
+                self.projection = Projection::Axis;
+            }
+            Key::Num5 => {
+                self.projection = if self.projection == Projection::Perspective {
+                    Projection::Orthographic
+                } else {
+                    Projection::Perspective
+                };
+            }
+            Key::Num9 => {
+                self.orbit_yaw_deg = (self.orbit_yaw_deg + 180.0).rem_euclid(360.0);
+                self.orbit_pitch_deg = -self.orbit_pitch_deg;
+            }
+            Key::Plus => self.zoom(100.0),
+            Key::Minus => self.zoom(-100.0),
+            Key::Num2 | Key::Num4 | Key::Num6 | Key::Num8 => {
+                let x = (key == Key::Num4) as i32 - (key == Key::Num6) as i32;
+                let y = (key == Key::Num2) as i32 - (key == Key::Num8) as i32;
+                if modifiers.ctrl {
+                    self.pan(Vec2::new(x as f32, -y as f32) * height * 0.08, height, pose);
+                } else if modifiers.shift {
+                    self.navigation_roll_deg =
+                        (self.navigation_roll_deg + x as f32 * 15.0).rem_euclid(360.0);
+                } else {
+                    self.orbit(x as f32 * 15.0, -y as f32 * 15.0);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn show_viewport(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    state: &mut ViewportState,
+    session: Option<&mut SessionEngine>,
+    playing: bool,
+    elapsed_secs: f32,
+    navigation_enabled: bool,
+) -> Vec<ViewportAction> {
+    let mut actions = Vec::new();
+    let avail = ui.available_size();
+    let (rect, resp) =
+        ui.allocate_exact_size(avail.max(Vec2::new(200.0, 180.0)), Sense::click_and_drag());
+
+    let is_real_replay = session.as_ref().is_some_and(|s| s.is_real_replay_loaded());
+
+    state.pointer_over_viewport = ui.rect_contains_pointer(rect);
+    if state.walk_active() {
+        state.update_walk(ui, navigation_enabled);
+    } else if navigation_enabled {
+        use egui::Key;
+        let (scroll_y, modifiers) = ui.input(|i| (i.raw_scroll_delta.y, i.modifiers));
+        let middle_drag = resp.dragged_by(egui::PointerButton::Middle);
+        let zoom_scroll = if resp.hovered() && !modifiers.ctrl {
+            scroll_y
+        } else {
+            0.0
+        };
+        if middle_drag || zoom_scroll != 0.0 {
+            state.ensure_orbit(project, is_real_replay);
+            let delta = resp.drag_delta();
+            if middle_drag && modifiers.ctrl {
+                state.zoom(-delta.y * 3.0);
+            } else if middle_drag && modifiers.shift {
+                let pose = state.current_camera_pose(project, is_real_replay);
+                state.pan(delta, rect.height(), pose);
+            } else if middle_drag {
+                state.orbit(delta.x * 0.35, delta.y * 0.30);
+            }
+            if zoom_scroll != 0.0 {
+                if modifiers.alt {
+                    state.fly_cam.fov_deg =
+                        (state.fly_cam.fov_deg * (-zoom_scroll * 0.0025).exp()).clamp(15.0, 130.0);
+                } else {
+                    state.zoom(zoom_scroll);
+                }
+            }
+        }
+
+        if state.pointer_over_viewport && !ui.ctx().wants_keyboard_input() {
+            let key = ui.input(|i| {
+                i.events.iter().find_map(|event| {
+                    let egui::Event::Key {
+                        key,
+                        physical_key,
+                        modifiers,
+                        pressed: true,
+                        repeat,
+                        ..
+                    } = event
+                    else {
+                        return None;
+                    };
+                    let key = if *physical_key == Some(Key::Backtick) {
+                        Key::Backtick
+                    } else {
+                        *key
+                    };
+                    let accepted = match key {
+                        Key::Backtick => {
+                            modifiers.shift && !modifiers.command && !modifiers.alt && !repeat
+                        }
+                        Key::Num1 | Key::Num3 | Key::Num7 => !modifiers.alt && !modifiers.shift,
+                        Key::Num2 | Key::Num4 | Key::Num6 | Key::Num8 => !modifiers.alt,
+                        Key::Num0
+                        | Key::Num5
+                        | Key::Num9
+                        | Key::Home
+                        | Key::Period
+                        | Key::Comma => !modifiers.any() && !repeat,
+                        Key::Plus | Key::Minus => !modifiers.command && !modifiers.alt,
+                        _ => false,
+                    };
+                    accepted.then_some((key, *modifiers))
+                })
+            });
+            if let Some((key, modifiers)) = key {
+                match key {
+                    Key::Backtick => state
+                        .start_walk(state.current_camera_pose(project, is_real_replay), ui.ctx()),
+                    Key::Num0 => state.toggle_timeline_camera(project, is_real_replay),
+                    Key::Home => actions.push(ViewportAction::FrameWorld),
+                    Key::Period | Key::Comma => actions.push(ViewportAction::JumpToPlayer),
+                    _ => {
+                        state.ensure_orbit(project, is_real_replay);
+                        let pose = state.current_camera_pose(project, is_real_replay);
+                        state.apply_view_key(key, modifiers, pose, rect.height());
+                    }
+                }
+            }
+        }
+    }
+
+    let camera = state.current_camera_pose(project, is_real_replay);
+    let painter = ui.painter_at(rect);
+
+    // 2. Render live 3D wgpu HDR scene via `egui_wgpu::CallbackTrait`!
+    if let Some(eng) = session {
+        let frame_params = eng.prepare_viewport_frame(
+            project,
+            camera,
+            state.orthographic_height(),
+            state.show_splines,
+            state.show_frustum,
+            elapsed_secs,
+        );
+        let cb = stage_render::paint_callback(rect, Arc::clone(&eng.renderer), frame_params);
+        painter.add(cb);
+    } else {
+        painter.rect_filled(rect, CornerRadius::ZERO, palette.bg);
+    }
+
+    // 3. Safe Frames (16:9 / 21:9) & Rule-of-Thirds Guides
+    let guide_rect = match state.safe_frame {
+        SafeFrameMode::Off => rect,
+        SafeFrameMode::Aspect16x9 => fit_aspect_rect(rect.shrink(14.0), 16.0 / 9.0),
+        SafeFrameMode::Aspect21x9 => fit_aspect_rect(rect.shrink(14.0), 21.0 / 9.0),
+    };
+
+    if state.safe_frame != SafeFrameMode::Off {
+        let matte = rgba(8, 10, 16, 86);
+        if guide_rect.top() > rect.top() {
+            painter.rect_filled(
+                Rect::from_min_max(rect.min, Pos2::new(rect.right(), guide_rect.top())),
+                CornerRadius::ZERO,
+                matte,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left(), guide_rect.bottom()), rect.max),
+                CornerRadius::ZERO,
+                matte,
+            );
+        }
+        if guide_rect.left() > rect.left() {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(rect.left(), guide_rect.top()),
+                    Pos2::new(guide_rect.left(), guide_rect.bottom()),
+                ),
+                CornerRadius::ZERO,
+                matte,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(guide_rect.right(), guide_rect.top()),
+                    Pos2::new(rect.right(), guide_rect.bottom()),
+                ),
+                CornerRadius::ZERO,
+                matte,
+            );
+        }
+
+        let brk = Stroke::new(1.2_f32, with_alpha(palette.ink, 175));
+        let len = 14.0;
+        let corners = [
+            (
+                guide_rect.left_top(),
+                Vec2::new(len, 0.0),
+                Vec2::new(0.0, len),
+            ),
+            (
+                guide_rect.right_top(),
+                Vec2::new(-len, 0.0),
+                Vec2::new(0.0, len),
+            ),
+            (
+                guide_rect.left_bottom(),
+                Vec2::new(len, 0.0),
+                Vec2::new(0.0, -len),
+            ),
+            (
+                guide_rect.right_bottom(),
+                Vec2::new(-len, 0.0),
+                Vec2::new(0.0, -len),
+            ),
+        ];
+        for (c, dx, dy) in corners {
+            painter.line_segment([c, c + dx], brk);
+            painter.line_segment([c, c + dy], brk);
+        }
+    }
+
+    if state.show_thirds {
+        let third_col = rgba(235, 240, 250, 36);
+        let st = Stroke::new(1.0_f32, third_col);
+        for i in 1..=2 {
+            let f = i as f32 / 3.0;
+            let x = guide_rect.left() + guide_rect.width() * f;
+            let y = guide_rect.top() + guide_rect.height() * f;
+            painter.line_segment(
+                [
+                    Pos2::new(x, guide_rect.top()),
+                    Pos2::new(x, guide_rect.bottom()),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(guide_rect.left(), y),
+                    Pos2::new(guide_rect.right(), y),
+                ],
+                st,
+            );
+        }
+        let cc = guide_rect.center();
+        painter.line_segment(
+            [cc - Vec2::new(7.0, 0.0), cc + Vec2::new(7.0, 0.0)],
+            Stroke::new(1.0_f32, rgba(235, 240, 250, 95)),
+        );
+        painter.line_segment(
+            [cc - Vec2::new(0.0, 7.0), cc + Vec2::new(0.0, 7.0)],
+            Stroke::new(1.0_f32, rgba(235, 240, 250, 95)),
+        );
+    }
+
+    // Sharp 1px viewport border
+    painter.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0_f32, palette.border_hi),
+        StrokeKind::Inside,
+    );
+
+    // 4. Crisp Corner HUD Overlays
+    let hud_bg = if palette.preset.is_light() {
+        rgba(243, 241, 234, 224)
+    } else {
+        rgba(12, 14, 20, 208)
+    };
+    let hud_border = palette.border_hi;
+
+    let playhead = project.timeline.playhead_secs;
+    let active_track = project.active_camera_at(playhead);
+    let cam_name = if state.walk_active() {
+        "WALK"
+    } else if state.orthographic_height().is_some() {
+        "ORTHOGRAPHIC"
+    } else if state.has_manual_view() {
+        "PERSPECTIVE"
+    } else if let Some((t, _)) = active_track {
+        t.name.as_str()
+    } else {
+        "CAM-01"
+    };
+    let focal = active_track.map_or(35.0, |(_, e)| e.focal_length_mm);
+
+    let cam_line = format!(
+        "{} · {:.0}mm · FOV {:.0}°{}{}",
+        cam_name,
+        focal,
+        camera.fov_deg,
+        if is_real_replay {
+            " · WGPU LIVE"
+        } else {
+            " · WGPU DEMO"
+        },
+        if playing { " · ● PLAY" } else { "" }
+    );
+    paint_hud_plate(
+        &painter,
+        Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
+        &cam_line,
+        palette.player,
+        hud_bg,
+        hud_border,
+        false,
+    );
+
+    let controls_bg = Rect::from_min_size(
+        Pos2::new(rect.left() + 10.0, rect.top() + 34.0),
+        Vec2::new((rect.width() - 260.0).clamp(320.0, 488.0), 25.0),
+    );
+    painter.rect_filled(controls_bg, CornerRadius::ZERO, hud_bg);
+    painter.rect_stroke(
+        controls_bg,
+        CornerRadius::ZERO,
+        Stroke::new(1.0_f32, hud_border),
+        StrokeKind::Inside,
+    );
+    let controls_rect = controls_bg.shrink2(Vec2::new(3.0, 2.0));
+    let mut hud_ui = ui.new_child(egui::UiBuilder::new().max_rect(controls_rect));
+    hud_ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let sp_tone = if state.show_splines {
+            theme::ButtonTone::Focus
+        } else {
+            theme::ButtonTone::Secondary
+        };
+        if theme::term_button_compact(ui, palette, "SPLINE", sp_tone).clicked() {
+            state.show_splines = !state.show_splines;
+        }
+        let sf_tone = if state.safe_frame != SafeFrameMode::Off {
+            theme::ButtonTone::Player
+        } else {
+            theme::ButtonTone::Secondary
+        };
+        if theme::term_button_compact(ui, palette, state.safe_frame.label(), sf_tone).clicked() {
+            state.safe_frame = state.safe_frame.next();
+        }
+        let th_tone = if state.show_thirds {
+            theme::ButtonTone::Meta
+        } else {
+            theme::ButtonTone::Secondary
+        };
+        if theme::term_button_compact(ui, palette, "3RDS", th_tone).clicked() {
+            state.show_thirds = !state.show_thirds;
+        }
+        if theme::term_button_compact(ui, palette, "CAM [0]", theme::ButtonTone::Secondary)
+            .on_hover_text("Toggle the timeline camera (Numpad 0)")
+            .clicked()
+        {
+            state.toggle_timeline_camera(project, is_real_replay);
+        }
+        if theme::term_button_compact(ui, palette, "PLAYER [F]", theme::ButtonTone::Player)
+            .on_hover_text("Jump camera to player entity (Hotkey: F)")
+            .clicked()
+        {
+            actions.push(ViewportAction::JumpToPlayer);
+        }
+        if theme::term_button_compact(ui, palette, "FRAME", theme::ButtonTone::Secondary)
+            .on_hover_text("Frame the loaded world (Home)")
+            .clicked()
+        {
+            actions.push(ViewportAction::FrameWorld);
+        }
+    });
+
+    // Top-right HUD plates: live FPS / Chunks + HDR mode
+    let tel = &project.telemetry;
+    let total_chunks = tel.chunks_full + tel.chunks_lod;
+    let perf_line = format!(
+        "{:.0} FPS · {} CHUNKS [{} FULL + {} LOD]",
+        tel.fps, total_chunks, tel.chunks_full, tel.chunks_lod
+    );
+    paint_hud_plate(
+        &painter,
+        Pos2::new(rect.right() - 10.0, rect.top() + 10.0),
+        &perf_line,
+        palette.mr,
+        hud_bg,
+        hud_border,
+        true,
+    );
+
+    let look = &project.look;
+    let hdr_text = format!(
+        "{} · {:.0} NITS · {}",
+        look.hdr_mode.short_badge(),
+        look.peak_nits,
+        look.tonemapper.label().to_uppercase()
+    );
+    paint_hud_plate(
+        &painter,
+        Pos2::new(rect.right() - 10.0, rect.top() + 34.0),
+        &hdr_text,
+        palette.warn,
+        hud_bg,
+        palette.warn,
+        true,
+    );
+
+    // Bottom-left HUD plate: Coordinates & Replay progress / Fly hints
+    let out_norm = if project.timeline.target_duration_secs > 0.0 {
+        (playhead / project.timeline.target_duration_secs).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let replay_norm = eval_time_remap_norm(&project.timeline.time_remap, out_norm) as f32;
+    let (tod, _, _) = project.evaluated_sky_at(playhead);
+    let hint = if state.walk_active() {
+        "WASD+QE | ENTER CONFIRM | ESC CANCEL"
+    } else {
+        "MMB ORBIT | SHIFT+MMB PAN | SHIFT+` WALK"
+    };
+    let coord_line = format!(
+        "XYZ ({:.0}, {:.0}, {:.0}) · {} ({:.0}%) · TOD {:02.0}:{:02.0}",
+        camera.position.x,
+        camera.position.y,
+        camera.position.z,
+        hint,
+        replay_norm * 100.0,
+        tod.floor(),
+        (tod.fract() * 60.0).floor()
+    );
+    paint_hud_plate(
+        &painter,
+        Pos2::new(rect.left() + 10.0, rect.bottom() - 28.0),
+        &coord_line,
+        palette.ink_dim,
+        hud_bg,
+        hud_border,
+        false,
+    );
+
+    // Bottom-right HUD plate: Discrete pixel VRAM & RAM meters
+    let meter_w = 216.0;
+    let meter_h = 40.0;
+    let meter_rect = Rect::from_min_size(
+        Pos2::new(
+            rect.right() - 10.0 - meter_w,
+            rect.bottom() - 10.0 - meter_h,
+        ),
+        Vec2::new(meter_w, meter_h),
+    );
+    painter.rect_filled(meter_rect, CornerRadius::ZERO, hud_bg);
+    painter.rect_stroke(
+        meter_rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0_f32, hud_border),
+        StrokeKind::Inside,
+    );
+
+    let vram_frac = (tel.vram_used_mb as f32 / tel.vram_budget_mb.max(1) as f32).clamp(0.0, 1.0);
+    let ram_frac = (tel.ram_used_mb as f32 / tel.ram_budget_mb.max(1) as f32).clamp(0.0, 1.0);
+    let font_sm = FontId::monospace(10.0);
+
+    let vram_lbl = format!(
+        "VRAM {:.2}/{:.1}G",
+        tel.vram_used_mb as f32 / 1024.0,
+        tel.vram_budget_mb as f32 / 1024.0
+    );
+    let g_v = painter.layout_no_wrap(vram_lbl, font_sm.clone(), palette.player);
+    painter.galley(
+        Pos2::new(meter_rect.left() + 7.0, meter_rect.top() + 5.0),
+        g_v,
+        palette.player,
+    );
+    theme::paint_pixel_meter_in_rect(
+        &painter,
+        Rect::from_min_size(
+            Pos2::new(meter_rect.right() - 88.0, meter_rect.top() + 7.0),
+            Vec2::new(80.0, 7.0),
+        ),
+        8,
+        vram_frac,
+        palette.player,
+        palette.border,
+    );
+
+    let ram_lbl = format!(
+        "RAM  {:.2}/{:.1}G",
+        tel.ram_used_mb as f32 / 1024.0,
+        tel.ram_budget_mb as f32 / 1024.0
+    );
+    let g_r = painter.layout_no_wrap(ram_lbl, font_sm, palette.bot);
+    painter.galley(
+        Pos2::new(meter_rect.left() + 7.0, meter_rect.top() + 22.0),
+        g_r,
+        palette.bot,
+    );
+    theme::paint_pixel_meter_in_rect(
+        &painter,
+        Rect::from_min_size(
+            Pos2::new(meter_rect.right() - 88.0, meter_rect.top() + 24.0),
+            Vec2::new(80.0, 7.0),
+        ),
+        8,
+        ram_frac,
+        palette.bot,
+        palette.border,
+    );
+
+    actions
+}
+
+fn fit_aspect_rect(bounds: Rect, target_aspect: f32) -> Rect {
+    let bw = bounds.width().max(1.0);
+    let bh = bounds.height().max(1.0);
+    let cur = bw / bh;
+    let (w, h) = if cur > target_aspect {
+        (bh * target_aspect, bh)
+    } else {
+        (bw, bw / target_aspect)
+    };
+    Rect::from_center_size(bounds.center(), Vec2::new(w, h))
+}
+
+fn paint_hud_plate(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    text: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+    right_align: bool,
+) {
+    let font = FontId::monospace(10.5);
+    let galley = painter.layout_no_wrap(text.to_string(), font, fg);
+    let size = Vec2::new(galley.size().x + 12.0, 20.0);
+    let min = if right_align {
+        Pos2::new(anchor.x - size.x, anchor.y)
+    } else {
+        anchor
+    };
+    let rect = Rect::from_min_size(min, size);
+    painter.rect_filled(rect, CornerRadius::ZERO, bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orbit_and_fly_take_over_without_changing_the_view() {
+        let project = StageProject::demo_citadel();
+        let pose = CameraPose {
+            position: Vec3::new(36.0, 115.0, -42.0),
+            yaw_deg: 147.0,
+            pitch_deg: -28.0,
+            roll_deg: 16.0,
+            fov_deg: 82.0,
+        };
+        let mut state = ViewportState::default();
+
+        state.begin_fly(pose);
+        assert_eq!(state.current_camera_pose(&project, true), pose);
+
+        state.begin_orbit(pose, Vec3::new(5.0, 75.0, 9.0));
+        let orbit = state.current_camera_pose(&project, true);
+        assert!(orbit.position.abs_diff_eq(pose.position, 0.0001));
+        assert!(orbit.forward().abs_diff_eq(pose.forward(), 0.0001));
+        assert_eq!(orbit.fov_deg, pose.fov_deg);
+        assert_eq!(orbit.roll_deg, pose.roll_deg);
+    }
+
+    #[test]
+    fn axis_shortcuts_switch_projection_and_restore_the_view_after_camera_mode() {
+        let project = StageProject::demo_citadel();
+        let mut state = ViewportState::default();
+        state.ensure_orbit(&project, false);
+        let pose = state.current_camera_pose(&project, false);
+
+        state.apply_view_key(egui::Key::Num7, egui::Modifiers::NONE, pose, 500.0);
+        let top = state.current_camera_pose(&project, false);
+        assert!(top.forward().abs_diff_eq(Vec3::NEG_Y, 0.0001));
+        assert!(state.orthographic_height().is_some());
+
+        state.toggle_timeline_camera(&project, false);
+        assert!(state.orthographic_height().is_none());
+        assert_eq!(
+            state.current_camera_pose(&project, false),
+            CameraPose::from(
+                project
+                    .active_camera_at(project.timeline.playhead_secs)
+                    .unwrap()
+                    .1
+            ),
+        );
+        state.toggle_timeline_camera(&project, false);
+        assert_eq!(state.current_camera_pose(&project, false), top);
+        assert!(state.orthographic_height().is_some());
+
+        state.apply_view_key(egui::Key::Num7, egui::Modifiers::CTRL, top, 500.0);
+        let bottom = state.current_camera_pose(&project, false);
+        assert!(bottom.forward().abs_diff_eq(Vec3::Y, 0.0001));
+        state.apply_view_key(egui::Key::Num8, egui::Modifiers::NONE, bottom, 500.0);
+        assert!(state.orthographic_height().is_none());
+    }
+
+    #[test]
+    fn cancelling_walk_restores_the_original_view() {
+        let ctx = egui::Context::default();
+        let project = StageProject::demo_citadel();
+        let mut state = ViewportState::default();
+        let original = state.current_camera_pose(&project, false);
+        state.start_walk(original, &ctx);
+        state.walk.as_mut().unwrap().camera.position += Vec3::X;
+
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::PointerButton {
+            pos: Pos2::ZERO,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        state.capture_walk_buttons(&mut raw);
+        assert!(raw.events.is_empty());
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| state.update_walk(ui, true));
+        });
+
+        assert!(!state.walk_active());
+        assert_eq!(state.current_camera_pose(&project, false), original);
+    }
+}

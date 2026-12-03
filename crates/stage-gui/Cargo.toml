@@ -1,0 +1,32 @@
+[package]
+name = "stage-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stage"
+path = "src/main.rs"
+
+[dependencies]
+stage-types = { path = "../stage-types" }
+stage-replay = { path = "../stage-replay" }
+stage-assets = { path = "../stage-assets" }
+stage-world = { path = "../stage-world" }
+stage-render = { path = "../stage-render" }
+stage-encode = { path = "../stage-encode" }
+anyhow.workspace = true
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+glam.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu.workspace = true

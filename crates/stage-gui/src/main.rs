@@ -1,0 +1,1262 @@
+//! Stage — Native Minecraft Flashback Timelapse Renderer & Studio UI.
+
+mod export_modal;
+mod inspector;
+mod left_rail;
+mod mub_import_modal;
+mod session;
+mod theme;
+mod timeline;
+mod viewport;
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke, Vec2};
+use export_modal::{ExportModalAction, ExportModalState, show_export_modal};
+use inspector::{InspectorAction, InspectorTab, show_inspector};
+use left_rail::{LeftRailAction, LeftTab, make_demo_extra_clip, show_left_rail};
+use mub_import_modal::{MubImportAction, MubImportModalState, show_mub_import_modal};
+use session::SessionEngine;
+use stage_encode::ExportStatus;
+use stage_types::{
+    CameraCut, CameraKeyframe, ClipSourceKind, EasingKind, FlashbackClipRef, MubSessionSummary,
+    ResourcePackEntry, StageProject, evaluate_camera_track,
+};
+use theme::{ButtonTone, Palette, ThemePreset};
+use timeline::{TimelineAction, TimelineUiState, show_timeline_dock};
+use viewport::{ViewportAction, ViewportState, show_viewport};
+
+struct CliArgs {
+    theme: ThemePreset,
+    open_export_modal: bool,
+    open_mub_modal: bool,
+    jump_player: bool,
+    export_codec: Option<stage_types::VideoCodec>,
+    screenshot_path: Option<PathBuf>,
+    open_zip: Option<PathBuf>,
+    open_dir: Option<PathBuf>,
+    open_project: Option<PathBuf>,
+}
+
+fn parse_cli_args() -> CliArgs {
+    let mut theme = ThemePreset::SynthTerminal;
+    let mut open_export_modal = false;
+    let mut open_mub_modal = false;
+    let mut jump_player = false;
+    let mut export_codec = None;
+    let mut screenshot_path = None;
+    let mut open_zip = None;
+    let mut open_dir = None;
+    let mut open_project = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--theme" => {
+                if let Some(val) = args.next() {
+                    theme = ThemePreset::from_id(&val);
+                }
+            }
+            "--modal" => {
+                if let Some(val) = args.next() {
+                    if val.eq_ignore_ascii_case("export") {
+                        open_export_modal = true;
+                    } else if val.eq_ignore_ascii_case("mub")
+                        || val.eq_ignore_ascii_case("import")
+                    {
+                        open_mub_modal = true;
+                    }
+                }
+            }
+            "--jump-player" => {
+                jump_player = true;
+            }
+            "--codec" => {
+                if let Some(val) = args.next() {
+                    export_codec = match val.to_ascii_lowercase().as_str() {
+                        "h264" => Some(stage_types::VideoCodec::H264),
+                        "hevc" | "h265" => Some(stage_types::VideoCodec::Hevc),
+                        "av1" => Some(stage_types::VideoCodec::Av1),
+                        "prores" | "prores422" => Some(stage_types::VideoCodec::ProRes422),
+                        "prores4444" => Some(stage_types::VideoCodec::ProRes4444),
+                        _ => None,
+                    };
+                }
+            }
+            "--screenshot" => {
+                if let Some(val) = args.next() {
+                    screenshot_path = Some(PathBuf::from(val));
+                }
+            }
+            "--open" => {
+                if let Some(val) = args.next() {
+                    open_zip = Some(PathBuf::from(val));
+                }
+            }
+            "--open-dir" => {
+                if let Some(val) = args.next() {
+                    open_dir = Some(PathBuf::from(val));
+                }
+            }
+            "--project" => {
+                if let Some(val) = args.next() {
+                    open_project = Some(PathBuf::from(val));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    CliArgs {
+        theme,
+        open_export_modal,
+        open_mub_modal,
+        jump_player,
+        export_codec,
+        screenshot_path,
+        open_zip,
+        open_dir,
+        open_project,
+    }
+}
+
+struct StageApp {
+    project: StageProject,
+    project_file_path: Option<PathBuf>,
+    session: Option<SessionEngine>,
+    started_at: Instant,
+    theme: ThemePreset,
+    theme_applied: Option<ThemePreset>,
+
+    // Layout toggles
+    show_left_rail: bool,
+    show_right_inspector: bool,
+    left_tab: LeftTab,
+    inspector_tab: InspectorTab,
+
+    // Selection & playback
+    playing: bool,
+    selected_clip_idx: usize,
+    selected_camera_idx: usize,
+    selected_keyframe_idx: usize,
+    player_jump_idx: usize,
+
+    // Sub-view state
+    viewport: ViewportState,
+    timeline: TimelineUiState,
+    show_export_modal: bool,
+    export_state: ExportModalState,
+    show_mub_modal: bool,
+    mub_modal_state: MubImportModalState,
+    status_notice: Option<String>,
+
+    // Automated screenshot capture state
+    screenshot_path: Option<PathBuf>,
+    frames_rendered: u32,
+    screenshot_requested: bool,
+    screenshot_saved: bool,
+}
+
+impl StageApp {
+    fn new(cc: &eframe::CreationContext<'_>, cli: CliArgs) -> Self {
+        let session = cc.wgpu_render_state.as_ref().map(|rs| {
+            SessionEngine::new(
+                rs.device.clone(),
+                rs.queue.clone(),
+                rs.target_format,
+            )
+        });
+
+        let mut export_state = ExportModalState::default();
+        if cli.open_export_modal {
+            export_state.preview_progress = 0.64;
+        }
+
+        let mut app = Self {
+            project: StageProject::demo_citadel(),
+            project_file_path: None,
+            session,
+            started_at: Instant::now(),
+            theme: cli.theme,
+            theme_applied: None,
+            show_left_rail: true,
+            show_right_inspector: true,
+            left_tab: LeftTab::Clips,
+            inspector_tab: InspectorTab::All,
+            playing: false,
+            selected_clip_idx: 0,
+            selected_camera_idx: 0,
+            selected_keyframe_idx: 1,
+            player_jump_idx: 0,
+            viewport: ViewportState::default(),
+            timeline: TimelineUiState::default(),
+            show_export_modal: cli.open_export_modal,
+            export_state,
+            show_mub_modal: cli.open_mub_modal,
+            mub_modal_state: MubImportModalState::default(),
+            status_notice: None,
+            screenshot_path: cli.screenshot_path,
+            frames_rendered: 0,
+            screenshot_requested: false,
+            screenshot_saved: false,
+        };
+
+        app.rescan_mub_sessions();
+
+        if let Some(proj_path) = cli.open_project {
+            app.load_stage_project_file(&proj_path);
+        } else if let Some(zip_path) = cli.open_zip {
+            app.open_clip_paths(&[zip_path]);
+        } else if let Some(dir_path) = cli.open_dir {
+            app.open_session_dir(&dir_path);
+        }
+
+        if let Some(codec) = cli.export_codec {
+            app.project.export.codec = codec;
+            export_modal::sync_output_extension_for_codec(&mut app.project.export.output_path, codec);
+        }
+        if cli.jump_player {
+            app.jump_to_next_player();
+        }
+
+        app
+    }
+
+    fn load_stage_project_file(&mut self, path: &Path) {
+        match StageProject::load_from_file(path) {
+            Ok(loaded) => {
+                self.project = loaded;
+                self.project_file_path = Some(path.to_path_buf());
+                self.selected_clip_idx = 0;
+                self.selected_camera_idx = 0;
+                self.selected_keyframe_idx = 0;
+                if self.activate_loaded_project().is_ok() {
+                    let fname = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.status_notice = Some(format!("Opened {fname}"));
+                }
+            }
+            Err(e) => {
+                tracing::error!("Failed to load project {}: {e}", path.display());
+                self.status_notice = Some(format!("Open failed: {e}"));
+            }
+        }
+    }
+
+    fn open_project_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Open Stage Project (.stage.json)")
+            .add_filter("Stage Project (*.stage.json)", &["json"])
+            .pick_file()
+        {
+            self.load_stage_project_file(&path);
+        }
+    }
+
+    fn save_project_dialog(&mut self, force_prompt: bool) {
+        let target = if !force_prompt && self.project_file_path.is_some() {
+            self.project_file_path.clone()
+        } else {
+            let safe_name: String = self
+                .project
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let default_name = if safe_name.is_empty() {
+                "project.stage.json".to_string()
+            } else {
+                format!("{safe_name}.stage.json")
+            };
+            rfd::FileDialog::new()
+                .set_title("Save Stage Project (.stage.json)")
+                .set_file_name(default_name)
+                .add_filter("Stage Project (*.stage.json)", &["json"])
+                .save_file()
+        };
+
+        if let Some(mut path) = target {
+            let fname = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !fname.to_ascii_lowercase().ends_with(".stage.json") {
+                path.set_extension("stage.json");
+            }
+            match self.project.save_to_file(&path) {
+                Ok(()) => {
+                    self.project_file_path = Some(path.clone());
+                    let short = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.status_notice = Some(format!("Saved {short}"));
+                }
+                Err(e) => {
+                    tracing::error!("Failed to save project {}: {e}", path.display());
+                    self.status_notice = Some(format!("Save failed: {e}"));
+                }
+            }
+        }
+    }
+
+    fn rescan_mub_sessions(&mut self) {
+        match stage_replay::scan_default_mub_summaries() {
+            Ok(sessions) => {
+                self.mub_modal_state.sessions = sessions;
+                self.mub_modal_state.scan_error = None;
+            }
+            Err(e) => {
+                self.mub_modal_state.scan_error = Some(format!("MUB scan notice: {e}"));
+            }
+        }
+    }
+
+    fn activate_loaded_project(&mut self) -> Result<(), String> {
+        if let Some(eng) = &mut self.session {
+            match eng.load_project_clips(&mut self.project) {
+                Ok(msg) => {
+                    let anchor = eng.world_spawn_or_center();
+                    self.viewport.focus_world_anchor(anchor, &self.project);
+                    self.player_jump_idx = 0;
+                    self.mub_modal_state.load_error = None;
+                    self.status_notice = Some(msg);
+                    Ok(())
+                }
+                Err(e) => {
+                    let err_msg = format!("Load error: {e:#}");
+                    tracing::error!("{err_msg}");
+                    self.mub_modal_state.load_error = Some(err_msg.clone());
+                    self.status_notice = Some(format!("Load error: {e}"));
+                    Err(err_msg)
+                }
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    fn jump_to_next_player(&mut self) {
+        if let Some(eng) = &self.session {
+            if let Some((name, pos)) = eng.cycle_player_target(&mut self.player_jump_idx) {
+                let look = pos + glam::Vec3::new(0.0, 1.5, 0.0);
+                let cam_pos = pos + glam::Vec3::new(-9.0, 6.5, 11.0);
+                self.viewport.jump_to_target(cam_pos, look);
+                self.status_notice = Some(format!(
+                    "Jumped to {name} ({:.0}, {:.0}, {:.0})",
+                    pos.x, pos.y, pos.z
+                ));
+            } else {
+                self.status_notice = Some("No player entities decoded at current tick".into());
+            }
+        }
+    }
+
+    fn frame_loaded_world(&mut self) {
+        if let Some(eng) = &self.session {
+            let (cam_pos, look) = eng.world_frame_camera_pose();
+            self.viewport.frame_target(cam_pos, look);
+            self.status_notice = Some("Framed loaded world".into());
+        }
+    }
+
+    fn open_clip_paths(&mut self, paths: &[PathBuf]) {
+        let mut clips = Vec::new();
+        for (i, path) in paths.iter().enumerate() {
+            let name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("clip_{:02}", i + 1));
+            let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let source_kind = if path.is_dir() {
+                ClipSourceKind::FlashbackDir
+            } else {
+                ClipSourceKind::FlashbackZip
+            };
+            clips.push(FlashbackClipRef {
+                id: format!("clip_{:02}", i + 1),
+                name,
+                path: path.display().to_string(),
+                mc_version: "26.3".into(),
+                data_version: 5023,
+                bot_name: "Replay".into(),
+                total_ticks: 0,
+                trim_in_ticks: 0,
+                trim_out_ticks: u64::MAX,
+                file_size_bytes: file_size,
+                chunk_count: 192,
+                color_slot: (i as u8) % 4,
+                enabled: true,
+                source_kind,
+            });
+        }
+        if clips.is_empty() {
+            return;
+        }
+        let proj_name = clips[0].name.clone();
+        self.project = StageProject::from_real_clips(
+            proj_name,
+            "26.3".into(),
+            clips,
+            glam::Vec3::new(0.0, 64.0, 0.0),
+        );
+        self.selected_clip_idx = 0;
+        self.selected_camera_idx = 0;
+        self.selected_keyframe_idx = 0;
+        let _ = self.activate_loaded_project();
+    }
+
+    fn open_session_dir(&mut self, dir: &Path) {
+        let mut zips: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            })
+            .collect();
+        zips.sort();
+        if !zips.is_empty() {
+            self.open_clip_paths(&zips);
+            if let Some(folder_name) = dir.file_name().map(|s| s.to_string_lossy().to_string()) {
+                self.project.name = folder_name;
+            }
+        } else {
+            self.open_clip_paths(&[dir.to_path_buf()]);
+        }
+    }
+
+    fn import_mub_session(&mut self, session: MubSessionSummary) {
+        let clips: Vec<FlashbackClipRef> = session
+            .clips
+            .iter()
+            .enumerate()
+            .map(|(i, c)| FlashbackClipRef {
+                id: format!("clip_{:02}", i + 1),
+                name: c.name.clone(),
+                path: c.path.clone(),
+                mc_version: c.mc_version.clone(),
+                data_version: c.data_version,
+                bot_name: c.bot_name.clone(),
+                total_ticks: c.total_ticks.max(1),
+                trim_in_ticks: 0,
+                trim_out_ticks: c.total_ticks.max(1),
+                file_size_bytes: c.file_size_bytes,
+                chunk_count: 192,
+                color_slot: (i as u8) % 4,
+                enabled: true,
+                source_kind: c.source_kind,
+            })
+            .collect();
+
+        if clips.is_empty() {
+            self.status_notice = Some("Selected MUB session had no clips".into());
+            return;
+        }
+        let title = if session.project_name.is_empty() {
+            session.session_id.clone()
+        } else {
+            session.project_name.clone()
+        };
+        self.project = StageProject::from_real_clips(
+            title,
+            session.mc_version.clone(),
+            clips,
+            glam::Vec3::new(0.0, 64.0, 0.0),
+        );
+        self.selected_clip_idx = 0;
+        self.selected_camera_idx = 0;
+        self.selected_keyframe_idx = 0;
+        if self.activate_loaded_project().is_ok() {
+            self.show_mub_modal = false;
+        }
+    }
+
+    fn browse_add_clip_dialog(&mut self) {
+        if let Some(files) = rfd::FileDialog::new()
+            .set_title("Add Flashback Replay Clip (.zip)")
+            .add_filter("Flashback Replay (.zip)", &["zip"])
+            .pick_files()
+        {
+            if self.project.is_demo_project() {
+                self.open_clip_paths(&files);
+            } else {
+                for path in files {
+                    let idx = self.project.clips.len();
+                    let name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| format!("clip_{:02}", idx + 1));
+                    let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    self.project.clips.push(FlashbackClipRef {
+                        id: format!("clip_{:02}", idx + 1),
+                        name,
+                        path: path.display().to_string(),
+                        mc_version: self.project.mc_version.clone(),
+                        data_version: 5023,
+                        bot_name: "Replay".into(),
+                        total_ticks: 0,
+                        trim_in_ticks: 0,
+                        trim_out_ticks: u64::MAX,
+                        file_size_bytes: file_size,
+                        chunk_count: 192,
+                        color_slot: (idx as u8) % 4,
+                        enabled: true,
+                        source_kind: ClipSourceKind::FlashbackZip,
+                    });
+                    self.selected_clip_idx = idx;
+                }
+                let _ = self.activate_loaded_project();
+            }
+        }
+    }
+
+    fn browse_add_resource_pack_dialog(&mut self) {
+        if let Some(files) = rfd::FileDialog::new()
+            .set_title("Add Minecraft Resource Pack (.zip)")
+            .add_filter("Resource Pack (.zip)", &["zip"])
+            .pick_files()
+        {
+            for path in files {
+                let fname = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "pack.zip".into());
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| fname.clone());
+                let size_mb = std::fs::metadata(&path)
+                    .map(|m| m.len() as f32 / (1024.0 * 1024.0))
+                    .unwrap_or(1.0);
+                let lab_pbr = fname.to_ascii_lowercase().contains("pbr");
+                self.project.resource_packs.insert(
+                    0,
+                    ResourcePackEntry {
+                        id: format!("pack_user_{}", self.project.resource_packs.len()),
+                        name,
+                        filename: path.display().to_string(),
+                        mc_version: self.project.mc_version.clone(),
+                        enabled: true,
+                        is_vanilla: false,
+                        lab_pbr,
+                        resolution_px: 16,
+                        size_mb,
+                    },
+                );
+            }
+            if let Some(eng) = &mut self.session {
+                match eng.reload_resource_packs(&self.project) {
+                    Ok(msg) => self.status_notice = Some(msg),
+                    Err(e) => self.status_notice = Some(format!("Pack reload failed: {e}")),
+                }
+            }
+        }
+    }
+
+    fn add_keyframe_at_playhead(&mut self) {
+        let t = self.project.timeline.playhead_secs;
+        let is_real = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_real_replay_loaded());
+        let fly_pose = if self.viewport.has_manual_view() {
+            Some(self.viewport.current_camera_pose(&self.project, is_real))
+        } else {
+            None
+        };
+        let Some(track) = self.project.camera_tracks.get_mut(self.selected_camera_idx) else {
+            return;
+        };
+        let eval = evaluate_camera_track(track, t);
+        let id = format!("kf_{}", track.keyframes.len() + 101);
+        let kf = if let Some(pose) = fly_pose {
+            CameraKeyframe {
+                id,
+                time_secs: t,
+                position: pose.position,
+                yaw_deg: pose.yaw_deg,
+                pitch_deg: pose.pitch_deg,
+                roll_deg: pose.roll_deg,
+                fov_deg: pose.fov_deg,
+                focal_length_mm: eval.map_or(35.0, |e| e.focal_length_mm),
+                focus_distance: eval.map_or(120.0, |e| e.focus_distance),
+                aperture_fstop: eval.map_or(2.8, |e| e.aperture_fstop),
+                easing: EasingKind::EaseInOut,
+            }
+        } else if let Some(ev) = eval {
+            CameraKeyframe {
+                id,
+                time_secs: t,
+                position: ev.position,
+                yaw_deg: ev.yaw_deg,
+                pitch_deg: ev.pitch_deg,
+                roll_deg: ev.roll_deg,
+                fov_deg: ev.fov_deg,
+                focal_length_mm: ev.focal_length_mm,
+                focus_distance: ev.focus_distance,
+                aperture_fstop: ev.aperture_fstop,
+                easing: EasingKind::EaseInOut,
+            }
+        } else {
+            CameraKeyframe {
+                id,
+                time_secs: t,
+                position: glam::Vec3::new(0.0, 120.0, 160.0),
+                yaw_deg: 0.0,
+                pitch_deg: -18.0,
+                roll_deg: 0.0,
+                fov_deg: 65.0,
+                focal_length_mm: 35.0,
+                focus_distance: 150.0,
+                aperture_fstop: 2.8,
+                easing: EasingKind::EaseInOut,
+            }
+        };
+        track.keyframes.push(kf);
+        track
+            .keyframes
+            .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        if let Some(pos) = track
+            .keyframes
+            .iter()
+            .position(|k| (k.time_secs - t).abs() < 1e-4)
+        {
+            self.selected_keyframe_idx = pos;
+        }
+        let src = if fly_pose.is_some() { "FLY POSE" } else { "SPLINE" };
+        self.status_notice = Some(format!("Keyframed {src} @ {t:.2}s on {}", track.name));
+    }
+
+    fn add_cut_at_playhead(&mut self) {
+        let t = self.project.timeline.playhead_secs;
+        let dur = self.project.timeline.target_duration_secs;
+        if t <= 0.5 || t >= dur - 0.5 {
+            self.status_notice = Some("Move playhead inside timeline to insert cut".into());
+            return;
+        }
+        let next_cam = self
+            .project
+            .camera_tracks
+            .get((self.selected_camera_idx + 1) % self.project.camera_tracks.len().max(1))
+            .cloned();
+
+        if let Some(idx) = self
+            .project
+            .camera_cuts
+            .iter()
+            .position(|c| t > c.start_secs + 0.25 && t < c.end_secs - 0.25)
+        {
+            let old_end = self.project.camera_cuts[idx].end_secs;
+            self.project.camera_cuts[idx].end_secs = t;
+            let (track_id, track_lbl) = next_cam
+                .map(|c| (c.id, c.name))
+                .unwrap_or_else(|| ("cam_01".into(), "CAM-01".into()));
+            let new_cut = CameraCut {
+                id: format!("cut_{:02}", self.project.camera_cuts.len() + 1),
+                track_id,
+                start_secs: t,
+                end_secs: old_end,
+                label: format!("{track_lbl} CUT"),
+            };
+            self.project.camera_cuts.insert(idx + 1, new_cut);
+            self.status_notice = Some(format!("Inserted camera cut @ {t:.2}s"));
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() || self.viewport.walk_active() {
+            return;
+        }
+        ctx.input(|i| {
+            if i.modifiers.command && i.key_pressed(egui::Key::O) {
+                self.open_project_dialog();
+                return;
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::S) {
+                self.save_project_dialog(i.modifiers.shift);
+                return;
+            }
+            if i.key_pressed(egui::Key::Escape) {
+                self.show_export_modal = false;
+                self.show_mub_modal = false;
+            }
+            if self.show_export_modal || self.show_mub_modal {
+                return;
+            }
+            if i.key_pressed(egui::Key::Space) {
+                self.playing = !self.playing;
+            }
+            if i.key_pressed(egui::Key::K) {
+                self.add_keyframe_at_playhead();
+            }
+            if i.key_pressed(egui::Key::C) {
+                self.add_cut_at_playhead();
+            }
+            if i.key_pressed(egui::Key::F) {
+                self.jump_to_next_player();
+            }
+        });
+    }
+
+    fn handle_panel_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.viewport.pointer_over_viewport
+            || self.viewport.walk_active()
+            || self.show_export_modal
+            || self.show_mub_modal
+            || ctx.wants_keyboard_input()
+        {
+            return;
+        }
+        let tab = ctx.input(|i| {
+            if i.modifiers.any() {
+                return None;
+            }
+            [
+                (egui::Key::Num1, LeftTab::Clips),
+                (egui::Key::Num2, LeftTab::Cameras),
+                (egui::Key::Num3, LeftTab::Packs),
+                (egui::Key::Num4, LeftTab::Looks),
+            ]
+            .into_iter()
+            .find_map(|(key, tab)| i.key_pressed(key).then_some(tab))
+
+        });
+        if let Some(tab) = tab {
+            self.left_tab = tab;
+            self.show_left_rail = true;
+            ctx.request_repaint();
+        }
+    }
+
+    fn process_screenshot_lifecycle(&mut self, ctx: &egui::Context) {
+        let Some(ref target_path) = self.screenshot_path else {
+            return;
+        };
+
+        let mut captured_img: Option<std::sync::Arc<egui::ColorImage>> = None;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Screenshot { image, .. } = ev {
+                    captured_img = Some(std::sync::Arc::clone(image));
+                }
+            }
+        });
+
+        if let Some(color_img) = captured_img {
+            if let Some(parent) = target_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let [w, h] = color_img.size;
+            let mut raw = Vec::with_capacity(w * h * 4);
+            for px in &color_img.pixels {
+                let [r, g, b, a] = px.to_srgba_unmultiplied();
+                raw.extend_from_slice(&[r, g, b, a]);
+            }
+            if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, raw) {
+                match buf.save(target_path) {
+                    Ok(()) => {
+                        tracing::info!("Saved Stage UI screenshot to {}", target_path.display());
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to save screenshot {}: {e}", target_path.display());
+                    }
+                }
+            }
+            self.screenshot_saved = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        self.frames_rendered = self.frames_rendered.saturating_add(1);
+        if !self.screenshot_requested && self.frames_rendered >= 8 {
+            self.screenshot_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        if !self.screenshot_saved {
+            ctx.request_repaint();
+        }
+    }
+}
+
+impl eframe::App for StageApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.viewport.capture_walk_buttons(raw_input);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.theme_applied != Some(self.theme) {
+            theme::apply_theme(ctx, self.theme);
+            self.theme_applied = Some(self.theme);
+        }
+
+        // Poll background video export progress + live preview frames
+        if let Some(eng) = &mut self.session {
+            if let Some(prog) = eng.poll_export() {
+                if let Some((pw, ph, ref rgba)) = prog.preview_rgba {
+                    self.export_state
+                        .update_preview_frame(ctx, pw, ph, rgba, prog.frame);
+                }
+                if matches!(
+                    prog.status,
+                    ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
+                ) {
+                    ctx.request_repaint();
+                } else if prog.status == ExportStatus::Completed {
+                    self.status_notice = Some("Video export completed!".into());
+                }
+            } else if eng.active_export.as_ref().is_some_and(|j| {
+                matches!(
+                    j.last_progress.status,
+                    ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
+                )
+            }) {
+                ctx.request_repaint();
+            }
+        }
+
+        let palette = Palette::for_preset(self.theme);
+        theme::paint_dot_grid_backdrop(ctx, &palette);
+
+        self.handle_shortcuts(ctx);
+
+        if self.playing {
+            let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05) as f64;
+            let next = self.project.timeline.playhead_secs + dt;
+            let dur = self.project.timeline.target_duration_secs.max(1.0);
+            if next >= dur {
+                if self.project.timeline.looping {
+                    self.project.timeline.playhead_secs = next % dur;
+                } else {
+                    self.project.timeline.playhead_secs = dur;
+                    self.playing = false;
+                }
+            } else {
+                self.project.timeline.playhead_secs = next;
+            }
+            ctx.request_repaint();
+        }
+
+        // 1. Top Studio Bar
+        egui::TopBottomPanel::top("stage_top_bar")
+            .exact_height(42.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.panel)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(CornerRadius::ZERO)
+                    .inner_margin(Margin::symmetric(10, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    theme::paint_stage_emblem(ui, &palette, 24.0);
+                    ui.label(
+                        RichText::new("STAGE")
+                            .monospace()
+                            .size(15.0)
+                            .strong()
+                            .color(palette.ink),
+                    );
+                    theme::term_badge_bordered(
+                        ui,
+                        "v1.0",
+                        palette.ink_muted,
+                        palette.bg,
+                        palette.border,
+                    );
+
+                    ui.label(RichText::new("/").monospace().size(13.0).color(palette.border_hi));
+                    ui.label(
+                        RichText::new(&self.project.name)
+                            .monospace()
+                            .size(12.5)
+                            .strong()
+                            .color(palette.ink_dim),
+                    );
+                    theme::term_badge(
+                        ui,
+                        &format!("MC {}", self.project.mc_version),
+                        palette.mr,
+                        palette.mr_bg,
+                    );
+
+                    if self.session.as_ref().is_some_and(SessionEngine::is_streaming) {
+                        theme::term_badge(
+                            ui,
+                            "● STREAMING",
+                            palette.player,
+                            palette.player_bg,
+                        );
+                        ctx.request_repaint();
+                    }
+
+                    if let Some(ref msg) = self.status_notice {
+                        theme::term_badge_bordered(
+                            ui,
+                            msg,
+                            palette.focus,
+                            palette.focus_bg,
+                            palette.focus,
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+
+                        if theme::term_button(ui, &palette, "EXPORT VIDEO", ButtonTone::Cta)
+                            .clicked()
+                        {
+                            self.show_export_modal = true;
+                        }
+
+                        theme::term_badge(
+                            ui,
+                            self.project.look.hdr_mode.short_badge(),
+                            palette.warn,
+                            palette.warn_bg,
+                        );
+
+                        ui.add_space(2.0);
+                        for preset in ThemePreset::ALL.into_iter().rev() {
+                            let active = self.theme == preset;
+                            let tone = if active {
+                                ButtonTone::Focus
+                            } else {
+                                ButtonTone::Secondary
+                            };
+                            if theme::term_button_compact(
+                                ui,
+                                &palette,
+                                preset.short_label(),
+                                tone,
+                            )
+                            .on_hover_text(preset.name())
+                            .clicked()
+                            {
+                                self.theme = preset;
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        let r_tone = if self.show_right_inspector {
+                            ButtonTone::Secondary
+                        } else {
+                            ButtonTone::Subtle
+                        };
+                        if theme::term_button_compact(ui, &palette, "INSP", r_tone).clicked() {
+                            self.show_right_inspector = !self.show_right_inspector;
+                        }
+                        let l_tone = if self.show_left_rail {
+                            ButtonTone::Secondary
+                        } else {
+                            ButtonTone::Subtle
+                        };
+                        if theme::term_button_compact(ui, &palette, "RAIL", l_tone).clicked() {
+                            self.show_left_rail = !self.show_left_rail;
+                        }
+
+                        ui.add_space(4.0);
+                        if theme::term_button_compact(ui, &palette, "SAVE", ButtonTone::Secondary)
+                            .on_hover_text("Save Stage project (.stage.json) [Ctrl+S]")
+                            .clicked()
+                        {
+                            self.save_project_dialog(false);
+                        }
+                        if theme::term_button_compact(ui, &palette, "OPEN", ButtonTone::Secondary)
+                            .on_hover_text("Open Stage project (.stage.json) [Ctrl+O]")
+                            .clicked()
+                        {
+                            self.open_project_dialog();
+                        }
+                    });
+                });
+            });
+
+        // 2. Bottom NLE Timeline Dock
+        egui::TopBottomPanel::bottom("stage_timeline_dock")
+            .exact_height(264.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.panel)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(CornerRadius::ZERO)
+                    .inner_margin(Margin::symmetric(10, 8)),
+            )
+            .show(ctx, |ui| {
+                let actions = show_timeline_dock(
+                    ui,
+                    &palette,
+                    &mut self.project,
+                    &mut self.timeline,
+                    self.playing,
+                    &mut self.selected_clip_idx,
+                    &mut self.selected_camera_idx,
+                    &mut self.selected_keyframe_idx,
+                );
+                for act in actions {
+                    match act {
+                        TimelineAction::TogglePlay => self.playing = !self.playing,
+                        TimelineAction::JumpStart => self.project.timeline.playhead_secs = 0.0,
+                        TimelineAction::StepFrame(delta) => {
+                            let step = 1.0 / self.project.timeline.fps.max(1) as f64;
+                            let dur = self.project.timeline.target_duration_secs;
+                            self.project.timeline.playhead_secs =
+                                (self.project.timeline.playhead_secs + delta as f64 * step)
+                                    .clamp(0.0, dur);
+                        }
+                        TimelineAction::AddKeyframe => self.add_keyframe_at_playhead(),
+                        TimelineAction::AddCut => self.add_cut_at_playhead(),
+                        TimelineAction::AddDemoClip => {
+                            if self.project.is_demo_project() {
+                                let next_num = self.project.clips.len() + 1;
+                                self.project.clips.push(make_demo_extra_clip(next_num));
+                                self.selected_clip_idx = self.project.clips.len() - 1;
+                                self.status_notice = Some(format!("Stitched clip_{next_num:02}"));
+                            } else {
+                                self.browse_add_clip_dialog();
+                            }
+                        }
+                        TimelineAction::ImportMub => {
+                            self.rescan_mub_sessions();
+                            self.show_mub_modal = true;
+                        }
+                        TimelineAction::SelectClip(i) => {
+                            self.selected_clip_idx = i;
+                            self.left_tab = LeftTab::Clips;
+                        }
+                        TimelineAction::SelectCameraKeyframe(ti, ki) => {
+                            self.selected_camera_idx = ti;
+                            self.selected_keyframe_idx = ki;
+                        }
+                    }
+                }
+            });
+
+        // 3. Collapsible Left Rail
+        if self.show_left_rail {
+            egui::SidePanel::left("stage_left_rail")
+                .exact_width(276.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.panel)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::ZERO)
+                        .inner_margin(Margin::same(8)),
+                )
+                .show(ctx, |ui| {
+                    let actions = show_left_rail(
+                        ui,
+                        &palette,
+                        &mut self.project,
+                        &mut self.left_tab,
+                        &mut self.selected_clip_idx,
+                        &mut self.selected_camera_idx,
+                    );
+                    for act in actions {
+                        match act {
+                            LeftRailAction::AddClip => self.browse_add_clip_dialog(),
+                            LeftRailAction::ImportFromMub => {
+                                self.rescan_mub_sessions();
+                                self.show_mub_modal = true;
+                            }
+                            LeftRailAction::AddResourcePackZip => {
+                                self.browse_add_resource_pack_dialog();
+                            }
+                            LeftRailAction::AddCameraKeyframe => self.add_keyframe_at_playhead(),
+                            LeftRailAction::SelectClip(i) => self.selected_clip_idx = i,
+                            LeftRailAction::SelectCamera(i) => {
+                                self.selected_camera_idx = i;
+                                self.selected_keyframe_idx = 0;
+                            }
+                            LeftRailAction::StatusNotice(msg) => self.status_notice = Some(msg),
+                        }
+                    }
+                });
+        }
+
+        // 4. Collapsible Right Inspector
+        if self.show_right_inspector {
+            egui::SidePanel::right("stage_right_inspector")
+                .exact_width(296.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.panel)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::ZERO)
+                        .inner_margin(Margin::same(8)),
+                )
+                .show(ctx, |ui| {
+                    let insp_acts = show_inspector(
+                        ui,
+                        &palette,
+                        &mut self.project,
+                        &mut self.inspector_tab,
+                        self.selected_camera_idx,
+                        &mut self.selected_keyframe_idx,
+                    );
+                    for act in insp_acts {
+                        match act {
+                            InspectorAction::JumpToPlayer => self.jump_to_next_player(),
+                            InspectorAction::FrameWorld => self.frame_loaded_world(),
+                        }
+                    }
+                });
+        }
+
+        // 5. Central 3D wgpu HDR Viewport Canvas
+        let elapsed_secs = self.started_at.elapsed().as_secs_f32();
+        let mut vp_actions = Vec::new();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.inner_margin(Margin::same(8)))
+            .show(ctx, |ui| {
+                vp_actions = show_viewport(
+                    ui,
+                    &palette,
+                    &mut self.project,
+                    &mut self.viewport,
+                    self.session.as_mut(),
+                    self.playing,
+                    elapsed_secs,
+                    !self.show_export_modal && !self.show_mub_modal,
+                );
+            });
+        self.handle_panel_shortcuts(ctx);
+        for act in vp_actions {
+            match act {
+                ViewportAction::JumpToPlayer => self.jump_to_next_player(),
+                ViewportAction::FrameWorld => self.frame_loaded_world(),
+            }
+        }
+
+        // 6. Export Video Modal
+        let caps = self.session.as_ref().map(|s| &s.capabilities);
+        let live_prog = self
+            .session
+            .as_ref()
+            .and_then(|s| s.active_export.as_ref().map(|j| &j.last_progress));
+        if let Some(exp_act) = show_export_modal(
+            ctx,
+            &palette,
+            &mut self.project,
+            &mut self.show_export_modal,
+            &mut self.export_state,
+            caps,
+            live_prog,
+        ) {
+            match exp_act {
+                ExportModalAction::StartRender => {
+                    if let Some(eng) = &mut self.session {
+                        let custom_ff = self.export_state.custom_ffmpeg_path.clone();
+                        match eng.start_real_export(&self.project, custom_ff) {
+                            Ok(()) => {
+                                self.status_notice = Some("Video export started".into());
+                                ctx.request_repaint();
+                            }
+                            Err(e) => {
+                                self.status_notice = Some(format!("Export failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                ExportModalAction::CancelRender => {
+                    if let Some(eng) = &mut self.session {
+                        eng.cancel_export();
+                    }
+                }
+                ExportModalAction::ReprobeEncoders(custom_path) => {
+                    if let Some(eng) = &mut self.session {
+                        eng.reprobe_encoders(custom_path.as_deref());
+                        self.export_state.invalidate_cache();
+                        self.status_notice = Some(format!(
+                            "Probed FFmpeg: {}",
+                            eng.capabilities.ffmpeg_path
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 7. Import MUB Session Modal
+        if let Some(mub_act) = show_mub_import_modal(
+            ctx,
+            &palette,
+            &mut self.show_mub_modal,
+            &mut self.mub_modal_state,
+        ) {
+            match mub_act {
+                MubImportAction::Rescan => {
+                    self.rescan_mub_sessions();
+                }
+                MubImportAction::ImportSession(session) => {
+                    self.import_mub_session(session);
+                }
+                MubImportAction::BrowseZipFile => {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .set_title("Open Flashback Replay (.zip)")
+                        .add_filter("Flashback Replay (.zip)", &["zip"])
+                        .pick_files()
+                    {
+                        self.show_mub_modal = false;
+                        self.open_clip_paths(&files);
+                    }
+                }
+                MubImportAction::BrowseSessionDir => {
+                    if let Some(dir) = rfd::FileDialog::new()
+                        .set_title("Open Flashback Session Folder")
+                        .pick_folder()
+                    {
+                        self.show_mub_modal = false;
+                        self.open_session_dir(&dir);
+                    }
+                }
+            }
+        }
+
+        // 8. Automated Screenshot Capture Lifecycle
+        self.process_screenshot_lifecycle(ctx);
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = parse_cli_args();
+    let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
+    if cfg!(target_os = "windows")
+        && std::env::var_os("WGPU_BACKEND").is_none()
+        && let egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup
+    {
+        setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(Vec2::new(1600.0, 960.0))
+            .with_min_inner_size(Vec2::new(1180.0, 720.0))
+            .with_title("Stage v1.0 — Native Flashback Timelapse Studio")
+            .with_icon(theme::build_window_icon()),
+        wgpu_options,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Stage",
+        options,
+        Box::new(move |cc| Ok(Box::new(StageApp::new(cc, cli)))),
+    )
+}

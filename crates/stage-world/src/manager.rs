@@ -1,0 +1,563 @@
+//! Background Rayon `WorldMeshManager` prioritizing chunks nearest camera,
+//! emitting `ChunkMeshUpload` batches for `stage-render`, and tracking live `WorldStats`.
+
+use std::sync::Arc;
+
+use glam::Vec3;
+use hashbrown::{HashMap, HashSet};
+use parking_lot::Mutex;
+use rayon::prelude::*;
+use stage_assets::BlockRegistryVisuals;
+use stage_replay::{BlockUpdate, DecodedChunk, ReplayFrameDelta};
+use stage_types::{RenderTelemetry, WorldRenderSettings};
+
+use crate::lod::mesh_chunk_lod;
+use crate::mesher::{ChunkMeshUpload, MeshKind, mesh_chunk_full};
+use crate::store::{ChunkNeighborhood, WorldStore};
+
+/// Batch of GPU mesh uploads and removals emitted each frame by [`WorldMeshManager`].
+#[derive(Debug, Clone, Default)]
+pub struct WorldMeshUpdates {
+    pub uploads: Vec<ChunkMeshUpload>,
+    pub removals: Vec<(i32, i32, MeshKind)>,
+}
+
+impl WorldMeshUpdates {
+    pub fn is_empty(&self) -> bool {
+        self.uploads.is_empty() && self.removals.is_empty()
+    }
+}
+
+/// Live streaming & memory telemetry reported by [`WorldMeshManager`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorldStats {
+    pub loaded_chunks: usize,
+    pub full_meshes: usize,
+    pub lod_meshes: usize,
+    pub pending_jobs: usize,
+    pub in_flight_jobs: usize,
+    pub ram_used_bytes: usize,
+    pub vram_estimated_bytes: usize,
+    pub total_vertices: usize,
+    pub total_indices: usize,
+}
+
+impl WorldStats {
+    pub fn ram_used_mb(&self) -> u32 {
+        (self.ram_used_bytes / (1024 * 1024)) as u32
+    }
+
+    pub fn vram_used_mb(&self) -> u32 {
+        (self.vram_estimated_bytes / (1024 * 1024)) as u32
+    }
+
+    /// Populates a [`RenderTelemetry`] snapshot for the Stage studio HUD.
+    pub fn into_telemetry(
+        &self,
+        fps: f32,
+        frame_time_ms: f32,
+        settings: &WorldRenderSettings,
+    ) -> RenderTelemetry {
+        RenderTelemetry {
+            fps,
+            frame_time_ms,
+            chunks_full: self.full_meshes as u32,
+            chunks_lod: self.lod_meshes as u32,
+            vram_used_mb: self.vram_used_mb(),
+            vram_budget_mb: settings.vram_budget_mb,
+            ram_used_mb: self.ram_used_mb(),
+            ram_budget_mb: settings.ram_budget_mb,
+            active_workers: rayon::current_num_threads() as u32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UploadedMeshRecord {
+    kind: MeshKind,
+    revision: u64,
+    vram_bytes: usize,
+    vertices: usize,
+    indices: usize,
+}
+
+struct CompletedMeshJob {
+    cx: i32,
+    cz: i32,
+    revision: u64,
+    upload: ChunkMeshUpload,
+}
+
+struct ScheduledJob {
+    cx: i32,
+    cz: i32,
+    revision: u64,
+    kind: MeshKind,
+    hood: ChunkNeighborhood,
+}
+
+/// Manages chunk storage, camera-prioritized Rayon background meshing, automatic far LODs,
+/// RAM LRU eviction, and GPU upload batch generation.
+pub struct WorldMeshManager {
+    store: WorldStore,
+    registry: Arc<BlockRegistryVisuals>,
+    settings: WorldRenderSettings,
+    uploaded: HashMap<(i32, i32), UploadedMeshRecord>,
+    in_flight: Arc<Mutex<HashSet<(i32, i32)>>>,
+    completed: Arc<Mutex<Vec<CompletedMeshJob>>>,
+    pending_removals: Vec<(i32, i32, MeshKind)>,
+    last_pending_count: usize,
+    /// Cached camera chunk from the last full scan for O(1) steady-state polling.
+    last_cam_chunk: Option<(i32, i32)>,
+    /// True when settings, registry, or chunk set changed and requires a full tier scan.
+    needs_full_scan: bool,
+    /// Diagnostic counters for steady-state O(1) fast-path vs full coordinate scans.
+    full_scan_count: u64,
+    fast_path_count: u64,
+}
+
+impl WorldMeshManager {
+    pub fn new(registry: Arc<BlockRegistryVisuals>, settings: WorldRenderSettings) -> Self {
+        let store = WorldStore::new(settings.keep_unloaded_chunks, settings.ram_budget_mb);
+        Self {
+            store,
+            registry,
+            settings,
+            uploaded: HashMap::new(),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            completed: Arc::new(Mutex::new(Vec::new())),
+            pending_removals: Vec::new(),
+            last_pending_count: 0,
+            last_cam_chunk: None,
+            needs_full_scan: true,
+            full_scan_count: 0,
+            fast_path_count: 0,
+        }
+    }
+
+    /// Number of full chunk-table scans performed by `plan_jobs`.
+    pub fn full_scan_count(&self) -> u64 {
+        self.full_scan_count
+    }
+
+    /// Number of O(1)/O(dirty) fast-path polls that skipped scanning all chunks.
+    pub fn fast_path_count(&self) -> u64 {
+        self.fast_path_count
+    }
+
+    pub fn store(&self) -> &WorldStore {
+        &self.store
+    }
+
+    pub fn store_mut(&mut self) -> &mut WorldStore {
+        &mut self.store
+    }
+
+    pub fn settings(&self) -> &WorldRenderSettings {
+        &self.settings
+    }
+
+    /// Updates streaming/LOD/budget settings dynamically (e.g. from Stage's World Inspector).
+    pub fn update_settings(&mut self, settings: WorldRenderSettings) {
+        self.store.keep_unloaded_chunks = settings.keep_unloaded_chunks;
+        self.store.set_ram_budget_mb(settings.ram_budget_mb);
+        self.settings = settings;
+        self.needs_full_scan = true;
+    }
+
+    /// Replaces the active block visual registry (e.g. after resource pack reload) and marks
+    /// all loaded chunks dirty for background remeshing.
+    pub fn set_registry(&mut self, registry: Arc<BlockRegistryVisuals>) {
+        self.registry = registry;
+        self.store.mark_all_dirty();
+        self.uploaded.clear();
+        self.needs_full_scan = true;
+    }
+
+    /// Inserts a decoded chunk directly into the underlying [`WorldStore`].
+    /// Returns `true` if the chunk was new or its content changed, `false` if deduplicated.
+    pub fn insert_chunk(&mut self, chunk: DecodedChunk) -> bool {
+        let changed = self.store.insert_chunk(chunk);
+        if changed {
+            self.needs_full_scan = true;
+        }
+        changed
+    }
+
+    /// Applies live block updates directly to the underlying [`WorldStore`].
+    pub fn apply_block_updates(&mut self, updates: &[BlockUpdate]) -> usize {
+        self.store.apply_block_updates(updates)
+    }
+
+    /// Applies a [`ReplayFrameDelta`] from `stage-replay`.
+    pub fn apply_frame_delta(&mut self, delta: &ReplayFrameDelta) {
+        let had_dirty = self.store.dirty_count();
+        self.store.apply_frame_delta(delta);
+        if delta.full_reset || !delta.unloaded_chunks.is_empty() || self.store.dirty_count() != had_dirty {
+            self.needs_full_scan = true;
+        }
+    }
+
+    /// Clears all chunks and queues GPU removals for every currently uploaded mesh.
+    pub fn clear(&mut self) {
+        for (&(cx, cz), rec) in &self.uploaded {
+            self.pending_removals.push((cx, cz, rec.kind));
+        }
+        self.uploaded.clear();
+        self.store.clear();
+        self.store.take_evicted_chunks();
+        self.completed.lock().clear();
+        self.last_cam_chunk = None;
+        self.last_pending_count = 0;
+        self.needs_full_scan = true;
+    }
+
+    /// Non-blocking per-frame pump:
+    /// 1. Collects finished background Rayon meshes.
+    /// 2. Enforces RAM LRU eviction (protecting chunks near camera).
+    /// 3. Emits removals for out-of-range or evicted chunks.
+    /// 4. Dispatches up to `max_dispatch` nearest dirty/upgraded chunks onto Rayon workers.
+    pub fn schedule_and_poll(
+        &mut self,
+        camera_pos: Vec3,
+        max_dispatch: usize,
+    ) -> WorldMeshUpdates {
+        let mut updates = WorldMeshUpdates::default();
+
+        // 1. Drain completed background jobs
+        self.drain_completed(&mut updates);
+
+        // 2. Enforce RAM budget + drain evictions
+        let cam_cx = (camera_pos.x / 16.0).floor() as i32;
+        let cam_cz = (camera_pos.z / 16.0).floor() as i32;
+        let protected = (self.settings.near_detail_chunks as i32).max(2);
+        self.store.evict_lru_to_budget((cam_cx, cam_cz), protected);
+        self.drain_evictions(&mut updates);
+
+        // 3. Plan jobs sorted nearest camera first
+        let jobs = self.plan_jobs(camera_pos, max_dispatch, &mut updates);
+
+        // 4. Spawn Rayon background batch if any jobs were scheduled
+        if !jobs.is_empty() {
+            let registry = Arc::clone(&self.registry);
+            let completed = Arc::clone(&self.completed);
+            let in_flight = Arc::clone(&self.in_flight);
+
+            {
+                let mut guard = in_flight.lock();
+                for j in &jobs {
+                    guard.insert((j.cx, j.cz));
+                }
+            }
+
+            rayon::spawn(move || {
+                let results: Vec<CompletedMeshJob> = jobs
+                    .into_par_iter()
+                    .map(|job| {
+                        let upload = execute_mesh_job(&job.hood, &registry, job.kind);
+                        CompletedMeshJob {
+                            cx: job.cx,
+                            cz: job.cz,
+                            revision: job.revision,
+                            upload,
+                        }
+                    })
+                    .collect();
+
+                let mut fl = in_flight.lock();
+                for r in &results {
+                    fl.remove(&(r.cx, r.cz));
+                }
+                drop(fl);
+
+                completed.lock().extend(results);
+            });
+        }
+
+        updates
+    }
+
+    /// Synchronously meshes all pending chunks using Rayon's parallel iterator and returns
+    /// every resulting upload/removal immediately (used for deterministic video export & tests).
+    pub fn flush_sync(&mut self, camera_pos: Vec3) -> WorldMeshUpdates {
+        let mut updates = WorldMeshUpdates::default();
+        self.drain_completed(&mut updates);
+
+        let cam_cx = (camera_pos.x / 16.0).floor() as i32;
+        let cam_cz = (camera_pos.z / 16.0).floor() as i32;
+        let protected = (self.settings.near_detail_chunks as i32).max(2);
+        self.store.evict_lru_to_budget((cam_cx, cam_cz), protected);
+        self.drain_evictions(&mut updates);
+
+        let jobs = self.plan_jobs(camera_pos, usize::MAX, &mut updates);
+        if !jobs.is_empty() {
+            let registry = Arc::clone(&self.registry);
+            let results: Vec<CompletedMeshJob> = jobs
+                .into_par_iter()
+                .map(|job| {
+                    let upload = execute_mesh_job(&job.hood, &registry, job.kind);
+                    CompletedMeshJob {
+                        cx: job.cx,
+                        cz: job.cz,
+                        revision: job.revision,
+                        upload,
+                    }
+                })
+                .collect();
+
+            for job in results {
+                self.integrate_completed(job, &mut updates);
+            }
+        }
+        self.last_pending_count = 0;
+        updates
+    }
+
+    /// Computes live world streaming, mesh count, and RAM/VRAM estimates.
+    pub fn stats(&self) -> WorldStats {
+        let mut full_meshes = 0usize;
+        let mut lod_meshes = 0usize;
+        let mut vram_estimated_bytes = 0usize;
+        let mut total_vertices = 0usize;
+        let mut total_indices = 0usize;
+
+        for rec in self.uploaded.values() {
+            match rec.kind {
+                MeshKind::Full => full_meshes += 1,
+                MeshKind::Lod(_) => lod_meshes += 1,
+            }
+            vram_estimated_bytes += rec.vram_bytes;
+            total_vertices += rec.vertices;
+            total_indices += rec.indices;
+        }
+
+        WorldStats {
+            loaded_chunks: self.store.chunk_count(),
+            full_meshes,
+            lod_meshes,
+            pending_jobs: self.last_pending_count,
+            in_flight_jobs: self.in_flight.lock().len(),
+            ram_used_bytes: self.store.total_ram_bytes(),
+            vram_estimated_bytes,
+            total_vertices,
+            total_indices,
+        }
+    }
+
+    /// Determines the desired mesh tier for chunk `(cx, cz)` relative to `camera_chunk`.
+    pub fn desired_mesh_kind(
+        &self,
+        cx: i32,
+        cz: i32,
+        camera_chunk: (i32, i32),
+    ) -> Option<MeshKind> {
+        let dx = (cx - camera_chunk.0).unsigned_abs();
+        let dz = (cz - camera_chunk.1).unsigned_abs();
+        let dist = dx.max(dz);
+
+        let max_dist = self.settings.render_distance_chunks.max(1);
+        if dist > max_dist {
+            return None;
+        }
+
+        let near = self.settings.near_detail_chunks.max(1).min(max_dist);
+        if dist <= near {
+            return Some(MeshKind::Full);
+        }
+
+        if !self.settings.distant_horizons_lods {
+            return None;
+        }
+
+        // Quality bias (`1..=4`, default 3) scales the 2x / 4x transition rings smoothly.
+        let q = (self.settings.lod_quality.clamp(1, 4)) as u32;
+        let ring2 = near.saturating_mul(1 + q.min(2));
+        let ring4 = ring2.saturating_mul(2);
+
+        if dist <= ring2 {
+            Some(MeshKind::Lod(2))
+        } else if dist <= ring4 {
+            Some(MeshKind::Lod(4))
+        } else {
+            Some(MeshKind::Lod(8))
+        }
+    }
+
+    fn drain_completed(&mut self, updates: &mut WorldMeshUpdates) {
+        let finished: Vec<CompletedMeshJob> = {
+            let mut guard = self.completed.lock();
+            std::mem::take(&mut *guard)
+        };
+        for job in finished {
+            self.integrate_completed(job, updates);
+        }
+    }
+
+    fn integrate_completed(&mut self, job: CompletedMeshJob, updates: &mut WorldMeshUpdates) {
+        let key = (job.cx, job.cz);
+        // Ignore stale job if chunk was evicted while in flight
+        if !self.store.contains_chunk(job.cx, job.cz) {
+            return;
+        }
+
+        if let Some(prev) = self.uploaded.get(&key)
+            && prev.kind != job.upload.kind
+        {
+            updates.removals.push((job.cx, job.cz, prev.kind));
+        }
+
+        let rec = UploadedMeshRecord {
+            kind: job.upload.kind,
+            revision: job.revision,
+            vram_bytes: job.upload.estimated_gpu_bytes(),
+            vertices: job.upload.total_vertices(),
+            indices: job.upload.total_indices(),
+        };
+        self.uploaded.insert(key, rec);
+        updates.uploads.push(job.upload);
+    }
+
+    fn drain_evictions(&mut self, updates: &mut WorldMeshUpdates) {
+        if !self.pending_removals.is_empty() {
+            updates.removals.append(&mut self.pending_removals);
+        }
+        for (cx, cz) in self.store.take_evicted_chunks() {
+            // Only remove from GPU if the chunk is truly absent (not immediately reloaded in the same delta).
+            if !self.store.contains_chunk(cx, cz)
+                && let Some(prev) = self.uploaded.remove(&(cx, cz))
+            {
+                updates.removals.push((cx, cz, prev.kind));
+            }
+        }
+    }
+
+    fn plan_jobs(
+        &mut self,
+        camera_pos: Vec3,
+        max_dispatch: usize,
+        updates: &mut WorldMeshUpdates,
+    ) -> Vec<ScheduledJob> {
+        let cam_cx = (camera_pos.x / 16.0).floor() as i32;
+        let cam_cz = (camera_pos.z / 16.0).floor() as i32;
+        let cam_chunk = (cam_cx, cam_cz);
+
+        let cam_moved = self.last_cam_chunk != Some(cam_chunk);
+        let dirty_count = self.store.dirty_count();
+
+        // O(1) steady-state fast path: when camera hasn't crossed a chunk boundary,
+        // no settings/topology changes occurred, no pending/dirty chunks exist, and no
+        // jobs are in flight, skip scanning all 4,500+ chunks completely!
+        if !cam_moved
+            && !self.needs_full_scan
+            && self.last_pending_count == 0
+            && dirty_count == 0
+            && self.in_flight.lock().is_empty()
+        {
+            self.fast_path_count += 1;
+            return Vec::new();
+        }
+
+        // CRITICAL: Do NOT drain all dirty flags upfront! Retain undispatched dirty flags in
+        // `WorldStore` and only clear a chunk's dirty flag when it is actually dispatched to Rayon
+        // (or removed for being out of render distance).
+        let in_flight_guard = self.in_flight.lock();
+        let in_flight_empty = in_flight_guard.is_empty();
+
+        // O(dirty) incremental fast path when camera is stationary and only specific chunks
+        // became dirty (e.g. live block edits during steady playback).
+        let doing_full_scan = cam_moved || self.needs_full_scan || self.last_pending_count > 0;
+        let coords = if doing_full_scan {
+            self.full_scan_count += 1;
+            self.store.chunk_coords()
+        } else {
+            self.fast_path_count += 1;
+            self.store.dirty_coords()
+        };
+
+        let mut candidates: Vec<(i32, i32, MeshKind, u64, i64, u8)> = Vec::new();
+        let mut out_of_range: Vec<(i32, i32)> = Vec::new();
+
+        for (cx, cz) in coords {
+            let key = (cx, cz);
+            let desired = self.desired_mesh_kind(cx, cz, cam_chunk);
+            let Some(kind) = desired else {
+                // Out of render distance: release GPU mesh if uploaded
+                out_of_range.push(key);
+                if let Some(prev) = self.uploaded.remove(&key) {
+                    updates.removals.push((cx, cz, prev.kind));
+                }
+                continue;
+            };
+
+            if in_flight_guard.contains(&key) {
+                continue;
+            }
+
+            let Some(col) = self.store.get_chunk(cx, cz) else {
+                continue;
+            };
+
+            let is_dirty = self.store.is_dirty(cx, cz);
+            let needs_mesh = match self.uploaded.get(&key) {
+                None => true,
+                Some(rec) => rec.kind != kind || rec.revision != col.revision || is_dirty,
+            };
+
+            if needs_mesh {
+                let dx = (cx - cam_cx) as i64;
+                let dz = (cz - cam_cz) as i64;
+                let dist_sq = dx * dx + dz * dz;
+                let tier_prio = match kind {
+                    MeshKind::Full => 0u8,
+                    MeshKind::Lod(2) => 1u8,
+                    MeshKind::Lod(4) => 2u8,
+                    MeshKind::Lod(_) => 3u8,
+                };
+                candidates.push((cx, cz, kind, col.revision, dist_sq, tier_prio));
+            }
+        }
+        drop(in_flight_guard);
+
+        for (cx, cz) in out_of_range {
+            self.store.clear_dirty(cx, cz);
+        }
+
+        // Sort nearest camera first (prioritizing Full meshes near camera)
+        candidates.sort_by(|a, b| a.5.cmp(&b.5).then_with(|| a.4.cmp(&b.4)));
+
+        let total_candidates = candidates.len();
+        let dispatch_count = total_candidates.min(max_dispatch);
+        self.last_pending_count = total_candidates.saturating_sub(dispatch_count);
+        self.last_cam_chunk = Some(cam_chunk);
+        if doing_full_scan && self.last_pending_count == 0 && in_flight_empty {
+            self.needs_full_scan = false;
+        }
+
+        let mut jobs = Vec::with_capacity(dispatch_count);
+        for (cx, cz, kind, revision, _, _) in candidates.into_iter().take(dispatch_count) {
+            if let Some(hood) = self.store.neighborhood(cx, cz) {
+                self.store.clear_dirty(cx, cz);
+                self.store.touch_chunk(cx, cz);
+                jobs.push(ScheduledJob {
+                    cx,
+                    cz,
+                    revision,
+                    kind,
+                    hood,
+                });
+            }
+        }
+        jobs
+    }
+}
+
+fn execute_mesh_job(
+    hood: &ChunkNeighborhood,
+    registry: &BlockRegistryVisuals,
+    kind: MeshKind,
+) -> ChunkMeshUpload {
+    match kind {
+        MeshKind::Full => mesh_chunk_full(hood, registry),
+        MeshKind::Lod(step) => mesh_chunk_lod(hood, registry, step),
+    }
+}
