@@ -1,0 +1,33 @@
+# Stage
+
+Stage turns Minecraft Flashback recordings into cinematic timelapses. It stitches replay clips, renders them with Minecraft assets, and lets you edit cameras, playback speed, and lighting before exporting a video.
+
+## Run Stage
+
+Download and extract your platform's ZIP from [GitHub Releases](https://github.com/GermanCGArtist/Stage/releases). Run `stage.exe` on Windows, open `Stage.app` on macOS, or run `./stage` on Linux. The macOS application is ad-hoc signed and may require approval in System Settings on first launch.
+
+Install the corresponding Minecraft client version through your launcher to give Stage access to vanilla textures. FFmpeg is needed for video export. The demo can run without either.
+
+## Edit a timelapse
+
+1. Click **New** and browse for a Flashback replay ZIP or a folder of clips. Use **Ctrl+S** (Command+S on macOS) to save the resulting `.stage.json` project. Keep the replay files available at their original paths.
+2. Scrub or drag the timeline ruler. Use **Space** to play or pause and the transport buttons to step by one frame. Zoom around the playhead with **+** and **−**, then use **Pan** to move through the timeline.
+3. Position the viewport and click **+ Camera**. Stage captures the current pose as the camera's first keyframe. Scrub to a different time, position the viewport again, and press **K** or **Capture Key**.
+4. Click a camera lane to preview that camera. Drag its diamonds to change keyframe times. Select a keyframe to edit its transform, lens, or easing in the inspector.
+5. To switch cameras in the exported video, select the camera, move the playhead, and use **Set Cut** or **C**. Drag the boundary between two shots to retime it. Click **Director** to preview the sequence that will export. Use **Undo** and **Redo** to revert timeline edits.
+
+Middle-drag orbits the viewport, Shift + middle-drag pans, and the wheel zooms. Shift + backtick starts free navigation. Move with WASD + Q/E, press Enter to keep the view, or Escape to restore it. Numpad 0 switches between viewport navigation and the director camera.
+
+## Update Stage
+
+Stage checks GitHub Releases on startup. Open **Updates** to check again or install an available build. The updater verifies the download against GitHub's SHA-256 digest and replaces the running executable for the next launch. Save your project and restart Stage after installation.
+
+## Build from source
+
+Install stable Rust, then run:
+
+```sh
+cargo build --locked --release -p stage-gui
+```
+
+The binary is in `target/release/`. On Linux, install the desktop build dependencies used by [the release workflow](.github/workflows/release.yml).

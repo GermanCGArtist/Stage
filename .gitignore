@@ -1,4 +1,5 @@
 /target
+/dist/
 /logs/
 *.log
 captures/

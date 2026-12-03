@@ -1,0 +1,88 @@
+name: Stage release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            platform: windows
+            arch: x86_64
+            binary: stage.exe
+          - runner: ubuntu-22.04
+            platform: linux
+            arch: x86_64
+            binary: stage
+          - runner: macos-15-intel
+            platform: macos
+            arch: x86_64
+            binary: stage
+          - runner: macos-15
+            platform: macos
+            arch: aarch64
+            binary: stage
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libxi-dev libxrandr-dev libwayland-dev libxkbcommon-dev
+      - name: Verify the release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          version="$(python -c 'import re; from pathlib import Path; print(re.search(r"(?m)^version = \"([^\"]+)\"", Path("Cargo.toml").read_text())[1])')"
+          test "$GITHUB_REF_NAME" = "v$version"
+          printf 'STAGE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+      - name: Build Stage
+        run: cargo +stable build --locked --release -p stage-gui
+      - name: Smoke-test and package the native binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/release/${{ matrix.binary }}"
+          test "$("$binary" --version)" = "Stage $STAGE_VERSION"
+          python scripts/package_release.py --binary "$binary" --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" --version "$STAGE_VERSION" --output dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Stage-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the four platform archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archives=(dist/Stage-*.zip)
+          test "${#archives[@]}" -eq 4
+          gh release create "$GITHUB_REF_NAME" "${archives[@]}" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest --generate-notes \
+            --title "Stage ${GITHUB_REF_NAME#v}"
