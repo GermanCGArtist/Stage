@@ -7,6 +7,8 @@ mod mub_import_modal;
 mod session;
 mod theme;
 mod timeline;
+mod timeline_history;
+mod updates;
 mod viewport;
 
 use std::path::{Path, PathBuf};
@@ -15,13 +17,12 @@ use std::time::Instant;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke, Vec2};
 use export_modal::{ExportModalAction, ExportModalState, show_export_modal};
 use inspector::{InspectorAction, InspectorTab, show_inspector};
-use left_rail::{LeftRailAction, LeftTab, make_demo_extra_clip, show_left_rail};
+use left_rail::{LeftRailAction, LeftTab, show_left_rail};
 use mub_import_modal::{MubImportAction, MubImportModalState, show_mub_import_modal};
 use session::SessionEngine;
 use stage_encode::ExportStatus;
 use stage_types::{
-    CameraCut, CameraKeyframe, ClipSourceKind, EasingKind, FlashbackClipRef, MubSessionSummary,
-    ResourcePackEntry, StageProject, evaluate_camera_track,
+    ClipSourceKind, FlashbackClipRef, MubSessionSummary, ResourcePackEntry, StageProject,
 };
 use theme::{ButtonTone, Palette, ThemePreset};
 use timeline::{TimelineAction, TimelineUiState, show_timeline_dock};
@@ -145,6 +146,7 @@ struct StageApp {
     // Sub-view state
     viewport: ViewportState,
     timeline: TimelineUiState,
+    updater: updates::Updater,
     show_export_modal: bool,
     export_state: ExportModalState,
     show_mub_modal: bool,
@@ -191,6 +193,7 @@ impl StageApp {
             player_jump_idx: 0,
             viewport: ViewportState::default(),
             timeline: TimelineUiState::default(),
+            updater: updates::Updater::default(),
             show_export_modal: cli.open_export_modal,
             export_state,
             show_mub_modal: cli.open_mub_modal,
@@ -202,6 +205,7 @@ impl StageApp {
             screenshot_saved: false,
         };
 
+        app.timeline.history.reset(&app.project);
         app.rescan_mub_sessions();
 
         if let Some(proj_path) = cli.open_project {
@@ -226,17 +230,8 @@ impl StageApp {
     fn load_stage_project_file(&mut self, path: &Path) {
         match StageProject::load_from_file(path) {
             Ok(loaded) => {
-                self.project = loaded;
-                self.project_file_path = Some(path.to_path_buf());
-                self.selected_clip_idx = 0;
-                self.selected_camera_idx = 0;
-                self.selected_keyframe_idx = 0;
-                if self.activate_loaded_project().is_ok() {
-                    let fname = path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.display().to_string());
-                    self.status_notice = Some(format!("Opened {fname}"));
+                if self.switch_project(loaded, Some(path.to_path_buf()), false) {
+                    self.status_notice = Some(format!("Opened {}", path.file_name().unwrap_or_default().to_string_lossy()));
                 }
             }
             Err(e) => {
@@ -315,9 +310,30 @@ impl StageApp {
         }
     }
 
-    fn activate_loaded_project(&mut self) -> Result<(), String> {
+    fn switch_project(
+        &mut self,
+        project: StageProject,
+        save_path: Option<PathBuf>,
+        initialize_cameras: bool,
+    ) -> bool {
+        let previous = std::mem::replace(&mut self.project, project);
+        if self.activate_loaded_project(initialize_cameras).is_err() {
+            self.project = previous;
+            return false;
+        }
+        self.project_file_path = save_path;
+        self.selected_clip_idx = 0;
+        self.selected_camera_idx = 0;
+        self.selected_keyframe_idx = 0;
+        self.playing = false;
+        self.timeline = TimelineUiState::default();
+        self.timeline.history.reset(&self.project);
+        true
+    }
+
+    fn activate_loaded_project(&mut self, initialize_cameras: bool) -> Result<(), String> {
         if let Some(eng) = &mut self.session {
-            match eng.load_project_clips(&mut self.project) {
+            match eng.load_project_clips(&mut self.project, initialize_cameras) {
                 Ok(msg) => {
                     let anchor = eng.world_spawn_or_center();
                     self.viewport.focus_world_anchor(anchor, &self.project);
@@ -379,7 +395,7 @@ impl StageApp {
             clips.push(FlashbackClipRef {
                 id: format!("clip_{:02}", i + 1),
                 name,
-                path: path.display().to_string(),
+                path: std::path::absolute(path).unwrap_or_else(|_| path.clone()).display().to_string(),
                 mc_version: "26.3".into(),
                 data_version: 5023,
                 bot_name: "Replay".into(),
@@ -397,16 +413,13 @@ impl StageApp {
             return;
         }
         let proj_name = clips[0].name.clone();
-        self.project = StageProject::from_real_clips(
+        let project = StageProject::from_real_clips(
             proj_name,
             "26.3".into(),
             clips,
             glam::Vec3::new(0.0, 64.0, 0.0),
         );
-        self.selected_clip_idx = 0;
-        self.selected_camera_idx = 0;
-        self.selected_keyframe_idx = 0;
-        let _ = self.activate_loaded_project();
+        self.switch_project(project, None, true);
     }
 
     fn open_session_dir(&mut self, dir: &Path) {
@@ -463,16 +476,13 @@ impl StageApp {
         } else {
             session.project_name.clone()
         };
-        self.project = StageProject::from_real_clips(
+        let project = StageProject::from_real_clips(
             title,
             session.mc_version.clone(),
             clips,
             glam::Vec3::new(0.0, 64.0, 0.0),
         );
-        self.selected_clip_idx = 0;
-        self.selected_camera_idx = 0;
-        self.selected_keyframe_idx = 0;
-        if self.activate_loaded_project().is_ok() {
+        if self.switch_project(project, None, true) {
             self.show_mub_modal = false;
         }
     }
@@ -511,7 +521,7 @@ impl StageApp {
                     });
                     self.selected_clip_idx = idx;
                 }
-                let _ = self.activate_loaded_project();
+                let _ = self.activate_loaded_project(false);
             }
         }
     }
@@ -559,121 +569,116 @@ impl StageApp {
         }
     }
 
-    fn add_keyframe_at_playhead(&mut self) {
-        let t = self.project.timeline.playhead_secs;
-        let is_real = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.is_real_replay_loaded());
-        let fly_pose = if self.viewport.has_manual_view() {
-            Some(self.viewport.current_camera_pose(&self.project, is_real))
-        } else {
-            None
-        };
-        let Some(track) = self.project.camera_tracks.get_mut(self.selected_camera_idx) else {
-            return;
-        };
-        let eval = evaluate_camera_track(track, t);
-        let id = format!("kf_{}", track.keyframes.len() + 101);
-        let kf = if let Some(pose) = fly_pose {
-            CameraKeyframe {
-                id,
-                time_secs: t,
-                position: pose.position,
-                yaw_deg: pose.yaw_deg,
-                pitch_deg: pose.pitch_deg,
-                roll_deg: pose.roll_deg,
-                fov_deg: pose.fov_deg,
-                focal_length_mm: eval.map_or(35.0, |e| e.focal_length_mm),
-                focus_distance: eval.map_or(120.0, |e| e.focus_distance),
-                aperture_fstop: eval.map_or(2.8, |e| e.aperture_fstop),
-                easing: EasingKind::EaseInOut,
+    fn add_camera(&mut self) {
+        self.playing = false;
+        let pose = self.viewport.current_camera_pose(&self.project);
+        let index = self.project.create_camera(pose);
+        self.select_camera(index, 0, true);
+        self.timeline.reveal_camera = Some(index);
+        self.status_notice = Some(format!("Created {}", self.project.camera_tracks[index].name));
+    }
+
+    fn select_camera(&mut self, track: usize, key: usize, preview: bool) {
+        if let Some(camera) = self.project.camera_tracks.get(track) {
+            self.selected_camera_idx = track;
+            self.selected_keyframe_idx = key.min(camera.keyframes.len().saturating_sub(1));
+            if preview {
+                self.viewport.preview_camera(&camera.id);
             }
-        } else if let Some(ev) = eval {
-            CameraKeyframe {
-                id,
-                time_secs: t,
-                position: ev.position,
-                yaw_deg: ev.yaw_deg,
-                pitch_deg: ev.pitch_deg,
-                roll_deg: ev.roll_deg,
-                fov_deg: ev.fov_deg,
-                focal_length_mm: ev.focal_length_mm,
-                focus_distance: ev.focus_distance,
-                aperture_fstop: ev.aperture_fstop,
-                easing: EasingKind::EaseInOut,
-            }
-        } else {
-            CameraKeyframe {
-                id,
-                time_secs: t,
-                position: glam::Vec3::new(0.0, 120.0, 160.0),
-                yaw_deg: 0.0,
-                pitch_deg: -18.0,
-                roll_deg: 0.0,
-                fov_deg: 65.0,
-                focal_length_mm: 35.0,
-                focus_distance: 150.0,
-                aperture_fstop: 2.8,
-                easing: EasingKind::EaseInOut,
-            }
-        };
-        track.keyframes.push(kf);
-        track
-            .keyframes
-            .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
-        if let Some(pos) = track
-            .keyframes
-            .iter()
-            .position(|k| (k.time_secs - t).abs() < 1e-4)
-        {
-            self.selected_keyframe_idx = pos;
         }
-        let src = if fly_pose.is_some() { "FLY POSE" } else { "SPLINE" };
-        self.status_notice = Some(format!("Keyframed {src} @ {t:.2}s on {}", track.name));
+    }
+
+    fn add_keyframe_at_playhead(&mut self) {
+        self.playing = false;
+        let pose = self.viewport.current_camera_pose(&self.project);
+        if let Some(index) = self.project.capture_camera_key(self.selected_camera_idx, pose) {
+            self.selected_keyframe_idx = index;
+            self.timeline.reveal_camera = Some(self.selected_camera_idx);
+            self.status_notice = Some(format!(
+                "Captured keyframe at {:.2}s",
+                self.project.camera_tracks[self.selected_camera_idx].keyframes[index].time_secs
+            ));
+        } else {
+            self.status_notice = Some("Select an unlocked camera to capture a keyframe".into());
+        }
     }
 
     fn add_cut_at_playhead(&mut self) {
-        let t = self.project.timeline.playhead_secs;
-        let dur = self.project.timeline.target_duration_secs;
-        if t <= 0.5 || t >= dur - 0.5 {
-            self.status_notice = Some("Move playhead inside timeline to insert cut".into());
-            return;
+        self.playing = false;
+        if let Some(index) = self.project.assign_director_camera(self.selected_camera_idx) {
+            self.timeline.selected_cut = Some(index);
+            self.viewport.follow_director();
+            self.status_notice = Some("Assigned the selected camera at the playhead".into());
+        } else {
+            self.status_notice = Some("Choose a camera and move the playhead before the end".into());
         }
-        let next_cam = self
-            .project
-            .camera_tracks
-            .get((self.selected_camera_idx + 1) % self.project.camera_tracks.len().max(1))
-            .cloned();
+    }
 
-        if let Some(idx) = self
-            .project
-            .camera_cuts
-            .iter()
-            .position(|c| t > c.start_secs + 0.25 && t < c.end_secs - 0.25)
-        {
-            let old_end = self.project.camera_cuts[idx].end_secs;
-            self.project.camera_cuts[idx].end_secs = t;
-            let (track_id, track_lbl) = next_cam
-                .map(|c| (c.id, c.name))
-                .unwrap_or_else(|| ("cam_01".into(), "CAM-01".into()));
-            let new_cut = CameraCut {
-                id: format!("cut_{:02}", self.project.camera_cuts.len() + 1),
-                track_id,
-                start_secs: t,
-                end_secs: old_end,
-                label: format!("{track_lbl} CUT"),
-            };
-            self.project.camera_cuts.insert(idx + 1, new_cut);
-            self.status_notice = Some(format!("Inserted camera cut @ {t:.2}s"));
+    fn remove_camera(&mut self) {
+        if self.project.delete_camera(self.selected_camera_idx) {
+            self.select_camera(
+                self.selected_camera_idx.min(self.project.camera_tracks.len() - 1), 0, true,
+            );
+        } else {
+            self.status_notice = Some("Keep at least one camera and unlock it before deleting".into());
+        }
+    }
+
+    fn remove_camera_key(&mut self) {
+        if self.project.delete_camera_key(self.selected_camera_idx, self.selected_keyframe_idx) {
+            self.select_camera(self.selected_camera_idx, self.selected_keyframe_idx, true);
+        } else {
+            self.status_notice = Some("Keep at least one key per camera and unlock it before deleting".into());
+        }
+    }
+
+    fn update_replay_clips(&mut self) {
+        self.playing = false;
+        if !self.project.is_demo_project() {
+            let _ = self.activate_loaded_project(false);
+        }
+    }
+
+    fn restore_timeline_edit(&mut self, redo: bool) {
+        let changed = if redo {
+            self.timeline.history.redo(&mut self.project)
+        } else {
+            self.timeline.history.undo(&mut self.project)
+        };
+        if changed {
+            self.playing = false;
+            self.timeline.selected_cut = None;
+            self.select_camera(
+                self.selected_camera_idx.min(self.project.camera_tracks.len().saturating_sub(1)),
+                self.selected_keyframe_idx,
+                false,
+            );
+            self.viewport.follow_director();
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        self.playing = !self.playing;
+        if self.playing {
+            let time = self.project.timeline.playhead_secs;
+            if time >= self.project.timeline.target_duration_secs {
+                self.project.timeline.playhead_secs = 0.0;
+            }
+            self.viewport.follow_animation();
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() || self.viewport.walk_active() {
+        if ctx.wants_keyboard_input() || self.viewport.walk_active() || self.updater.open {
             return;
         }
         ctx.input(|i| {
+            if i.modifiers.command && i.key_pressed(egui::Key::Z)
+                && !self.show_export_modal && !self.show_mub_modal
+            {
+                self.restore_timeline_edit(i.modifiers.shift);
+                return;
+            }
             if i.modifiers.command && i.key_pressed(egui::Key::O) {
                 self.open_project_dialog();
                 return;
@@ -690,7 +695,7 @@ impl StageApp {
                 return;
             }
             if i.key_pressed(egui::Key::Space) {
-                self.playing = !self.playing;
+                self.toggle_play();
             }
             if i.key_pressed(egui::Key::K) {
                 self.add_keyframe_at_playhead();
@@ -707,6 +712,7 @@ impl StageApp {
     fn handle_panel_shortcuts(&mut self, ctx: &egui::Context) {
         if self.viewport.pointer_over_viewport
             || self.viewport.walk_active()
+            || self.updater.open
             || self.show_export_modal
             || self.show_mub_modal
             || ctx.wants_keyboard_input()
@@ -825,10 +831,13 @@ impl eframe::App for StageApp {
         let palette = Palette::for_preset(self.theme);
         theme::paint_dot_grid_backdrop(ctx, &palette);
 
+        if self.screenshot_path.is_none() {
+            self.updater.auto_check(ctx);
+        }
         self.handle_shortcuts(ctx);
 
         if self.playing {
-            let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05) as f64;
+            let dt = f64::from(ctx.input(|i| i.stable_dt).clamp(0.0, 0.25));
             let next = self.project.timeline.playhead_secs + dt;
             let dur = self.project.timeline.target_duration_secs.max(1.0);
             if next >= dur {
@@ -867,7 +876,7 @@ impl eframe::App for StageApp {
                     );
                     theme::term_badge_bordered(
                         ui,
-                        "v1.0",
+                        concat!("v", env!("CARGO_PKG_VERSION")),
                         palette.ink_muted,
                         palette.bg,
                         palette.border,
@@ -964,11 +973,29 @@ impl eframe::App for StageApp {
                         }
 
                         ui.add_space(4.0);
+                        let (update_label, update_tone) = if self.updater.available() {
+                            ("UPDATE", ButtonTone::Focus)
+                        } else {
+                            ("UPDATES", ButtonTone::Secondary)
+                        };
+                        if theme::term_button_compact(ui, &palette, update_label, update_tone)
+                            .on_hover_text("Check GitHub for a new version of Stage")
+                            .clicked()
+                        {
+                            self.updater.open = true;
+                        }
                         if theme::term_button_compact(ui, &palette, "SAVE", ButtonTone::Secondary)
                             .on_hover_text("Save Stage project (.stage.json) [Ctrl+S]")
                             .clicked()
                         {
                             self.save_project_dialog(false);
+                        }
+                        if theme::term_button_compact(ui, &palette, "NEW", ButtonTone::Focus)
+                            .on_hover_text("Start a new project from a Flashback replay")
+                            .clicked()
+                        {
+                            self.rescan_mub_sessions();
+                            self.show_mub_modal = true;
                         }
                         if theme::term_button_compact(ui, &palette, "OPEN", ButtonTone::Secondary)
                             .on_hover_text("Open Stage project (.stage.json) [Ctrl+O]")
@@ -982,7 +1009,9 @@ impl eframe::App for StageApp {
 
         // 2. Bottom NLE Timeline Dock
         egui::TopBottomPanel::bottom("stage_timeline_dock")
-            .exact_height(264.0)
+            .resizable(true)
+            .default_height(344.0)
+            .height_range(300.0..=540.0)
             .frame(
                 egui::Frame::new()
                     .fill(palette.panel)
@@ -1003,27 +1032,43 @@ impl eframe::App for StageApp {
                 );
                 for act in actions {
                     match act {
-                        TimelineAction::TogglePlay => self.playing = !self.playing,
-                        TimelineAction::JumpStart => self.project.timeline.playhead_secs = 0.0,
-                        TimelineAction::StepFrame(delta) => {
-                            let step = 1.0 / self.project.timeline.fps.max(1) as f64;
-                            let dur = self.project.timeline.target_duration_secs;
-                            self.project.timeline.playhead_secs =
-                                (self.project.timeline.playhead_secs + delta as f64 * step)
-                                    .clamp(0.0, dur);
+                        TimelineAction::TogglePlay => self.toggle_play(),
+                        TimelineAction::JumpStart => {
+                            self.playing = false;
+                            self.project.timeline.playhead_secs = 0.0;
                         }
+                        TimelineAction::JumpEnd => {
+                            self.playing = false;
+                            self.project.timeline.playhead_secs = self.project.timeline.target_duration_secs;
+                        }
+                        TimelineAction::StepFrame(delta) => {
+                            self.playing = false;
+                            let step = self.project.timeline.frame_duration();
+                            self.project.timeline.playhead_secs = self.project.timeline.snap_time(
+                                self.project.timeline.playhead_secs + f64::from(delta) * step,
+                            );
+                        }
+                        TimelineAction::Scrub => self.playing = false,
+                        TimelineAction::Undo => self.restore_timeline_edit(false),
+                        TimelineAction::Redo => self.restore_timeline_edit(true),
+                        TimelineAction::AddCamera => self.add_camera(),
                         TimelineAction::AddKeyframe => self.add_keyframe_at_playhead(),
+                        TimelineAction::DeleteKeyframe => self.remove_camera_key(),
+                        TimelineAction::DeleteCamera => self.remove_camera(),
+                        TimelineAction::FollowDirector => {
+                            self.playing = false;
+                            self.viewport.follow_director();
+                        }
                         TimelineAction::AddCut => self.add_cut_at_playhead(),
-                        TimelineAction::AddDemoClip => {
-                            if self.project.is_demo_project() {
-                                let next_num = self.project.clips.len() + 1;
-                                self.project.clips.push(make_demo_extra_clip(next_num));
-                                self.selected_clip_idx = self.project.clips.len() - 1;
-                                self.status_notice = Some(format!("Stitched clip_{next_num:02}"));
-                            } else {
-                                self.browse_add_clip_dialog();
+                        TimelineAction::DeleteCut => {
+                            if let Some(index) = self.timeline.selected_cut
+                                && self.project.delete_director_cut(index)
+                            {
+                                self.timeline.selected_cut = None;
+                                self.viewport.follow_director();
                             }
                         }
+                        TimelineAction::AddClip => self.browse_add_clip_dialog(),
                         TimelineAction::ImportMub => {
                             self.rescan_mub_sessions();
                             self.show_mub_modal = true;
@@ -1033,8 +1078,8 @@ impl eframe::App for StageApp {
                             self.left_tab = LeftTab::Clips;
                         }
                         TimelineAction::SelectCameraKeyframe(ti, ki) => {
-                            self.selected_camera_idx = ti;
-                            self.selected_keyframe_idx = ki;
+                            self.playing = false;
+                            self.select_camera(ti, ki, true);
                         }
                     }
                 }
@@ -1071,11 +1116,14 @@ impl eframe::App for StageApp {
                             LeftRailAction::AddResourcePackZip => {
                                 self.browse_add_resource_pack_dialog();
                             }
+                            LeftRailAction::AddCamera => self.add_camera(),
+                            LeftRailAction::ClipsChanged => self.update_replay_clips(),
                             LeftRailAction::AddCameraKeyframe => self.add_keyframe_at_playhead(),
                             LeftRailAction::SelectClip(i) => self.selected_clip_idx = i,
                             LeftRailAction::SelectCamera(i) => {
-                                self.selected_camera_idx = i;
-                                self.selected_keyframe_idx = 0;
+                                self.playing = false;
+                                self.select_camera(i, 0, true);
+                                self.timeline.reveal_camera = Some(i);
                             }
                             LeftRailAction::StatusNotice(msg) => self.status_notice = Some(msg),
                         }
@@ -1127,7 +1175,7 @@ impl eframe::App for StageApp {
                     self.session.as_mut(),
                     self.playing,
                     elapsed_secs,
-                    !self.show_export_modal && !self.show_mub_modal,
+                    !self.show_export_modal && !self.show_mub_modal && !self.updater.open,
                 );
             });
         self.handle_panel_shortcuts(ctx);
@@ -1222,12 +1270,26 @@ impl eframe::App for StageApp {
             }
         }
 
+        if self.session.as_ref().is_some_and(SessionEngine::is_streaming) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
+        if self.timeline.history.observe(&self.project, ctx.input(|i| i.pointer.primary_down())) {
+            ctx.request_repaint();
+        }
+        self.updater.show(ctx);
+
         // 8. Automated Screenshot Capture Lifecycle
         self.process_screenshot_lifecycle(ctx);
     }
 }
 
 fn main() -> eframe::Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
+        println!("Stage {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1248,7 +1310,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(Vec2::new(1600.0, 960.0))
             .with_min_inner_size(Vec2::new(1180.0, 720.0))
-            .with_title("Stage v1.0 — Native Flashback Timelapse Studio")
+            .with_title("Stage — Native Flashback Timelapse Studio")
             .with_icon(theme::build_window_icon()),
         wgpu_options,
         ..Default::default()

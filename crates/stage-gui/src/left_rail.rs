@@ -3,8 +3,8 @@
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use stage_types::{
-    CameraInterpolation, CameraKeyframe, CameraTrack, ClipSourceKind, EasingKind,
-    FlashbackClipRef, LookPresetKind, LookSettings, StageProject, format_bytes, format_replay_hms,
+
+    LookPresetKind, LookSettings, StageProject, format_bytes, format_replay_hms,
 };
 
 use crate::theme::{self, ButtonTone, Palette};
@@ -30,7 +30,9 @@ pub enum LeftRailAction {
     AddClip,
     ImportFromMub,
     AddResourcePackZip,
+    AddCamera,
     AddCameraKeyframe,
+    ClipsChanged,
     SelectClip(usize),
     SelectCamera(usize),
     StatusNotice(String),
@@ -110,6 +112,8 @@ fn ui_clips_tab(
 
     let mut swap_req: Option<(usize, usize)> = None;
     let total_clips = project.clips.len();
+    let mut enabled_count = project.clips.iter().filter(|clip| clip.enabled).count();
+    let mut clips_changed = false;
 
     for (idx, clip) in project.clips.iter_mut().enumerate() {
         let selected = *selected_clip_idx == idx;
@@ -167,7 +171,11 @@ fn ui_clips_tab(
                     let on_lbl = if clip.enabled { "ON" } else { "OFF" };
                     let on_tone = if clip.enabled { ButtonTone::Mr } else { ButtonTone::Subtle };
                     if theme::term_button_compact(ui, palette, on_lbl, on_tone).clicked() {
-                        clip.enabled = !clip.enabled;
+                        if !clip.enabled || enabled_count > 1 {
+                            clip.enabled = !clip.enabled;
+                            enabled_count = if clip.enabled { enabled_count + 1 } else { enabled_count - 1 };
+                            clips_changed = true;
+                        }
                     }
                     if idx + 1 < total_clips
                         && theme::term_button_compact(ui, palette, "v", ButtonTone::Subtle).clicked()
@@ -194,6 +202,7 @@ fn ui_clips_tab(
 
     if let Some((a, b)) = swap_req {
         project.clips.swap(a, b);
+        clips_changed = true;
         if *selected_clip_idx == a {
             *selected_clip_idx = b;
         } else if *selected_clip_idx == b {
@@ -216,12 +225,11 @@ fn ui_clips_tab(
                         .size(10.0)
                         .color(palette.ink_muted),
                 );
-                let max_in = clip.trim_out_ticks.saturating_sub(200);
-                ui.add(
-                    egui::DragValue::new(&mut clip.trim_in_ticks)
-                        .range(0..=max_in)
-                        .speed(200),
+                let max_in = clip.trim_out_ticks.saturating_sub(1);
+                let response = ui.add(
+                    egui::DragValue::new(&mut clip.trim_in_ticks).range(0..=max_in).speed(20),
                 );
+                clips_changed |= response.drag_stopped() || response.changed() && !response.dragged();
             });
             ui.horizontal(|ui| {
                 ui.label(
@@ -230,12 +238,11 @@ fn ui_clips_tab(
                         .size(10.0)
                         .color(palette.ink_muted),
                 );
-                let min_out = (clip.trim_in_ticks + 200).min(clip.total_ticks);
-                ui.add(
-                    egui::DragValue::new(&mut clip.trim_out_ticks)
-                        .range(min_out..=clip.total_ticks)
-                        .speed(200),
+                let min_out = clip.trim_in_ticks.saturating_add(1).min(clip.total_ticks);
+                let response = ui.add(
+                    egui::DragValue::new(&mut clip.trim_out_ticks).range(min_out..=clip.total_ticks).speed(20),
                 );
+                clips_changed |= response.drag_stopped() || response.changed() && !response.dragged();
             });
             ui.label(
                 RichText::new(format!(
@@ -248,6 +255,10 @@ fn ui_clips_tab(
             );
         });
     }
+    if clips_changed {
+        actions.push(LeftRailAction::ClipsChanged);
+    }
+
 }
 
 fn ui_cameras_tab(
@@ -261,31 +272,7 @@ fn ui_cameras_tab(
     ui.add_space(3.0);
     ui.horizontal(|ui| {
         if theme::term_button_compact(ui, palette, "+ ADD CAM", ButtonTone::Focus).clicked() {
-            let n = project.camera_tracks.len() + 1;
-            let t0 = project.timeline.playhead_secs;
-            project.camera_tracks.push(CameraTrack {
-                id: format!("cam_{n:02}"),
-                name: format!("CAM-{n:02} CUSTOM"),
-                color_slot: (n as u8) % 4,
-                visible: true,
-                locked: false,
-                interpolation: CameraInterpolation::CatmullRom,
-                keyframes: vec![CameraKeyframe {
-                    id: format!("kf_{n}01"),
-                    time_secs: t0,
-                    position: glam::Vec3::new(0.0, 120.0, 160.0),
-                    yaw_deg: 0.0,
-                    pitch_deg: -20.0,
-                    roll_deg: 0.0,
-                    fov_deg: 60.0,
-                    focal_length_mm: 35.0,
-                    focus_distance: 150.0,
-                    aperture_fstop: 2.8,
-                    easing: EasingKind::EaseInOut,
-                }],
-            });
-            *selected_camera_idx = project.camera_tracks.len() - 1;
-            actions.push(LeftRailAction::StatusNotice(format!("Added CAM-{n:02}")));
+            actions.push(LeftRailAction::AddCamera);
         }
         if theme::term_button_compact(ui, palette, "+ KEYFRAME (K)", ButtonTone::Player).clicked() {
             actions.push(LeftRailAction::AddCameraKeyframe);
@@ -604,24 +591,5 @@ fn ui_looks_tab(
             )));
         }
         ui.add_space(5.0);
-    }
-}
-
-pub fn make_demo_extra_clip(next_num: usize) -> FlashbackClipRef {
-    FlashbackClipRef {
-        id: format!("clip_{next_num:02}"),
-        name: format!("clip_{next_num:02}_landscape"),
-        path: format!("replays/citadel/clip_{next_num:02}_landscape.zip"),
-        mc_version: "1.21.4".into(),
-        data_version: 4189,
-        bot_name: format!("TerraBot-{next_num:02}"),
-        total_ticks: 24_000,
-        trim_in_ticks: 0,
-        trim_out_ticks: 24_000,
-        file_size_bytes: 94_200_000,
-        chunk_count: 164,
-        color_slot: (next_num as u8) % 4,
-        enabled: true,
-        source_kind: ClipSourceKind::Demo,
     }
 }

@@ -1,6 +1,6 @@
 //! Full NLE bottom dock: transport bar, editable Target Video Duration,
 //! mapped Replay Timecode/Tick readout, interactive time ruler + playhead, and 4 tracks:
-//! 1) FLASHBACK CLIPS  2) TIME REMAP  3) CAMERAS & CUTS  4) LOOK / SKY
+//! Replay clips, time remap, director shots, individual camera tracks, and sky cues.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke,
@@ -12,22 +12,41 @@ use stage_types::{
 };
 
 use crate::theme::{self, ButtonTone, Palette, with_alpha};
+use crate::timeline_history::TimelineHistory;
 
 pub struct TimelineUiState {
-    pub zoom: f32,
-    pub dragging_playhead: bool,
-    pub dragging_remap_idx: Option<usize>,
-    pub dragging_keyframe: Option<(usize, usize)>,
+    zoom: f32,
+    start_secs: f64,
+    dragging_remap_idx: Option<usize>,
+    dragging_keyframe: Option<(usize, String)>,
+    dragging_cut: Option<usize>,
+    pub selected_cut: Option<usize>,
+    pub reveal_camera: Option<usize>,
+    pub history: TimelineHistory,
 }
 
 impl Default for TimelineUiState {
     fn default() -> Self {
         Self {
             zoom: 1.0,
-            dragging_playhead: false,
+            start_secs: 0.0,
             dragging_remap_idx: None,
             dragging_keyframe: None,
+            dragging_cut: None,
+            selected_cut: None,
+            reveal_camera: None,
+            history: TimelineHistory::default(),
         }
+    }
+}
+
+impl TimelineUiState {
+    fn zoom_about(&mut self, zoom: f32, duration: f64, anchor: f64) {
+        let old_span = duration / f64::from(self.zoom);
+        let fraction = ((anchor - self.start_secs) / old_span).clamp(0.0, 1.0);
+        self.zoom = zoom.clamp(1.0, 32.0);
+        let span = duration / f64::from(self.zoom);
+        self.start_secs = (anchor - fraction * span).clamp(0.0, duration - span);
     }
 }
 
@@ -35,9 +54,18 @@ pub enum TimelineAction {
     TogglePlay,
     StepFrame(i32),
     JumpStart,
+    JumpEnd,
+    Scrub,
+    Undo,
+    Redo,
+    AddCamera,
     AddKeyframe,
+    DeleteKeyframe,
+    DeleteCamera,
+    FollowDirector,
     AddCut,
-    AddDemoClip,
+    DeleteCut,
+    AddClip,
     ImportMub,
     SelectClip(usize),
     SelectCameraKeyframe(usize, usize),
@@ -76,12 +104,19 @@ pub fn show_timeline_dock(
             actions.push(TimelineAction::StepFrame(-1));
         }
         let play_lbl = if playing { "PAUSE [Spc]" } else { "PLAY [Spc]" };
-        let play_tone = if playing { ButtonTone::Warn } else { ButtonTone::Focus };
+        let play_tone = if playing {
+            ButtonTone::Warn
+        } else {
+            ButtonTone::Focus
+        };
         if theme::term_button_compact(ui, palette, play_lbl, play_tone).clicked() {
             actions.push(TimelineAction::TogglePlay);
         }
         if theme::term_button_compact(ui, palette, ">", ButtonTone::Secondary).clicked() {
             actions.push(TimelineAction::StepFrame(1));
+        }
+        if theme::term_button_compact(ui, palette, ">>|", ButtonTone::Secondary).clicked() {
+            actions.push(TimelineAction::JumpEnd);
         }
         let loop_tone = if project.timeline.looping {
             ButtonTone::Mr
@@ -95,19 +130,25 @@ pub fn show_timeline_dock(
         ui.add_space(6.0);
 
         // Output Timecode readout
-        theme::term_box(ui, palette.bg, palette.border_hi, Margin::symmetric(6, 2), |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} / {}",
-                    format_timecode(playhead),
-                    format_timecode(duration)
-                ))
-                .monospace()
-                .size(11.5)
-                .strong()
-                .color(palette.ink),
-            );
-        });
+        theme::term_box(
+            ui,
+            palette.bg,
+            palette.border_hi,
+            Margin::symmetric(6, 2),
+            |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {}",
+                        format_timecode(playhead),
+                        format_timecode(duration)
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .strong()
+                    .color(palette.ink),
+                );
+            },
+        );
 
         // Editable Target Video Duration
         ui.label(
@@ -147,48 +188,105 @@ pub fn show_timeline_dock(
             palette.border_hi,
         );
 
-        // Right side: +KF, +CUT, Zoom controls
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
             if theme::term_button_compact(ui, palette, "FIT", ButtonTone::Subtle).clicked() {
-                state.zoom = 1.0;
+                state.zoom_about(1.0, duration, playhead);
             }
             if theme::term_button_compact(ui, palette, "+", ButtonTone::Subtle).clicked() {
-                state.zoom = (state.zoom * 1.25).clamp(1.0, 6.0);
+                state.zoom_about(state.zoom * 1.5, duration, playhead);
             }
-            ui.label(
-                RichText::new(format!("{:.0}%", state.zoom * 100.0))
-                    .monospace()
-                    .size(10.0)
-                    .color(palette.ink_muted),
-            );
+            ui.label(format!("{:.0}%", state.zoom * 100.0));
             if theme::term_button_compact(ui, palette, "-", ButtonTone::Subtle).clicked() {
-                state.zoom = (state.zoom / 1.25).clamp(1.0, 6.0);
-            }
-            ui.add_space(4.0);
-            if theme::term_button_compact(ui, palette, "+ CUT (C)", ButtonTone::Warn).clicked() {
-                actions.push(TimelineAction::AddCut);
-            }
-            if theme::term_button_compact(ui, palette, "+ KEYFRAME (K)", ButtonTone::Player).clicked() {
-                actions.push(TimelineAction::AddKeyframe);
+                state.zoom_about(state.zoom / 1.5, duration, playhead);
             }
         });
     });
 
-    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for (label, enabled, action) in [
+            ("Undo", state.history.can_undo(), TimelineAction::Undo),
+            ("Redo", state.history.can_redo(), TimelineAction::Redo),
+        ] {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                actions.push(action);
+            }
+        }
+        for (label, tip, tone, action) in [
+            (
+                "+ CAMERA",
+                "Create a camera from the current view at the playhead",
+                ButtonTone::Focus,
+                TimelineAction::AddCamera,
+            ),
+            (
+                "CAPTURE KEY [K]",
+                "Save the current view as a keyframe on the selected camera",
+                ButtonTone::Player,
+                TimelineAction::AddKeyframe,
+            ),
+            (
+                "SET CUT [C]",
+                "Switch to the selected camera at the playhead",
+                ButtonTone::Warn,
+                TimelineAction::AddCut,
+            ),
+            (
+                "DIRECTOR",
+                "Preview the shots in the director row, as they will export",
+                ButtonTone::Secondary,
+                TimelineAction::FollowDirector,
+            ),
+            (
+                "DELETE KEY",
+                "Remove the selected keyframe",
+                ButtonTone::Subtle,
+                TimelineAction::DeleteKeyframe,
+            ),
+            (
+                "DELETE CUT",
+                "Remove the selected edit and extend its neighbor",
+                ButtonTone::Subtle,
+                TimelineAction::DeleteCut,
+            ),
+            (
+                "DELETE CAMERA",
+                "Remove the selected camera and reassign its shots",
+                ButtonTone::Subtle,
+                TimelineAction::DeleteCamera,
+            ),
+        ] {
+            if theme::term_button_compact(ui, palette, label, tone)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                actions.push(action);
+            }
+        }
+        if state.zoom > 1.0 {
+            let span = duration / f64::from(state.zoom);
+            ui.add(
+                egui::Slider::new(&mut state.start_secs, 0.0..=(duration - span))
+                    .show_value(false)
+                    .text("PAN"),
+            );
+        }
+    });
+
+    ui.add_space(3.0);
     theme::term_divider(ui, palette);
 
     // 2. Track Stack Geometry
     let total_w = ui.available_width().max(400.0);
     let lane_w = (total_w - TRACK_HEADER_W - 6.0).max(200.0);
-    let visible_duration = (project.timeline.target_duration_secs / state.zoom as f64).max(1.0);
-    let time_to_x = |lane_rect: Rect, t_secs: f64| -> f32 {
-        let f = (t_secs / visible_duration).clamp(0.0, 1.0) as f32;
-        lane_rect.left() + f * lane_rect.width()
+    let visible_duration = duration / f64::from(state.zoom);
+    let start_secs = state.start_secs.clamp(0.0, duration - visible_duration);
+    let end_secs = start_secs + visible_duration;
+    let time_to_x = |lane: Rect, time: f64| {
+        lane.left() + ((time - start_secs) / visible_duration) as f32 * lane.width()
     };
-    let x_to_time = |lane_rect: Rect, x: f32| -> f64 {
-        let f = ((x - lane_rect.left()) / lane_rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
-        (f * visible_duration).clamp(0.0, project.timeline.target_duration_secs)
+    let x_to_time = |lane: Rect, x: f32| {
+        let fraction = ((x - lane.left()) / lane.width().max(1.0)).clamp(0.0, 1.0);
+        start_secs + f64::from(fraction) * visible_duration
     };
 
     // Ruler Row
@@ -199,46 +297,78 @@ pub fn show_timeline_dock(
         Pos2::new(ruler_full.left() + TRACK_HEADER_W + 4.0, ruler_full.top()),
         Vec2::new(lane_w, ruler_h),
     );
-    let ruler_resp = ui.interact(ruler_lane, ui.id().with("stage_ruler"), Sense::click_and_drag());
-    if ruler_resp.clicked() || ruler_resp.dragged() {
-        if let Some(pos) = ruler_resp.interact_pointer_pos() {
-            project.timeline.playhead_secs = x_to_time(ruler_lane, pos.x);
-            state.dragging_playhead = true;
-        }
-    } else if state.dragging_playhead && !ui.input(|i| i.pointer.primary_down()) {
-        state.dragging_playhead = false;
+    let ruler_resp = ui.interact(
+        ruler_lane,
+        ui.id().with("stage_ruler"),
+        Sense::click_and_drag(),
+    );
+    if (ruler_resp.clicked() || ruler_resp.dragged())
+        && let Some(pos) = ruler_resp.interact_pointer_pos()
+    {
+        project.timeline.playhead_secs = project.timeline.snap_time(x_to_time(ruler_lane, pos.x));
+        actions.push(TimelineAction::Scrub);
     }
 
-    // Paint ruler header & ticks
     {
         let p = ui.painter();
         p.rect_filled(ruler_hdr, CornerRadius::ZERO, palette.surface);
-        p.rect_stroke(ruler_hdr, CornerRadius::ZERO, Stroke::new(1.0_f32, palette.border), StrokeKind::Inside);
+        p.rect_stroke(
+            ruler_hdr,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, palette.border),
+            StrokeKind::Inside,
+        );
         let g = p.layout_no_wrap(
             format!("TIMELINE · {} FPS", project.timeline.fps),
             FontId::monospace(9.5),
             palette.ink_muted,
         );
-        p.galley(Pos2::new(ruler_hdr.left() + 6.0, ruler_hdr.center().y - g.size().y * 0.5), g, palette.ink_muted);
+        p.galley(
+            Pos2::new(
+                ruler_hdr.left() + 6.0,
+                ruler_hdr.center().y - g.size().y * 0.5,
+            ),
+            g,
+            palette.ink_muted,
+        );
 
         p.rect_filled(ruler_lane, CornerRadius::ZERO, palette.bg);
-        p.rect_stroke(ruler_lane, CornerRadius::ZERO, Stroke::new(1.0_f32, palette.border), StrokeKind::Inside);
+        p.rect_stroke(
+            ruler_lane,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, palette.border),
+            StrokeKind::Inside,
+        );
 
         let major_step = choose_ruler_step(visible_duration);
         let minor_step = major_step / 5.0;
-        let mut t = 0.0;
-        while t <= visible_duration + 1e-6 {
+        let mut t = (start_secs / minor_step).ceil() * minor_step;
+        while t <= end_secs + 1e-6 {
             let x = time_to_x(ruler_lane, t);
             let is_major = ((t / major_step) - (t / major_step).round()).abs() < 0.02;
             let tick_h = if is_major { 9.0 } else { 4.0 };
             p.line_segment(
-                [Pos2::new(x, ruler_lane.bottom() - tick_h), Pos2::new(x, ruler_lane.bottom())],
-                Stroke::new(1.0_f32, if is_major { palette.border_hi } else { palette.border }),
+                [
+                    Pos2::new(x, ruler_lane.bottom() - tick_h),
+                    Pos2::new(x, ruler_lane.bottom()),
+                ],
+                Stroke::new(
+                    1.0_f32,
+                    if is_major {
+                        palette.border_hi
+                    } else {
+                        palette.border
+                    },
+                ),
             );
             if is_major && x < ruler_lane.right() - 28.0 {
                 let lbl = format_ruler_sec(t);
                 let g = p.layout_no_wrap(lbl, FontId::monospace(9.0), palette.ink_muted);
-                p.galley(Pos2::new(x + 3.0, ruler_lane.top() + 2.0), g, palette.ink_muted);
+                p.galley(
+                    Pos2::new(x + 3.0, ruler_lane.top() + 2.0),
+                    g,
+                    palette.ink_muted,
+                );
             }
             t += minor_step;
         }
@@ -264,7 +394,7 @@ pub fn show_timeline_dock(
     hdr1_ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         if theme::term_button_compact(ui, palette, "+ ADD", ButtonTone::Focus).clicked() {
-            actions.push(TimelineAction::AddDemoClip);
+            actions.push(TimelineAction::AddClip);
         }
         if theme::term_button_compact(ui, palette, "IMPORT MUB", ButtonTone::Bot).clicked() {
             actions.push(TimelineAction::ImportMub);
@@ -273,13 +403,19 @@ pub fn show_timeline_dock(
 
     // Paint stitched Flashback clip blocks
     {
-        let p = ui.painter();
+        let p = ui.painter().with_clip_rect(t1_lane);
         p.rect_filled(t1_lane, CornerRadius::ZERO, palette.bg);
-        p.rect_stroke(t1_lane, CornerRadius::ZERO, Stroke::new(1.0_f32, palette.border), StrokeKind::Inside);
+        p.rect_stroke(
+            t1_lane,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, palette.border),
+            StrokeKind::Inside,
+        );
 
         let total_f = total_ticks.max(1) as f64;
         let mut cursor_ticks = 0.0_f64;
-        let clip_click_resp = ui.interact(t1_lane, ui.id().with("stage_clips_lane"), Sense::click());
+        let clip_click_resp =
+            ui.interact(t1_lane, ui.id().with("stage_clips_lane"), Sense::click());
         let click_pos = if clip_click_resp.clicked() {
             clip_click_resp.interact_pointer_pos()
         } else {
@@ -295,8 +431,10 @@ pub fn show_timeline_dock(
             let e_norm = (cursor_ticks + len_ticks) / total_f;
             cursor_ticks += len_ticks;
 
-            let x0 = time_to_x(t1_lane, s_norm * project.timeline.target_duration_secs);
-            let x1 = time_to_x(t1_lane, e_norm * project.timeline.target_duration_secs);
+            let clip_start = project.timeline.output_time_for_replay_fraction(s_norm);
+            let clip_end = project.timeline.output_time_for_replay_fraction(e_norm);
+            let x0 = time_to_x(t1_lane, clip_start).max(t1_lane.left());
+            let x1 = time_to_x(t1_lane, clip_end).min(t1_lane.right());
             if x1 <= x0 + 1.0 {
                 continue;
             }
@@ -308,7 +446,15 @@ pub fn show_timeline_dock(
             let (fg, bg_tint) = palette.slot_color(clip.color_slot);
             let selected = *selected_clip_idx == idx;
 
-            p.rect_filled(block, CornerRadius::ZERO, if selected { with_alpha(fg, 58) } else { bg_tint });
+            p.rect_filled(
+                block,
+                CornerRadius::ZERO,
+                if selected {
+                    with_alpha(fg, 58)
+                } else {
+                    bg_tint
+                },
+            );
             p.rect_stroke(
                 block,
                 CornerRadius::ZERO,
@@ -325,15 +471,23 @@ pub fn show_timeline_dock(
             // Splice seam marker at boundary
             if idx > 0 {
                 p.line_segment(
-                    [Pos2::new(x0, t1_lane.top()), Pos2::new(x0, t1_lane.bottom())],
+                    [
+                        Pos2::new(x0, t1_lane.top()),
+                        Pos2::new(x0, t1_lane.bottom()),
+                    ],
                     Stroke::new(1.5_f32, palette.warn),
                 );
             }
 
             if block.width() > 54.0 {
                 let clip_p = p.with_clip_rect(block.shrink2(Vec2::new(6.0, 2.0)));
-                let g1 = clip_p.layout_no_wrap(clip.name.clone(), FontId::monospace(10.5), palette.ink);
-                clip_p.galley(Pos2::new(block.left() + 7.0, block.top() + 4.0), g1, palette.ink);
+                let g1 =
+                    clip_p.layout_no_wrap(clip.name.clone(), FontId::monospace(10.5), palette.ink);
+                clip_p.galley(
+                    Pos2::new(block.left() + 7.0, block.top() + 4.0),
+                    g1,
+                    palette.ink,
+                );
                 let sub = format!("{} · MC {}", clip.bot_name, clip.mc_version);
                 let g2 = clip_p.layout_no_wrap(sub, FontId::monospace(9.5), fg);
                 clip_p.galley(Pos2::new(block.left() + 7.0, block.top() + 20.0), g2, fg);
@@ -366,11 +520,19 @@ pub fn show_timeline_dock(
             FontId::monospace(9.5),
             palette.ink_muted,
         );
-        p.galley(Pos2::new(t2_hdr.left() + 6.0, t2_hdr.bottom() - 16.0), g, palette.ink_muted);
+        p.galley(
+            Pos2::new(t2_hdr.left() + 6.0, t2_hdr.bottom() - 16.0),
+            g,
+            palette.ink_muted,
+        );
     }
 
     // Interactive speed-ramp curve
-    let remap_resp = ui.interact(t2_lane, ui.id().with("stage_remap_lane"), Sense::click_and_drag());
+    let remap_resp = ui.interact(
+        t2_lane,
+        ui.id().with("stage_remap_lane"),
+        Sense::click_and_drag(),
+    );
     let curve_pad = 5.0;
     let curve_rect = t2_lane.shrink2(Vec2::new(0.0, curve_pad));
 
@@ -379,7 +541,10 @@ pub fn show_timeline_dock(
     {
         let mut best: Option<(usize, f32)> = None;
         for (i, pt) in project.timeline.time_remap.iter().enumerate() {
-            let px = time_to_x(t2_lane, pt.output_norm * project.timeline.target_duration_secs);
+            let px = time_to_x(
+                t2_lane,
+                pt.output_norm * project.timeline.target_duration_secs,
+            );
             let py = curve_rect.bottom() - pt.replay_norm as f32 * curve_rect.height();
             let d = pos.distance(Pos2::new(px, py));
             if d < 14.0 && best.is_none_or(|(_, bd)| d < bd) {
@@ -394,14 +559,19 @@ pub fn show_timeline_dock(
     {
         let last = project.timeline.time_remap.len().saturating_sub(1);
         if idx > 0 && idx < last {
-            let min_x = project.timeline.time_remap[idx - 1].output_norm + 0.03;
-            let max_x = project.timeline.time_remap[idx + 1].output_norm - 0.03;
+            let gap = project.timeline.frame_duration() / project.timeline.target_duration_secs;
+            let min_x = project.timeline.time_remap[idx - 1].output_norm + gap;
+            let max_x = project.timeline.time_remap[idx + 1].output_norm - gap;
             let min_y = project.timeline.time_remap[idx - 1].replay_norm;
             let max_y = project.timeline.time_remap[idx + 1].replay_norm;
-            let t_norm = (x_to_time(t2_lane, pos.x) / project.timeline.target_duration_secs).clamp(min_x, max_x);
-            let r_norm = ((curve_rect.bottom() - pos.y) / curve_rect.height().max(1.0)) as f64;
-            project.timeline.time_remap[idx].output_norm = t_norm;
-            project.timeline.time_remap[idx].replay_norm = r_norm.clamp(min_y, max_y);
+            if min_x <= max_x && min_y <= max_y {
+                let t_norm = (x_to_time(t2_lane, pos.x) / project.timeline.target_duration_secs)
+                    .clamp(min_x, max_x);
+                let r_norm = ((curve_rect.bottom() - pos.y) / curve_rect.height().max(1.0)) as f64;
+                project.timeline.time_remap[idx].output_norm = t_norm;
+                project.timeline.time_remap[idx].replay_norm = r_norm.clamp(min_y, max_y);
+                actions.push(TimelineAction::Scrub);
+            }
         }
     }
     if remap_resp.drag_stopped() {
@@ -409,9 +579,14 @@ pub fn show_timeline_dock(
     }
 
     {
-        let p = ui.painter();
+        let p = ui.painter().with_clip_rect(t2_lane);
         p.rect_filled(t2_lane, CornerRadius::ZERO, palette.bg);
-        p.rect_stroke(t2_lane, CornerRadius::ZERO, Stroke::new(1.0_f32, palette.border), StrokeKind::Inside);
+        p.rect_stroke(
+            t2_lane,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, palette.border),
+            StrokeKind::Inside,
+        );
 
         // Linear 1:1 diagonal reference
         p.line_segment(
@@ -429,7 +604,7 @@ pub fn show_timeline_dock(
         let samples = 72usize;
         let mut pts = Vec::with_capacity(samples + 1);
         for s in 0..=samples {
-            let t_sec = visible_duration * (s as f64 / samples as f64);
+            let t_sec = start_secs + visible_duration * (s as f64 / samples as f64);
             let u = (t_sec / project.timeline.target_duration_secs).clamp(0.0, 1.0);
             let v = eval_time_remap_norm(&project.timeline.time_remap, u);
             let x = time_to_x(t2_lane, t_sec);
@@ -450,7 +625,10 @@ pub fn show_timeline_dock(
 
         // Control point handles
         for (i, pt) in project.timeline.time_remap.iter().enumerate() {
-            let x = time_to_x(t2_lane, pt.output_norm * project.timeline.target_duration_secs);
+            let x = time_to_x(
+                t2_lane,
+                pt.output_norm * project.timeline.target_duration_secs,
+            );
             let y = curve_rect.bottom() - pt.replay_norm as f32 * curve_rect.height();
             let active = state.dragging_remap_idx == Some(i);
             let r = if active { 5.0 } else { 3.8 };
@@ -470,147 +648,19 @@ pub fn show_timeline_dock(
 
     ui.add_space(3.0);
 
-    // Track 3: CAMERAS & CUTS (36px)
-    let t3_h = 36.0;
-    let (t3_full, _) = ui.allocate_exact_size(Vec2::new(total_w, t3_h), Sense::hover());
-    let t3_hdr = Rect::from_min_size(t3_full.min, Vec2::new(TRACK_HEADER_W, t3_h));
-    let t3_lane = Rect::from_min_size(
-        Pos2::new(t3_full.left() + TRACK_HEADER_W + 4.0, t3_full.top()),
-        Vec2::new(lane_w, t3_h),
+    draw_camera_lanes(
+        ui,
+        palette,
+        project,
+        state,
+        total_w,
+        lane_w,
+        time_to_x,
+        x_to_time,
+        *selected_camera_idx,
+        *selected_keyframe_idx,
+        &mut actions,
     );
-    paint_track_header_box(ui, palette, t3_hdr, "03 CAMERAS & CUTS", palette.warn);
-    {
-        let p = ui.painter();
-        let g = p.layout_no_wrap(
-            format!(
-                "{} CAMS · {} CUTS",
-                project.camera_tracks.len(),
-                project.camera_cuts.len()
-            ),
-            FontId::monospace(9.5),
-            palette.ink_muted,
-        );
-        p.galley(Pos2::new(t3_hdr.left() + 6.0, t3_hdr.bottom() - 15.0), g, palette.ink_muted);
-    }
-
-    let cam_lane_resp = ui.interact(t3_lane, ui.id().with("stage_cams_lane"), Sense::click_and_drag());
-    let kf_y = t3_lane.bottom() - 10.0;
-
-    if cam_lane_resp.drag_started()
-        && let Some(pos) = cam_lane_resp.interact_pointer_pos()
-    {
-        let mut found = None;
-        for (ti, track) in project.camera_tracks.iter().enumerate() {
-            for (ki, kf) in track.keyframes.iter().enumerate() {
-                let x = time_to_x(t3_lane, kf.time_secs);
-                if pos.distance(Pos2::new(x, kf_y)) < 11.0 {
-                    found = Some((ti, ki));
-                    break;
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-        }
-        state.dragging_keyframe = found;
-        if let Some((ti, ki)) = found {
-            *selected_camera_idx = ti;
-            *selected_keyframe_idx = ki;
-            actions.push(TimelineAction::SelectCameraKeyframe(ti, ki));
-        }
-    }
-    if cam_lane_resp.dragged()
-        && let Some((ti, ki)) = state.dragging_keyframe
-        && let Some(pos) = cam_lane_resp.interact_pointer_pos()
-    {
-        let new_t = x_to_time(t3_lane, pos.x);
-        if let Some(track) = project.camera_tracks.get_mut(ti)
-            && let Some(kf) = track.keyframes.get_mut(ki)
-        {
-            kf.time_secs = new_t;
-        }
-    }
-    if cam_lane_resp.drag_stopped() {
-        if let Some((ti, _)) = state.dragging_keyframe
-            && let Some(track) = project.camera_tracks.get_mut(ti)
-        {
-            track.keyframes.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
-        }
-        state.dragging_keyframe = None;
-    }
-    if cam_lane_resp.clicked()
-        && let Some(pos) = cam_lane_resp.interact_pointer_pos()
-    {
-        for (ti, track) in project.camera_tracks.iter().enumerate() {
-            for (ki, kf) in track.keyframes.iter().enumerate() {
-                let x = time_to_x(t3_lane, kf.time_secs);
-                if pos.distance(Pos2::new(x, kf_y)) < 11.0 {
-                    *selected_camera_idx = ti;
-                    *selected_keyframe_idx = ki;
-                    project.timeline.playhead_secs = kf.time_secs;
-                    actions.push(TimelineAction::SelectCameraKeyframe(ti, ki));
-                }
-            }
-        }
-    }
-
-    {
-        let p = ui.painter();
-        p.rect_filled(t3_lane, CornerRadius::ZERO, palette.bg);
-        p.rect_stroke(t3_lane, CornerRadius::ZERO, Stroke::new(1.0_f32, palette.border), StrokeKind::Inside);
-
-        // Upper half: Director Camera Cut segments
-        for cut in &project.camera_cuts {
-            let x0 = time_to_x(t3_lane, cut.start_secs);
-            let x1 = time_to_x(t3_lane, cut.end_secs);
-            if x1 <= x0 + 2.0 {
-                continue;
-            }
-            let slot = project
-                .camera_tracks
-                .iter()
-                .find(|t| t.id == cut.track_id)
-                .map_or(0, |t| t.color_slot);
-            let (fg, bg_tint) = palette.slot_color(slot);
-            let seg = Rect::from_min_max(
-                Pos2::new(x0 + 1.0, t3_lane.top() + 3.0),
-                Pos2::new((x1 - 1.0).max(x0 + 2.0), t3_lane.top() + 20.0),
-            );
-            p.rect_filled(seg, CornerRadius::ZERO, bg_tint);
-            p.rect_stroke(seg, CornerRadius::ZERO, Stroke::new(1.0_f32, fg), StrokeKind::Inside);
-            if seg.width() > 48.0 {
-                let cp = p.with_clip_rect(seg.shrink2(Vec2::new(4.0, 1.0)));
-                let g = cp.layout_no_wrap(cut.label.clone(), FontId::monospace(9.5), fg);
-                cp.galley(Pos2::new(seg.left() + 5.0, seg.center().y - g.size().y * 0.5), g, fg);
-            }
-        }
-
-        // Lower half: Camera Keyframe Diamonds
-        p.line_segment(
-            [Pos2::new(t3_lane.left(), kf_y), Pos2::new(t3_lane.right(), kf_y)],
-            Stroke::new(1.0_f32, palette.border),
-        );
-        for (ti, track) in project.camera_tracks.iter().enumerate() {
-            let (fg, _) = palette.slot_color(track.color_slot);
-            for (ki, kf) in track.keyframes.iter().enumerate() {
-                let x = time_to_x(t3_lane, kf.time_secs);
-                let sel = *selected_camera_idx == ti && *selected_keyframe_idx == ki;
-                let r = if sel { 5.5 } else { 4.2 };
-                let diamond = vec![
-                    Pos2::new(x, kf_y - r),
-                    Pos2::new(x + r, kf_y),
-                    Pos2::new(x, kf_y + r),
-                    Pos2::new(x - r, kf_y),
-                ];
-                p.add(Shape::convex_polygon(
-                    diamond,
-                    if sel { palette.warn } else { fg },
-                    Stroke::new(1.0_f32, palette.bg),
-                ));
-            }
-        }
-    }
-
     ui.add_space(3.0);
 
     // Track 4: LOOK / SKY (28px)
@@ -631,51 +681,77 @@ pub fn show_timeline_dock(
             let x = time_to_x(t4_lane, lk.time_secs);
             if (pos.x - x).abs() < 34.0 {
                 project.timeline.playhead_secs = lk.time_secs;
-                project.look.time_of_day = lk.time_of_day;
-                project.look.preset = lk.preset;
+                actions.push(TimelineAction::Scrub);
+                break;
             }
         }
     }
 
     {
-        let p = ui.painter();
+        let p = ui.painter().with_clip_rect(t4_lane);
         p.rect_filled(t4_lane, CornerRadius::ZERO, palette.bg);
 
         // Subtle atmospheric gradient ribbon across the lane
         let strips = 32usize;
         let sw = t4_lane.width() / strips as f32 + 1.0;
         for i in 0..strips {
-            let t_sec = visible_duration * (i as f64 / strips as f64);
+            let t_sec = start_secs + visible_duration * (i as f64 / strips as f64);
             let (tod, _, _) = project.evaluated_sky_at(t_sec);
             let col = tod_ribbon_color(tod);
             let r = Rect::from_min_size(
-                Pos2::new(t4_lane.left() + i as f32 * (t4_lane.width() / strips as f32), t4_lane.top() + 1.0),
+                Pos2::new(
+                    t4_lane.left() + i as f32 * (t4_lane.width() / strips as f32),
+                    t4_lane.top() + 1.0,
+                ),
                 Vec2::new(sw, t4_lane.height() - 2.0),
             );
             p.rect_filled(r, CornerRadius::ZERO, with_alpha(col, 95));
         }
-        p.rect_stroke(t4_lane, CornerRadius::ZERO, Stroke::new(1.0_f32, palette.border), StrokeKind::Inside);
+        p.rect_stroke(
+            t4_lane,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, palette.border),
+            StrokeKind::Inside,
+        );
 
         for lk in &project.look_keyframes {
             let x = time_to_x(t4_lane, lk.time_secs);
+            if x < t4_lane.left() || x > t4_lane.right() {
+                continue;
+            }
             p.line_segment(
-                [Pos2::new(x, t4_lane.top() + 1.0), Pos2::new(x, t4_lane.bottom() - 1.0)],
+                [
+                    Pos2::new(x, t4_lane.top() + 1.0),
+                    Pos2::new(x, t4_lane.bottom() - 1.0),
+                ],
                 Stroke::new(1.5_f32, palette.cf),
             );
             let tag = format!("{} {:02.0}h", lk.label, lk.time_of_day);
             let g = p.layout_no_wrap(tag, FontId::monospace(9.0), palette.ink);
             let pill = Rect::from_min_size(
-                Pos2::new((x + 3.0).min(t4_lane.right() - g.size().x - 8.0), t4_lane.center().y - 8.0),
+                Pos2::new(
+                    (x + 3.0).min(t4_lane.right() - g.size().x - 8.0),
+                    t4_lane.center().y - 8.0,
+                ),
                 Vec2::new(g.size().x + 6.0, 16.0),
             );
             p.rect_filled(pill, CornerRadius::ZERO, with_alpha(palette.bg, 210));
-            p.rect_stroke(pill, CornerRadius::ZERO, Stroke::new(1.0_f32, palette.cf), StrokeKind::Inside);
-            p.galley(Pos2::new(pill.left() + 3.0, pill.center().y - g.size().y * 0.5), g, palette.ink);
+            p.rect_stroke(
+                pill,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, palette.cf),
+                StrokeKind::Inside,
+            );
+            p.galley(
+                Pos2::new(pill.left() + 3.0, pill.center().y - g.size().y * 0.5),
+                g,
+                palette.ink,
+            );
         }
     }
 
-    // 3. Global Playhead Needle spanning Ruler + all 4 tracks
-    {
+    // Global playhead across the visible lanes.
+    if (start_secs..=end_secs).contains(&project.timeline.playhead_secs) {
         let p = ui.painter();
         let px = time_to_x(ruler_lane, project.timeline.playhead_secs);
         let top_y = ruler_lane.top();
@@ -689,7 +765,11 @@ pub fn show_timeline_dock(
             Pos2::new(px, top_y + 13.0),
             Pos2::new(px - 6.0, top_y + 7.0),
         ];
-        p.add(Shape::convex_polygon(head_poly, palette.danger, Stroke::NONE));
+        p.add(Shape::convex_polygon(
+            head_poly,
+            palette.danger,
+            Stroke::NONE,
+        ));
         p.line_segment(
             [Pos2::new(px, top_y + 12.0), Pos2::new(px, bot_y)],
             Stroke::new(1.6_f32, palette.danger),
@@ -697,6 +777,235 @@ pub fn show_timeline_dock(
     }
 
     actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_camera_lanes(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    state: &mut TimelineUiState,
+    total_width: f32,
+    lane_width: f32,
+    time_to_x: impl Fn(Rect, f64) -> f32,
+    x_to_time: impl Fn(Rect, f32) -> f64,
+    selected_track: usize,
+    selected_key: usize,
+    actions: &mut Vec<TimelineAction>,
+) {
+    let (header, lane) = allocate_track_row(ui, total_width, lane_width, 25.0);
+    paint_track_header_box(ui, palette, header, "DIRECTOR CUTS", palette.warn);
+    let director = ui.interact(lane, ui.id().with("director_cuts"), Sense::click_and_drag());
+    if director.drag_started_by(egui::PointerButton::Primary)
+        && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+    {
+        state.dragging_cut = project
+            .camera_cuts
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, cut)| (origin.x - time_to_x(lane, cut.start_secs)).abs() <= 7.0)
+            .min_by(|(_, a), (_, b)| {
+                (origin.x - time_to_x(lane, a.start_secs))
+                    .abs()
+                    .total_cmp(&(origin.x - time_to_x(lane, b.start_secs)).abs())
+            })
+            .map(|(index, _)| index);
+        if state.dragging_cut.is_some() {
+            state.selected_cut = state.dragging_cut;
+            actions.push(TimelineAction::FollowDirector);
+        }
+    }
+    if director.dragged_by(egui::PointerButton::Primary)
+        && let Some(pos) = director.interact_pointer_pos()
+        && let Some(index) = state.dragging_cut
+        && let Some(time) = project.move_director_boundary(index, x_to_time(lane, pos.x))
+    {
+        project.timeline.playhead_secs = time;
+        actions.push(TimelineAction::Scrub);
+    }
+    if director.drag_stopped() {
+        state.dragging_cut = None;
+    }
+    if director.clicked()
+        && let Some(pos) = director.interact_pointer_pos()
+    {
+        let time = project.timeline.snap_time(x_to_time(lane, pos.x));
+        project.timeline.playhead_secs = time;
+        state.selected_cut = project.camera_cut_index_at(time);
+        actions.push(TimelineAction::FollowDirector);
+    }
+
+    let painter = ui.painter().with_clip_rect(lane);
+    painter.rect_filled(lane, CornerRadius::ZERO, palette.bg);
+    for (index, cut) in project.camera_cuts.iter().enumerate() {
+        let left = time_to_x(lane, cut.start_secs);
+        let right = time_to_x(lane, cut.end_secs);
+        if right <= lane.left() || left >= lane.right() || right <= left {
+            continue;
+        }
+        let shot = project
+            .camera_tracks
+            .iter()
+            .find(|track| track.id == cut.track_id);
+        let (fg, bg) = palette.slot_color(shot.map_or(0, |track| track.color_slot));
+        let segment = Rect::from_min_max(
+            Pos2::new(left.max(lane.left()), lane.top() + 2.0),
+            Pos2::new(right.min(lane.right()), lane.bottom() - 2.0),
+        );
+        let selected = state.selected_cut == Some(index);
+        painter.rect_filled(segment, CornerRadius::ZERO, bg);
+        painter.rect_stroke(
+            segment,
+            CornerRadius::ZERO,
+            Stroke::new(
+                if selected { 2.0_f32 } else { 1.0_f32 },
+                if selected { palette.warn } else { fg },
+            ),
+            StrokeKind::Inside,
+        );
+        if segment.width() > 25.0 {
+            painter.with_clip_rect(segment).text(
+                Pos2::new(segment.left() + 7.0, segment.center().y),
+                egui::Align2::LEFT_CENTER,
+                shot.map_or(cut.label.as_str(), |track| track.name.as_str()),
+                FontId::monospace(10.0),
+                fg,
+            );
+        }
+    }
+
+    let reveal_camera = state.reveal_camera.take();
+    egui::ScrollArea::vertical()
+        .id_salt("camera_tracks")
+        .max_height(90.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            for index in 0..project.camera_tracks.len() {
+                let (header, lane) = allocate_track_row(ui, total_width, lane_width, 23.0);
+                let track = &project.camera_tracks[index];
+                let id = ui.id().with(&track.id);
+                let (fg, bg) = palette.slot_color(track.color_slot);
+                let row_selected = index == selected_track;
+                let name = if track.locked {
+                    format!("{} [LOCKED]", track.name)
+                } else {
+                    track.name.clone()
+                };
+                let name_response = ui.interact(header, id.with("name"), Sense::click());
+                if name_response.clicked() {
+                    actions.push(TimelineAction::SelectCameraKeyframe(index, 0));
+                }
+                let painter = ui.painter().with_clip_rect(header);
+                painter.rect_filled(
+                    header,
+                    CornerRadius::ZERO,
+                    if row_selected { bg } else { palette.surface },
+                );
+                painter.text(
+                    header.left_center() + Vec2::new(6.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    FontId::monospace(10.0),
+                    fg,
+                );
+                if reveal_camera == Some(index) {
+                    ui.scroll_to_rect(header, Some(egui::Align::Center));
+                }
+
+                let nearest_key = |x: f32| {
+                    track
+                        .keyframes
+                        .iter()
+                        .enumerate()
+                        .map(|(index, key)| (index, (time_to_x(lane, key.time_secs) - x).abs()))
+                        .filter(|(_, distance)| *distance <= 8.0)
+                        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map(|(index, _)| index)
+                };
+                let response = ui.interact(lane, id.with("keys"), Sense::click_and_drag());
+                if response.drag_started_by(egui::PointerButton::Primary)
+                    && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+                    && let Some(key) = nearest_key(origin.x)
+                {
+                    state.dragging_keyframe =
+                        (!track.locked).then(|| (index, track.keyframes[key].id.clone()));
+                    actions.push(TimelineAction::SelectCameraKeyframe(index, key));
+                }
+                if response.clicked()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    let hit = nearest_key(pos.x);
+                    project.timeline.playhead_secs = hit.map_or_else(
+                        || project.timeline.snap_time(x_to_time(lane, pos.x)),
+                        |key| track.keyframes[key].time_secs,
+                    );
+                    actions.push(TimelineAction::SelectCameraKeyframe(
+                        index,
+                        hit.unwrap_or(0),
+                    ));
+                }
+                if response.dragged_by(egui::PointerButton::Primary)
+                    && let Some((track_index, key_id)) = &state.dragging_keyframe
+                    && *track_index == index
+                    && let Some(pos) = response.interact_pointer_pos()
+                    && let Some(key) =
+                        project.move_camera_key(index, key_id, x_to_time(lane, pos.x))
+                {
+                    project.timeline.playhead_secs =
+                        project.camera_tracks[index].keyframes[key].time_secs;
+                    actions.push(TimelineAction::SelectCameraKeyframe(index, key));
+                }
+                if response.drag_stopped() {
+                    state.dragging_keyframe = None;
+                }
+
+                let painter = ui.painter().with_clip_rect(lane);
+                painter.rect_filled(
+                    lane,
+                    CornerRadius::ZERO,
+                    if row_selected {
+                        palette.surface
+                    } else {
+                        palette.bg
+                    },
+                );
+                painter.line_segment(
+                    [lane.left_center(), lane.right_center()],
+                    Stroke::new(1.0_f32, palette.border),
+                );
+                for (key_index, key) in project.camera_tracks[index].keyframes.iter().enumerate() {
+                    let x = time_to_x(lane, key.time_secs);
+                    if x < lane.left() || x > lane.right() {
+                        continue;
+                    }
+                    let y = lane.center().y;
+                    let selected = row_selected && key_index == selected_key;
+                    let radius = if selected { 5.5 } else { 4.5 };
+                    painter.add(Shape::convex_polygon(
+                        vec![
+                            Pos2::new(x, y - radius),
+                            Pos2::new(x + radius, y),
+                            Pos2::new(x, y + radius),
+                            Pos2::new(x - radius, y),
+                        ],
+                        if selected { palette.warn } else { fg },
+                        Stroke::new(1.0_f32, palette.bg),
+                    ));
+                }
+            }
+        });
+}
+
+fn allocate_track_row(ui: &mut egui::Ui, width: f32, lane_width: f32, height: f32) -> (Rect, Rect) {
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let header = Rect::from_min_size(row.min, Vec2::new(TRACK_HEADER_W, height));
+    let lane = Rect::from_min_size(
+        Pos2::new(header.right() + 4.0, row.top()),
+        Vec2::new(lane_width, height),
+    );
+    (header, lane)
 }
 
 fn paint_track_header_box(
@@ -708,7 +1017,12 @@ fn paint_track_header_box(
 ) {
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::ZERO, palette.surface);
-    p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0_f32, palette.border), StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0_f32, palette.border),
+        StrokeKind::Inside,
+    );
     p.rect_filled(
         Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
         CornerRadius::ZERO,

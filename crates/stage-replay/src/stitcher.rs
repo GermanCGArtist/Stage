@@ -36,6 +36,8 @@ const MAX_BASE_CHUNK_LRU: usize = 64;
 /// One clip slot inside a [`VirtualTimelinePlayer`].
 #[derive(Clone)]
 pub struct VirtualClip {
+    /// Index in the supplied clip references, when opened from a Stage project.
+    pub source_ref_idx: Option<usize>,
     pub archive: Arc<FlashbackArchive>,
     pub protocol: Arc<ProtocolTable>,
     pub trim_in_ticks: u64,
@@ -53,6 +55,7 @@ impl VirtualClip {
         let protocol = ProtocolTable::for_protocol(archive.metadata().protocol_version);
         let total = archive.total_ticks();
         Ok(Self {
+            source_ref_idx: None,
             archive,
             protocol,
             trim_in_ticks: 0,
@@ -330,7 +333,7 @@ impl VirtualTimelinePlayer {
         let mut clips = Vec::new();
         let mut last_err: Option<ReplayError> = None;
 
-        for r in refs {
+        for (index, r) in refs.iter().enumerate() {
             if !r.enabled || r.source_kind == ClipSourceKind::Demo {
                 continue;
             }
@@ -342,7 +345,7 @@ impl VirtualTimelinePlayer {
                     } else {
                         r.trim_out_ticks
                     };
-                    let clip = opened.with_trim(r.trim_in_ticks, trim_out);
+                    let mut clip = opened.with_trim(r.trim_in_ticks, trim_out);
                     if clip.effective_ticks() == 0 || clip.archive.segments().is_empty() {
                         warn!(
                             "Skipping empty/0-tick Flashback clip '{}' (ticks={}, segments={})",
@@ -352,6 +355,7 @@ impl VirtualTimelinePlayer {
                         );
                         continue;
                     }
+                    clip.source_ref_idx = Some(index);
                     clips.push(clip);
                 }
                 Err(e) => {

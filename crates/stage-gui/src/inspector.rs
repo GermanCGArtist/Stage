@@ -117,13 +117,9 @@ fn ui_camera_section(
 
         // Track name & Interpolation selector
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(&track.name)
-                    .monospace()
-                    .size(11.0)
-                    .strong()
-                    .color(palette.ink),
-            );
+            ui.add(egui::TextEdit::singleline(&mut track.name).desired_width(135.0))
+                .on_hover_text("Camera name");
+            ui.checkbox(&mut track.locked, "Lock");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 theme::term_badge(
                     ui,
@@ -135,6 +131,7 @@ fn ui_camera_section(
         });
         ui.add_space(3.0);
 
+        ui.add_enabled_ui(!track.locked, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             for mode in CameraInterpolation::ALL {
@@ -207,6 +204,8 @@ fn ui_camera_section(
             );
         });
 
+        prop_slider(ui, palette, "ROLL", &mut kf.roll_deg, -180.0..=180.0, " deg");
+
         // Lens / FOV / DOF
         prop_slider(ui, palette, "FOV", &mut kf.fov_deg, 24.0..=110.0, "°");
         prop_slider(ui, palette, "FOCUS", &mut kf.focus_distance, 10.0..=400.0, "m");
@@ -231,6 +230,7 @@ fn ui_camera_section(
                     kf.easing = ease;
                 }
             }
+        });
         });
     });
 }

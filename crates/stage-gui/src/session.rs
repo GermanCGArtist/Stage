@@ -257,13 +257,7 @@ impl SessionEngine {
         if !self.pending_gpu_uploads.is_empty() {
             return true;
         }
-        if let Some(world) = &self.world {
-            let s = world.stats();
-            if s.pending_jobs > 0 || s.in_flight_jobs > 0 {
-                return true;
-            }
-        }
-        false
+        self.world.as_ref().is_some_and(WorldMeshManager::has_pending_work)
     }
 
     pub fn reprobe_encoders(&mut self, custom_ffmpeg_path: Option<&str>) {
@@ -432,7 +426,11 @@ impl SessionEngine {
     /// Opens and virtually stitches all real clips in `project`, decodes the initial tick,
     /// meshes initial chunks synchronously, and hands the player off to `AsyncReplayStream`
     /// for 100% non-blocking background playback & segment prefetch!
-    pub fn load_project_clips(&mut self, project: &mut StageProject) -> Result<String> {
+    pub fn load_project_clips(
+        &mut self,
+        project: &mut StageProject,
+        initialize_cameras: bool,
+    ) -> Result<String> {
         if project.is_demo_project() {
             self.stream = None;
             self.world = None;
@@ -451,27 +449,32 @@ impl SessionEngine {
         let mut player = VirtualTimelinePlayer::from_clip_refs(&project.clips)
             .context("Failed to open Flashback clip(s)")?;
 
-        // Backfill real archive metadata into StageProject clip refs!
-        let mut real_idx = 0usize;
+        // A corrupt clip can be skipped while later clips still load. Match metadata to
+        // the original project slots so timeline lengths always match the live stream.
+        let mut accepted = player.clips().iter().peekable();
         let mut detected_ver = project.mc_version.clone();
-        for clip_ref in &mut project.clips {
+        let mut skipped = 0;
+        for (index, clip_ref) in project.clips.iter_mut().enumerate() {
             if !clip_ref.enabled || clip_ref.source_kind == ClipSourceKind::Demo {
                 continue;
             }
-            if let Some(vc) = player.clips().get(real_idx) {
-                let meta = vc.archive.metadata();
-                clip_ref.total_ticks = vc.archive.total_ticks().max(1);
-                clip_ref.trim_in_ticks = vc.trim_in_ticks;
-                clip_ref.trim_out_ticks = vc.trim_out_ticks.max(1);
-                if !meta.version_string.is_empty() {
-                    clip_ref.mc_version = meta.version_string.clone();
-                    detected_ver = meta.version_string.clone();
-                }
-                if meta.data_version > 0 {
-                    clip_ref.data_version = meta.data_version as u32;
-                }
+            if !accepted.peek().is_some_and(|clip| clip.source_ref_idx == Some(index)) {
+                clip_ref.enabled = false;
+                skipped += 1;
+                continue;
             }
-            real_idx += 1;
+            let clip = accepted.next().expect("the accepted clip was just matched");
+            let meta = clip.archive.metadata();
+            clip_ref.total_ticks = clip.archive.total_ticks().max(1);
+            clip_ref.trim_in_ticks = clip.trim_in_ticks;
+            clip_ref.trim_out_ticks = clip.trim_out_ticks.max(1);
+            if !meta.version_string.is_empty() {
+                clip_ref.mc_version = meta.version_string.clone();
+                detected_ver = meta.version_string.clone();
+            }
+            if meta.data_version > 0 {
+                clip_ref.data_version = meta.data_version as u32;
+            }
         }
         project.mc_version = detected_ver.clone();
 
@@ -484,7 +487,7 @@ impl SessionEngine {
             &project.timeline,
             player.total_ticks(),
         )
-        .round() as u64;
+        .floor() as u64;
 
         let delta = player
             .seek_to_tick(target_tick)
@@ -504,7 +507,9 @@ impl SessionEngine {
             .or_else(|| world.store().world_center())
             .unwrap_or(Vec3::new(0.0, 68.0, 0.0));
 
-        recenter_cameras_around(project, anchor);
+        if initialize_cameras {
+            recenter_cameras_around(project, anchor);
+        }
 
         // Smart default: for massive worlds (> 1,500 chunks), default near_detail_chunks = 32
         // so distant rings use fast 2x/4x/8x LODs for 100+ FPS (inspector slider remains editable).
@@ -525,10 +530,14 @@ impl SessionEngine {
 
         let stats = world.stats();
         let clip_count = player.clip_count();
-        let summary = format!(
+        let mut summary = format!(
             "Loaded {clip_count} clip(s) · {} chunks ({} full, {} LOD) · MC {detected_ver}",
             stats.loaded_chunks, stats.full_meshes, stats.lod_meshes
         );
+        if skipped > 0 {
+            use std::fmt::Write as _;
+            let _ = write!(summary, " | {skipped} unreadable clip(s) disabled");
+        }
         info!(
             "{summary} @ anchor=({:.1}, {:.1}, {:.1})",
             anchor.x, anchor.y, anchor.z
@@ -1026,7 +1035,7 @@ fn mc_ticks_to_hours(time_of_day_ticks: i64) -> f32 {
 
 fn recenter_cameras_around(project: &mut StageProject, anchor: Vec3) {
     let target = anchor + Vec3::new(0.0, 12.0, 0.0);
-    let dur = project.timeline.target_duration_secs.max(10.0);
+    let dur = project.timeline.target_duration_secs;
     if let Some(track) = project.camera_tracks.first_mut() {
         let offsets = [
             Vec3::new(-44.0, 38.0, 52.0),

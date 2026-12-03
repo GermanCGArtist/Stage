@@ -261,10 +261,10 @@ impl AsyncReplayStream {
         self.rx.try_recv().ok()
     }
 
-    /// Returns `true` while a seek/decode is pending or actively running in the background.
+    /// Returns `true` until pending replay work and its results have both been drained.
     #[inline]
     pub fn is_busy(&self) -> bool {
-        self.shared.busy.load(Ordering::Acquire)
+        self.shared.busy.load(Ordering::Acquire) || !self.rx.is_empty()
     }
 
     /// Total stitched ticks across all clips.

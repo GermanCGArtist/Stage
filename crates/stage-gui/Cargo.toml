@@ -30,3 +30,10 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wgpu.workspace = true
+
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+self-replace = "1"
+semver = "1"
+sha2 = "0.10"
+tempfile = "3"
+zip.workspace = true

@@ -314,6 +314,12 @@ impl WorldMeshManager {
     }
 
     /// Computes live world streaming, mesh count, and RAM/VRAM estimates.
+    pub fn has_pending_work(&self) -> bool {
+        self.last_pending_count > 0
+            || !self.in_flight.lock().is_empty()
+            || !self.completed.lock().is_empty()
+    }
+
     pub fn stats(&self) -> WorldStats {
         let mut full_meshes = 0usize;
         let mut lod_meshes = 0usize;

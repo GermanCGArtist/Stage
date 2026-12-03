@@ -1,5 +1,7 @@
 //! Core data model, deterministic time-remap math, and camera spline evaluation for Stage.
 
+mod camera_edit;
+
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -390,18 +392,11 @@ impl StageProject {
 
     /// Evaluates which camera track is live at `time_secs` (using director cuts, falling back to track 0).
     pub fn active_camera_at(&self, time_secs: f64) -> Option<(&CameraTrack, EvaluatedCamera)> {
-        let cut_track_id = self
-            .camera_cuts
-            .iter()
-            .find(|c| time_secs >= c.start_secs && time_secs <= c.end_secs)
-            .map(|c| c.track_id.as_str());
-
-        let track = cut_track_id
-            .and_then(|id| self.camera_tracks.iter().find(|t| t.id == id))
-            .or_else(|| self.camera_tracks.first())?;
-
-        let eval = evaluate_camera_track(track, time_secs)?;
-        Some((track, eval))
+        let track = self.camera_cut_index_at(time_secs)
+            .map(|index| &self.camera_cuts[index].track_id)
+            .and_then(|id| self.camera_tracks.iter().find(|t| &t.id == id && !t.keyframes.is_empty()))
+            .or_else(|| self.camera_tracks.iter().find(|t| !t.keyframes.is_empty()))?;
+        Some((track, evaluate_camera_track(track, time_secs)?))
     }
 
     /// Evaluates interpolated time-of-day and weather from look keyframes if not manually overridden.
@@ -543,7 +538,7 @@ impl StageProject {
             ],
         };
 
-        let cam_orbit = CameraTrack {
+        let mut cam_orbit = CameraTrack {
             id: "cam_01".into(),
             name: "CAM-01 ORBIT".into(),
             color_slot: 0,
@@ -606,7 +601,7 @@ impl StageProject {
             ],
         };
 
-        let cam_hero = CameraTrack {
+        let mut cam_hero = CameraTrack {
             id: "cam_02".into(),
             name: "CAM-02 HERO".into(),
             color_slot: 1,
@@ -643,7 +638,7 @@ impl StageProject {
             ],
         };
 
-        let cam_detail = CameraTrack {
+        let mut cam_detail = CameraTrack {
             id: "cam_03".into(),
             name: "CAM-03 SPIRE".into(),
             color_slot: 2,
@@ -679,6 +674,20 @@ impl StageProject {
                 },
             ],
         };
+
+        for (track, target, distance) in [
+            (&mut cam_orbit, Vec3::new(0.0, 78.0, 0.0), 0.47),
+            (&mut cam_hero, Vec3::new(0.0, 79.0, 0.0), 0.64),
+            (&mut cam_detail, Vec3::new(0.0, 96.0, 0.0), 0.55),
+        ] {
+            for key in &mut track.keyframes {
+                key.position = target + (key.position - target) * distance;
+                let direction = (target - key.position).normalize();
+                key.yaw_deg = direction.x.atan2(-direction.z).to_degrees();
+                key.pitch_deg = direction.y.asin().to_degrees();
+                key.focus_distance = key.position.distance(target);
+            }
+        }
 
         let camera_cuts = vec![
             CameraCut {
@@ -890,7 +899,7 @@ pub struct TimelineConfig {
     pub time_remap: Vec<TimeRemapPoint>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TimeRemapPoint {
     /// Normalized output timeline position in `0.0..=1.0`.
     pub output_norm: f64,
@@ -899,7 +908,7 @@ pub struct TimeRemapPoint {
     pub easing: EasingKind,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraTrack {
     pub id: String,
     pub name: String,
@@ -910,7 +919,7 @@ pub struct CameraTrack {
     pub keyframes: Vec<CameraKeyframe>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraKeyframe {
     pub id: String,
     pub time_secs: f64,
@@ -952,7 +961,7 @@ impl From<&CameraKeyframe> for EvaluatedCamera {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraCut {
     pub id: String,
     pub track_id: String,
@@ -1071,7 +1080,7 @@ impl LookPresetKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LookKeyframe {
     pub id: String,
     pub time_secs: f64,
