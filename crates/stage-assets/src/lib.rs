@@ -360,6 +360,20 @@ state_id\tblock_name\tproperties
         assert_eq!(registry.get(9).tint_kind, TintKind::Grass);
         assert_eq!(registry.get(10).render_layer, RenderLayer::Opaque);
         assert!(registry.total_baked_quads() > 10_000);
+        let states = parse_blockstates_tsv(include_str!("../../../data/mc_26_3_blockstates.tsv"));
+        for block in ["minecraft:pink_stained_glass", "minecraft:pink_stained_glass_pane"] {
+            let entry = states.iter().find(|state| state.block_name == block).expect(block);
+            let visual = registry.get(entry.state_id);
+            assert_eq!(visual.render_layer, RenderLayer::Translucent, "{block}");
+            if visual.is_full_cube() {
+                assert!(visual.face_textures.iter().all(|tile| *tile > TILE_MISSING), "{block}");
+            } else {
+                let quads = registry.baked_quads(visual);
+                assert!(!quads.is_empty(), "{block}");
+                assert!(quads.iter().all(|face| face.tile_id > TILE_MISSING), "{block}");
+            }
+        }
+
     }
 
     #[test]
@@ -429,6 +443,36 @@ state_id\tblock_name\tproperties
     }
 
     #[test]
+    fn modern_sprite_objects_bake_stained_glass_without_missing_textures() {
+        let mut files = hashbrown::HashMap::new();
+        files.insert(
+            "assets/minecraft/blockstates/pink_stained_glass.json".into(),
+            br#"{"variants":{"":{"model":"minecraft:block/pink_stained_glass"}}}"#.to_vec(),
+        );
+        files.insert(
+            "assets/minecraft/models/block/pink_stained_glass.json".into(),
+            br##"{
+                "textures": {"pane":{"sprite":"minecraft:block/pink_stained_glass","force_translucent":true}},
+                "elements": [{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"#pane"}}}]
+            }"##.to_vec(),
+        );
+        files.insert(
+            "assets/minecraft/textures/block/pink_stained_glass.png".into(),
+            encode_png(&RgbaImage::from_pixel(16, 16, Rgba([229, 153, 181, 85]))),
+        );
+        let mut stack = AssetPackStack::new();
+        stack.push_memory_layer("Modern glass", files, true);
+        let entries = parse_blockstates_tsv("0\tminecraft:air\t\n1\tminecraft:pink_stained_glass\t\n");
+        let (_, registry) = build_assets(&stack, &entries, &AssetBuildConfig::default());
+        let glass = registry.get(1);
+        assert!(glass.is_glass());
+        assert_eq!(glass.render_layer, RenderLayer::Translucent);
+        let quads = registry.baked_quads(glass);
+        assert_eq!(quads.len(), 1);
+        assert!(quads[0].tile_id > TILE_MISSING);
+    }
+
+    #[test]
     fn full_mc_26_1_1_blockstate_registry_bakes_cleanly_from_jar_if_present() {
         let Some(jar) = find_best_vanilla_jar(Some("26.1.1")) else {
             return;
@@ -456,5 +500,19 @@ state_id\tblock_name\tproperties
         assert!(skin_bank.len() >= 9);
         assert_eq!(skin_bank.skins[0].key, "steve");
         assert_eq!(skin_bank.skins[1].key, "alex");
+        let states = parse_blockstates_tsv(include_str!("../../../data/mc_26_1_1_blockstates.tsv"));
+        for block in ["minecraft:pink_stained_glass", "minecraft:pink_stained_glass_pane"] {
+            let entry = states.iter().find(|state| state.block_name == block).expect(block);
+            let visual = registry.get(entry.state_id);
+            assert_eq!(visual.render_layer, RenderLayer::Translucent, "{block}");
+            if visual.is_full_cube() {
+                assert!(visual.face_textures.iter().all(|tile| *tile > TILE_MISSING), "{block}");
+            } else {
+                let quads = registry.baked_quads(visual);
+                assert!(!quads.is_empty(), "{block}");
+                assert!(quads.iter().all(|face| face.tile_id > TILE_MISSING), "{block}");
+            }
+        }
+
     }
 }

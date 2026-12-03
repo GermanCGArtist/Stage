@@ -639,12 +639,13 @@ fn fs_translucent(in: TerrainVsOut) -> @location(0) vec4<f32> {{
         let fresnel = 0.06 + 0.74 * pow(1.0 - ndv, 3.8);
         let refl = mix(frame.sky_horizon_fog.rgb, frame.sky_zenith_rain.rgb, 0.5);
         let half_v = normalize(sun_dir + view_dir);
-        let spec = pow(max(dot(n, half_v), 0.0), 96.0) * 1.6 * sun_vis;
+        let spec = pow(max(dot(n, half_v), 0.0), 96.0) * 0.28 * sun_vis;
 
         let base = tex_albedo.rgb * in.tint_rgb;
         var col = mix(base * (0.45 + 0.75 * sun_vis), refl, fresnel * 0.52) + frame.sun_color_intensity.rgb * spec;
         col = apply_atmospheric_fog(col, in.world_pos);
-        let alpha = clamp(max(tex_albedo.a, fresnel * 0.42), 0.14, 0.95);
+        // Keep the vanilla texture coverage, including fully transparent pane pixels.
+        let alpha = mix(tex_albedo.a, 1.0, fresnel * 0.16 * tex_albedo.a);
         return vec4<f32>(max(col, vec3<f32>(0.0)), alpha);
     }}
 }}

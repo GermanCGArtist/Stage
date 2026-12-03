@@ -506,9 +506,21 @@ struct RawModelJson {
     #[serde(default)]
     ambientocclusion: Option<bool>,
     #[serde(default)]
-    textures: StdHashMap<String, String>,
+    textures: StdHashMap<String, ModelTexture>,
     #[serde(default)]
     elements: Option<Vec<RawModelElement>>,
+}
+
+/// Newer client models can attach blend metadata to a sprite reference.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ModelTexture {
+    Reference(String),
+    Sprite {
+        sprite: String,
+        #[serde(default)]
+        force_translucent: bool,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -557,7 +569,7 @@ fn default_neg_one() -> i32 {
 
 #[derive(Debug, Clone)]
 struct ResolvedModel {
-    textures: HashMap<String, String>,
+    textures: HashMap<String, ModelTexture>,
     elements: Vec<RawModelElement>,
     ambient_occlusion: bool,
 }
@@ -607,15 +619,16 @@ impl<'a> ModelBaker<'a> {
 
         let mut all_quads: Vec<BakedQuad> = Vec::new();
         let mut fallback_particle_tile: Option<u16> = None;
+        let mut force_translucent = false;
 
         for variant in &variants {
             let Some(resolved) = self.get_or_load_model(&variant.model, 0) else {
                 continue;
             };
             if fallback_particle_tile.is_none()
-                && let Some(particle_tex) = resolve_texture_var("#particle", &resolved.textures)
+                && let Some((particle_tex, _)) = resolve_texture_var("#particle", &resolved.textures)
             {
-                let path = texture_id_to_asset_path(&particle_tex);
+                let path = texture_id_to_asset_path(particle_tex);
                 let tid = self.atlas.register_texture(&path, self.packs);
                 if tid != TILE_MISSING {
                     fallback_particle_tile = Some(tid);
@@ -632,7 +645,9 @@ impl<'a> ModelBaker<'a> {
                 } else {
                     0.0
                 };
-                self.emit_element_quads(elem, &resolved.textures, variant, overlay_bias, &mut all_quads);
+                force_translucent |= self.emit_element_quads(
+                    elem, &resolved.textures, variant, overlay_bias, &mut all_quads,
+                );
             }
         }
 
@@ -680,7 +695,11 @@ impl<'a> ModelBaker<'a> {
         }
 
         // Determine alpha / render layer across all quads & block heuristics.
-        let render_layer = self.classify_render_layer(short_name, &all_quads);
+        let render_layer = if force_translucent {
+            RenderLayer::Translucent
+        } else {
+            self.classify_render_layer(short_name, &all_quads)
+        };
 
         // Check if this block is a pure single full-cube (axis-aligned 0..1 cube with 6 cardinal faces,
         // no multi-layer overlay like grass_block side overlay, and no custom sub-UVs).
@@ -1436,11 +1455,12 @@ impl<'a> ModelBaker<'a> {
     fn emit_element_quads(
         &mut self,
         elem: &RawModelElement,
-        textures: &HashMap<String, String>,
+        textures: &HashMap<String, ModelTexture>,
         variant: &ModelVariantRef,
         overlay_bias: f32,
         out: &mut Vec<BakedQuad>,
-    ) {
+    ) -> bool {
+        let mut force_translucent = false;
         let min = [
             elem.from[0] / 16.0,
             elem.from[1] / 16.0,
@@ -1461,10 +1481,11 @@ impl<'a> ModelBaker<'a> {
             let Some(dir) = FaceDir::from_mc_name(face_name) else {
                 continue;
             };
-            let Some(tex_id) = resolve_texture_var(&face.texture, textures) else {
+            let Some((tex_id, translucent)) = resolve_texture_var(&face.texture, textures) else {
                 continue;
             };
-            let tex_path = texture_id_to_asset_path(&tex_id);
+            force_translucent |= translucent;
+            let tex_path = texture_id_to_asset_path(tex_id);
             let tile_id = self.atlas.register_texture(&tex_path, self.packs);
 
             let mut positions = make_box_face_positions(min, max, dir);
@@ -1544,6 +1565,7 @@ impl<'a> ModelBaker<'a> {
                 shade: elem.shade,
             });
         }
+        force_translucent
     }
 
     fn classify_render_layer(&self, short_name: &str, quads: &[BakedQuad]) -> RenderLayer {
@@ -1755,13 +1777,21 @@ fn normalize_model_id(id: &str) -> String {
     format!("{ns}:{path}")
 }
 
-fn resolve_texture_var(tex: &str, textures: &HashMap<String, String>) -> Option<String> {
-    let mut cur = tex;
+fn resolve_texture_var<'a>(
+    mut texture: &'a str,
+    textures: &'a HashMap<String, ModelTexture>,
+) -> Option<(&'a str, bool)> {
+    let mut translucent = false;
     for _ in 0..16 {
-        if let Some(var) = cur.strip_prefix('#') {
-            cur = textures.get(var)?.as_str();
-        } else {
-            return Some(cur.to_string());
+        let Some(variable) = texture.strip_prefix('#') else {
+            return Some((texture, translucent));
+        };
+        match textures.get(variable)? {
+            ModelTexture::Reference(reference) => texture = reference,
+            ModelTexture::Sprite { sprite, force_translucent } => {
+                texture = sprite;
+                translucent |= force_translucent;
+            }
         }
     }
     None
