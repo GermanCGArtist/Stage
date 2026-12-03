@@ -29,7 +29,7 @@ use stage_replay::{
     VirtualTimelinePlayer,
 };
 use stage_types::{CameraPose, ClipSourceKind, SceneVisibility, StageProject, output_time_to_replay_tick};
-use stage_world::{WorldMeshManager, WorldMeshUpdates};
+use stage_world::{SavedWorld, WorldMeshManager, WorldMeshUpdates};
 use tracing::{info, warn};
 
 /// Converts `stage_assets::TextureAtlas` into `stage_render::AtlasUpload`.
@@ -291,6 +291,10 @@ impl SessionEngine {
         self.stream.is_some() && self.world.is_some()
     }
 
+    pub fn has_loaded_world(&self) -> bool {
+        self.world.is_some()
+    }
+
     /// True while background replay decode, Rayon meshing, or budgeted GPU upload queue is active.
     pub fn is_streaming(&self) -> bool {
         if self.stream.as_ref().is_some_and(AsyncReplayStream::is_busy) {
@@ -300,6 +304,13 @@ impl SessionEngine {
             return true;
         }
         self.world.as_ref().is_some_and(WorldMeshManager::has_pending_work)
+    }
+
+    pub fn is_exporting(&self) -> bool {
+        self.active_export.as_ref().is_some_and(|job| matches!(
+            job.last_progress.status,
+            ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
+        ))
     }
 
     pub fn reprobe_encoders(&mut self, custom_ffmpeg_path: Option<&str>) {
@@ -376,7 +387,7 @@ impl SessionEngine {
             return Vec3::new(lp.position.x as f32, lp.position.y as f32, lp.position.z as f32);
         }
         if let Some(w) = &self.world
-            && let Some(c) = w.store().world_center()
+            && let Some(c) = w.saved_spawn().or_else(|| w.store().world_center())
         {
             return c;
         }
@@ -474,7 +485,23 @@ impl SessionEngine {
         initialize_cameras: bool,
     ) -> Result<String> {
         let has_enabled_clips = project.clips.iter().any(|clip| clip.enabled);
-        if project.is_demo_project() || !has_enabled_clips {
+        let has_replay = project.clips.iter().any(|clip| clip.enabled && clip.source_kind != ClipSourceKind::Demo);
+        let saved = project.saved_world.as_deref().map(SavedWorld::open).transpose()?;
+        if !has_replay {
+            let saved_world = if let Some(saved) = saved {
+                let version = saved.version.clone();
+                let anchor = saved.spawn;
+                let extra_packs = enabled_extra_pack_paths(project);
+                let (_, visuals) = self.ensure_assets_loaded(&version, &extra_packs, false)?;
+                let mut world = WorldMeshManager::new(visuals, project.world.clone());
+                world.attach_saved_world(saved, &version);
+                project.mc_version = version;
+                if initialize_cameras { recenter_cameras_around(project, anchor); }
+                world.load_saved_world_sync(anchor, 12, || false);
+                Some((world, anchor))
+            } else {
+                None
+            };
             self.stream = None;
             self.world = None;
             self.pending_gpu_uploads.clear();
@@ -482,6 +509,18 @@ impl SessionEngine {
             self.live_entities.clear();
             self.live_local_player = None;
             self.live_world_tod_hours = None;
+            self.live_rain_level = 0.0;
+            if let Some((mut world, anchor)) = saved_world {
+                let updates = world.flush_sync(anchor);
+                {
+                    let mut renderer = self.renderer.lock();
+                    renderer.clear_chunks();
+                    renderer.set_vram_budget_mb(project.world.vram_budget_mb);
+                }
+                self.apply_mesh_updates_immediate(updates, anchor);
+                self.world = Some(world);
+                return Ok(format!("Opened Minecraft world · MC {}", project.mc_version));
+            }
             let mut r = self.renderer.lock();
             r.clear_chunks();
             if has_enabled_clips {
@@ -528,6 +567,9 @@ impl SessionEngine {
         let (_, visuals) = self.ensure_assets_loaded(&detected_ver, &extra_packs, false)?;
 
         let mut world = WorldMeshManager::new(visuals, project.world.clone());
+        if let Some(saved) = saved {
+            world.attach_saved_world(saved, &detected_ver);
+        }
         let target_tick = output_time_to_replay_tick(
             project.timeline.playhead_secs,
             &project.timeline,
@@ -551,6 +593,7 @@ impl SessionEngine {
             .local_player
             .map(|p| Vec3::new(p.position.x as f32, p.position.y as f32, p.position.z as f32))
             .or_else(|| world.store().world_center())
+            .or_else(|| world.saved_spawn())
             .unwrap_or(Vec3::new(0.0, 68.0, 0.0));
 
         if initialize_cameras {
@@ -558,6 +601,7 @@ impl SessionEngine {
         }
 
         // Synchronously mesh all initially loaded chunks so frame 1 is populated cleanly!
+        world.load_saved_world_sync(anchor, 12, || false);
         let updates = world.flush_sync(anchor);
         self.pending_gpu_uploads.clear();
         {
@@ -689,7 +733,7 @@ impl SessionEngine {
             while let Some(ev) = stream.poll_delta() {
                 match ev {
                     AsyncReplayEvent::Delta(delta) => {
-                        if delta.full_reset {
+                        if delta.full_reset && project.saved_world.is_none() {
                             self.renderer.lock().clear_chunks();
                             self.pending_gpu_uploads.clear();
                         }
@@ -709,16 +753,22 @@ impl SessionEngine {
                 }
             }
 
+        }
+        if let Some(world) = &mut self.world {
             let updates = world.schedule_and_poll(camera.position, 32);
             if !updates.is_empty() {
                 if !updates.removals.is_empty() {
                     let mut r = self.renderer.lock();
                     for (cx, cz, kind) in updates.removals {
-                        r.remove_chunk_kind(cx, cz, convert_mesh_kind(kind));
+                        let kind = convert_mesh_kind(kind);
+                        self.pending_gpu_uploads.retain(|entry| (entry.cx, entry.cz, entry.kind) != (cx, cz, kind));
+                        r.remove_chunk_kind(cx, cz, kind);
                     }
                 }
                 for up in updates.uploads {
-                    self.pending_gpu_uploads.push(convert_chunk_upload(up));
+                    let upload = convert_chunk_upload(up);
+                    self.pending_gpu_uploads.retain(|entry| (entry.cx, entry.cz, entry.kind) != (upload.cx, upload.cz, upload.kind));
+                    self.pending_gpu_uploads.push(upload);
                 }
             }
             polled_world_stats = Some(world.stats());
@@ -758,8 +808,10 @@ impl SessionEngine {
         );
         let entities = if self.is_real_replay_loaded() {
             convert_entities(&self.live_entities, elapsed_secs, sub_tick_alpha, project.visibility)
-        } else {
+        } else if project.is_demo_project() {
             demo_entities(project, elapsed_secs)
+        } else {
+            Vec::new()
         };
 
         let active_eval = project
@@ -810,7 +862,8 @@ impl SessionEngine {
         let cached_assets = self.cached_assets.clone();
         let mut skin_bank_clone = self.skin_bank.clone();
         let has_enabled_clips = project.clips.iter().any(|clip| clip.enabled);
-        let is_demo = project.is_demo_project() || !has_enabled_clips;
+        let has_replay = project.clips.iter().any(|clip| clip.enabled && clip.source_kind != ClipSourceKind::Demo);
+        let is_demo = project.saved_world.is_none() && !has_replay;
 
         let total_frames = (project.timeline.target_duration_secs
             * project.export.fps.max(1) as f64)
@@ -862,7 +915,7 @@ impl SessionEngine {
                     }
                     renderer.set_vram_budget_mb(project_clone.world.vram_budget_mb);
 
-                    let mut replay_state: Option<(VirtualTimelinePlayer, WorldMeshManager)> = None;
+                    let mut world_state = None;
                     if is_demo {
                         for chunk in build_demo_citadel_chunks().into_iter()
                             .filter(|_| has_enabled_clips)
@@ -870,7 +923,7 @@ impl SessionEngine {
                             renderer.upload_chunk(&gpu.device, chunk, Vec3::new(0.0, 90.0, 90.0));
                         }
                     } else {
-                        let player = VirtualTimelinePlayer::from_clip_refs(&project_clone.clips)?;
+                        let player = has_replay.then(|| VirtualTimelinePlayer::from_clip_refs(&project_clone.clips)).transpose()?;
                         let (atlas, visuals) = if let Some((_, a, v)) = cached_assets {
                             (a, v)
                         } else {
@@ -884,8 +937,11 @@ impl SessionEngine {
                             (Arc::new(a), Arc::new(v))
                         };
                         renderer.upload_atlas(&gpu.device, &gpu.queue, &atlas_to_upload(&atlas));
-                        let world = WorldMeshManager::new(visuals, project_clone.world.clone());
-                        replay_state = Some((player, world));
+                        let mut world = WorldMeshManager::new(visuals, project_clone.world.clone());
+                        if let Some(path) = project_clone.saved_world.as_deref() {
+                            world.attach_saved_world(SavedWorld::open(path)?, &project_clone.mc_version);
+                        }
+                        world_state = Some((player, world));
                     }
 
                     let mut uploaded_skin_rev = skin_bank_clone.revision();
@@ -925,52 +981,52 @@ impl SessionEngine {
                             });
 
                         let mut sub_alpha = 1.0_f32;
-                        if let Some((player, world)) = &mut replay_state {
-                            let exact_tick = output_time_to_replay_tick(
-                                t_secs,
-                                &project_clone.timeline,
-                                player.total_ticks(),
-                            );
-                            let tick = exact_tick.floor().max(0.0) as u64;
-                            sub_alpha = (exact_tick - tick as f64).clamp(0.0, 1.0) as f32;
-                            if last_tick != Some(tick) {
-                                let delta = player.seek_to_tick(tick)?;
-                                if delta.full_reset {
-                                    renderer.clear_chunks();
-                                }
-                                world.apply_frame_delta(&delta);
-                                for e in &delta.entities {
-                                    if e.is_player || e.is_local_player {
-                                        let uname = e.username.as_deref().or(e.name.as_deref());
-                                        let _ = skin_bank_clone.resolve_or_load(
-                                            e.skin_hash.as_deref(),
-                                            uname,
-                                            e.slim_arms,
+                        if let Some((player, world)) = &mut world_state {
+                            if let Some(player) = player {
+                                let exact_tick = output_time_to_replay_tick(
+                                    t_secs,
+                                    &project_clone.timeline,
+                                    player.total_ticks(),
+                                );
+                                let tick = exact_tick.floor().max(0.0) as u64;
+                                sub_alpha = (exact_tick - tick as f64).clamp(0.0, 1.0) as f32;
+                                if last_tick != Some(tick) {
+                                    let delta = player.seek_to_tick(tick)?;
+                                    if delta.full_reset && project_clone.saved_world.is_none() {
+                                        renderer.clear_chunks();
+                                    }
+                                    world.apply_frame_delta(&delta);
+                                    for e in &delta.entities {
+                                        if e.is_player || e.is_local_player {
+                                            let uname = e.username.as_deref().or(e.name.as_deref());
+                                            let _ = skin_bank_clone.resolve_or_load(
+                                                e.skin_hash.as_deref(),
+                                                uname,
+                                                e.slim_arms,
+                                            );
+                                        }
+                                    }
+                                    if skin_bank_clone.revision() != uploaded_skin_rev {
+                                        uploaded_skin_rev = skin_bank_clone.revision();
+                                        renderer.upload_player_skins(
+                                            &gpu.device,
+                                            &gpu.queue,
+                                            &skin_bank_to_uploads(&skin_bank_clone),
                                         );
                                     }
+                                    raw_entities = delta.entities;
+                                    replay_sky = Some((mc_ticks_to_hours(delta.time_of_day_ticks), delta.rain_level));
+                                    last_tick = Some(tick);
                                 }
-                                if skin_bank_clone.revision() != uploaded_skin_rev {
-                                    uploaded_skin_rev = skin_bank_clone.revision();
-                                    renderer.upload_player_skins(
-                                        &gpu.device,
-                                        &gpu.queue,
-                                        &skin_bank_to_uploads(&skin_bank_clone),
-                                    );
-                                }
-                                raw_entities = delta.entities;
-                                replay_sky = Some((mc_ticks_to_hours(delta.time_of_day_ticks), delta.rain_level));
-                                let upd = world.flush_sync(cam_pose.position);
-                                for (cx, cz, kind) in upd.removals {
-                                    renderer.remove_chunk_kind(cx, cz, convert_mesh_kind(kind));
-                                }
-                                for u in upd.uploads {
-                                    renderer.upload_chunk(
-                                        &gpu.device,
-                                        convert_chunk_upload(u),
-                                        cam_pose.position,
-                                    );
-                                }
-                                last_tick = Some(tick);
+                            }
+                            world.load_saved_world_sync(cam_pose.position, usize::MAX, || cancel_worker.load(Ordering::Relaxed));
+                            if cancel_worker.load(Ordering::Relaxed) { break; }
+                            let upd = world.flush_sync(cam_pose.position);
+                            for (cx, cz, kind) in upd.removals {
+                                renderer.remove_chunk_kind(cx, cz, convert_mesh_kind(kind));
+                            }
+                            for upload in upd.uploads {
+                                renderer.upload_chunk(&gpu.device, convert_chunk_upload(upload), cam_pose.position);
                             }
                         }
 

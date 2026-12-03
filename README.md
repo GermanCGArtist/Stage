@@ -22,6 +22,15 @@ Hover the timeline to use **I** to capture a key, **G** to move the selected key
 
 Hover over the viewport and use WASD to move, Q/E to descend or rise, and right-drag to look. Middle-drag orbits, Shift + middle-drag pans, and the wheel zooms. Shift + backtick starts free navigation with Enter to keep the view and Escape to restore it. Numpad 0 switches between viewport navigation and the director camera.
 
+## Open a Minecraft world
+
+- For a project without recordings, choose **World → Open world as new project…** and select a Minecraft Java Edition save folder. You can animate cameras and export video using the regular timeline.
+- To extend a replay, open the replay first and choose **World → Attach saved terrain…**. Stage streams the saved chunks around the camera. Recorded chunks take priority at matching coordinates, so choose a save and dimension that match the recording. Keep the world folder available at the same path when reopening the project.
+
+Choose the save root for the Overworld, or its `DIM-1` or `DIM1` folder for the Nether or End. Stage reads existing Java Anvil chunks with block palettes and gzip, zlib, or uncompressed data. The available terrain comes from the save. The **World** distance and memory settings control how much is shown at once.
+
+During video export, the editing viewport holds its last frame. The export preview and progress continue to update while the video renders.
+
 ## Lighting and visibility
 
 In **Look/HDR**, select **Vibrant Visuals** or **Vanilla**. Choose **Manual clock** to set the time and rain directly, **Replay clock** to follow the recording, or **Sky cues** to animate the sky. To add or update a cue, set the time and rain and click **Set Sky Cue** at the playhead.

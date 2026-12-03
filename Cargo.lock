@@ -3563,6 +3563,8 @@ version = "0.2.2"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "crossbeam-channel",
+ "flate2",
  "glam",
  "hashbrown 0.15.5",
  "parking_lot",
@@ -3570,6 +3572,7 @@ dependencies = [
  "stage-assets",
  "stage-replay",
  "stage-types",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]

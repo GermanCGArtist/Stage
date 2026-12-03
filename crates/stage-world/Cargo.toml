@@ -13,6 +13,11 @@ rayon.workspace = true
 hashbrown.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
+flate2.workspace = true
+crossbeam-channel.workspace = true
 stage-types = { path = "../stage-types" }
 stage-assets = { path = "../stage-assets" }
 stage-replay = { path = "../stage-replay" }
+
+[dev-dependencies]
+tempfile = "3"

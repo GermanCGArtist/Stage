@@ -41,6 +41,7 @@ struct CliArgs {
     open_zip: Option<PathBuf>,
     open_dir: Option<PathBuf>,
     open_project: Option<PathBuf>,
+    open_world: Option<PathBuf>,
 }
 
 fn parse_cli_args() -> CliArgs {
@@ -53,6 +54,7 @@ fn parse_cli_args() -> CliArgs {
     let mut open_zip = None;
     let mut open_dir = None;
     let mut open_project = None;
+    let mut open_world = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -108,6 +110,9 @@ fn parse_cli_args() -> CliArgs {
                     open_project = Some(PathBuf::from(val));
                 }
             }
+            "--world" => {
+                open_world = args.next().map(PathBuf::from);
+            }
             _ => {}
         }
     }
@@ -122,6 +127,7 @@ fn parse_cli_args() -> CliArgs {
         open_zip,
         open_dir,
         open_project,
+        open_world,
     }
 }
 
@@ -230,6 +236,11 @@ impl StageApp {
         } else if let Some(dir_path) = cli.open_dir {
             app.open_session_dir(&dir_path);
         }
+        if let Some(world_path) = cli.open_world {
+            progress("Opening Minecraft world");
+            let attach = app.project_file_path.is_some() || !app.project.is_demo_project();
+            app.open_world_folder(world_path, attach);
+        }
 
         if let Some(codec) = cli.export_codec {
             app.project.export.codec = codec;
@@ -253,6 +264,27 @@ impl StageApp {
                 tracing::error!("Failed to load project {}: {e}", path.display());
                 self.status_notice = Some(format!("Open failed: {e}"));
             }
+        }
+    }
+
+    fn open_world_folder(&mut self, folder: PathBuf, attach: bool) {
+        let folder = std::path::absolute(&folder).unwrap_or(folder);
+        let name = folder.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let (mut project, save_path) = if attach {
+            (self.project.clone(), self.project_file_path.clone())
+        } else {
+            (StageProject::from_real_clips(name, "26.3".into(), Vec::new(), glam::Vec3::ZERO), None)
+        };
+        project.saved_world = Some(folder);
+        self.switch_project(project, save_path, !attach);
+    }
+
+    fn browse_world_folder(&mut self, attach: bool) {
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Select a Minecraft Java world folder")
+            .pick_folder()
+        {
+            self.open_world_folder(folder, attach);
         }
     }
 
@@ -428,12 +460,13 @@ impl StageApp {
             return;
         }
         let proj_name = clips[0].name.clone();
-        let project = StageProject::from_real_clips(
+        let mut project = StageProject::from_real_clips(
             proj_name,
             "26.3".into(),
             clips,
             glam::Vec3::new(0.0, 64.0, 0.0),
         );
+        project.saved_world = self.project.saved_world.clone();
         self.switch_project(project, None, true);
     }
 
@@ -949,7 +982,8 @@ impl eframe::App for StageApp {
         }
         self.handle_shortcuts(ctx);
 
-        if self.playing {
+        let exporting = self.session.as_ref().is_some_and(SessionEngine::is_exporting);
+        if self.playing && !exporting {
             let dt = f64::from(ctx.input(|i| i.stable_dt).clamp(0.0, 0.25));
             let next = self.project.timeline.playhead_secs + dt;
             let dur = self.project.timeline.target_duration_secs.max(1.0);
@@ -1121,6 +1155,27 @@ impl eframe::App for StageApp {
                         {
                             self.open_project_dialog();
                         }
+                        ui.menu_button("WORLD", |ui| {
+                            if ui.button("Open world as new project…").clicked() {
+                                ui.close_menu();
+                                self.browse_world_folder(false);
+                            }
+                            let can_attach = !self.project.is_demo_project();
+                            if ui.add_enabled(can_attach, egui::Button::new("Attach saved terrain…")).clicked() {
+                                ui.close_menu();
+                                self.browse_world_folder(true);
+                            }
+                            if let Some(path) = self.project.saved_world.as_ref() {
+                                ui.label(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy())
+                                    .on_hover_text(path.display().to_string());
+                                if ui.button("Remove saved terrain").clicked() {
+                                    ui.close_menu();
+                                    let mut project = self.project.clone();
+                                    project.saved_world = None;
+                                    self.switch_project(project, self.project_file_path.clone(), false);
+                                }
+                            }
+                        });
                     });
                 });
             });
@@ -1387,7 +1442,7 @@ impl eframe::App for StageApp {
             }
         }
 
-        if self.session.as_ref().is_some_and(|session| {
+        if !exporting && self.session.as_ref().is_some_and(|session| {
             session.is_streaming()
                 || self.project.look.renderer == stage_types::RenderMode::RayTracing
                     && session.renderer.lock().ray_build_pending()

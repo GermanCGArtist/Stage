@@ -1,11 +1,13 @@
 //! Stage streaming chunk world store, multi-threaded greedy mesher, far voxel LOD
 //! generator, and background mesh scheduler.
 
+mod anvil;
 pub mod dh_lod;
 mod lighting;
 pub mod lod;
 pub mod manager;
 pub mod mesher;
+mod saved_terrain;
 pub mod store;
 
 pub use dh_lod::{
@@ -13,6 +15,7 @@ pub use dh_lod::{
     discover_distant_horizons_for_replay,
 };
 pub use lod::{mesh_chunk_lod, normalize_lod_step};
+pub use anvil::SavedWorld;
 pub use manager::{WorldMeshManager, WorldMeshUpdates, WorldStats};
 pub use mesher::{
     ChunkMeshUpload, MeshBufferData, MeshKind, TerrainVertex, VERTEX_FLAG_LOD, mesh_chunk_full,

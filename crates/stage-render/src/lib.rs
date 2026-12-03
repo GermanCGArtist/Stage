@@ -16,7 +16,7 @@ pub use demo_world::build_demo_citadel_chunks;
 pub use entities::{generate_procedural_alex_skin, generate_procedural_steve_skin};
 pub use renderer::{
     HeadlessGpuContext, StageRenderer, StageViewportCallback, block_on,
-    compute_world_snapped_cascade_vp, generate_per_tile_atlas_mips, paint_callback,
+    compute_world_snapped_cascade_vp, generate_per_tile_atlas_mips, paint_callback, paint_frozen_callback,
 };
 pub use types::{
     AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, Frustum, GizmoVertex,

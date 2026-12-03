@@ -11,9 +11,11 @@ use stage_assets::BlockRegistryVisuals;
 use stage_replay::{BlockUpdate, DecodedChunk, ReplayFrameDelta};
 use stage_types::{RenderTelemetry, WorldRenderSettings};
 
+use crate::anvil::SavedWorld;
 use crate::lod::mesh_chunk_lod;
 use crate::mesher::{ChunkMeshUpload, MeshKind, mesh_chunk_full};
 use crate::store::{ChunkNeighborhood, WorldStore};
+use crate::saved_terrain::SavedTerrain;
 
 /// Batch of GPU mesh uploads and removals emitted each frame by [`WorldMeshManager`].
 #[derive(Debug, Clone, Default)]
@@ -100,6 +102,7 @@ struct ScheduledJob {
 /// RAM LRU eviction, and GPU upload batch generation.
 pub struct WorldMeshManager {
     store: WorldStore,
+    saved_terrain: Option<SavedTerrain>,
     registry: Arc<BlockRegistryVisuals>,
     settings: WorldRenderSettings,
     uploaded: HashMap<(i32, i32), UploadedMeshRecord>,
@@ -121,6 +124,7 @@ impl WorldMeshManager {
         let store = WorldStore::new(settings.keep_unloaded_chunks, settings.ram_budget_mb);
         Self {
             store,
+            saved_terrain: None,
             registry,
             settings,
             uploaded: HashMap::new(),
@@ -159,6 +163,11 @@ impl WorldMeshManager {
 
     /// Updates streaming/LOD/budget settings dynamically (e.g. from Stage's World Inspector).
     pub fn update_settings(&mut self, settings: WorldRenderSettings) {
+        if self.settings.ram_budget_mb != settings.ram_budget_mb
+            && let Some(saved) = &mut self.saved_terrain
+        {
+            saved.invalidate();
+        }
         self.store.keep_unloaded_chunks = settings.keep_unloaded_chunks;
         self.store.set_ram_budget_mb(settings.ram_budget_mb);
         self.settings = settings;
@@ -193,6 +202,11 @@ impl WorldMeshManager {
     pub fn apply_frame_delta(&mut self, delta: &ReplayFrameDelta) {
         let had_dirty = self.store.dirty_count();
         self.store.apply_frame_delta(delta);
+        if (delta.full_reset || !self.settings.keep_unloaded_chunks && !delta.unloaded_chunks.is_empty())
+            && let Some(saved) = &mut self.saved_terrain
+        {
+            saved.invalidate();
+        }
         if delta.full_reset || !delta.unloaded_chunks.is_empty() || self.store.dirty_count() != had_dirty {
             self.needs_full_scan = true;
         }
@@ -200,6 +214,7 @@ impl WorldMeshManager {
 
     /// Clears all chunks and queues GPU removals for every currently uploaded mesh.
     pub fn clear(&mut self) {
+        if let Some(saved) = &mut self.saved_terrain { saved.invalidate(); }
         for (&(cx, cz), rec) in &self.uploaded {
             self.pending_removals.push((cx, cz, rec.kind));
         }
@@ -210,6 +225,25 @@ impl WorldMeshManager {
         self.last_cam_chunk = None;
         self.last_pending_count = 0;
         self.needs_full_scan = true;
+    }
+
+    pub fn attach_saved_world(&mut self, world: SavedWorld, version: &str) {
+        self.saved_terrain = Some(SavedTerrain::new(world, version));
+    }
+
+    pub fn saved_spawn(&self) -> Option<Vec3> {
+        self.saved_terrain.as_ref().map(SavedTerrain::spawn)
+    }
+
+    pub fn load_saved_world_sync(
+        &mut self, camera: Vec3, limit: usize, cancelled: impl Fn() -> bool,
+    ) {
+        if let Some(saved) = &mut self.saved_terrain {
+            let center = ((camera.x / 16.0).floor() as i32, (camera.z / 16.0).floor() as i32);
+            self.needs_full_scan |= saved.load_sync(
+                &mut self.store, center, self.settings.render_distance_chunks.max(1), limit, cancelled,
+            );
+        }
     }
 
     /// Non-blocking per-frame pump:
@@ -230,6 +264,11 @@ impl WorldMeshManager {
         // 2. Enforce RAM budget + drain evictions
         let cam_cx = (camera_pos.x / 16.0).floor() as i32;
         let cam_cz = (camera_pos.z / 16.0).floor() as i32;
+        if let Some(saved) = &mut self.saved_terrain {
+            self.needs_full_scan |= saved.poll(
+                &mut self.store, (cam_cx, cam_cz), self.settings.render_distance_chunks.max(1),
+            );
+        }
         let protected = i32::try_from(self.settings.near_detail_chunks).unwrap_or(i32::MAX).max(2);
         self.store.evict_lru_to_budget((cam_cx, cam_cz), protected);
         self.drain_evictions(&mut updates);
@@ -316,6 +355,7 @@ impl WorldMeshManager {
     /// Computes live world streaming, mesh count, and RAM/VRAM estimates.
     pub fn has_pending_work(&self) -> bool {
         self.last_pending_count > 0
+            || self.saved_terrain.as_ref().is_some_and(SavedTerrain::active)
             || !self.in_flight.lock().is_empty()
             || !self.completed.lock().is_empty()
     }

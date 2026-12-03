@@ -225,11 +225,11 @@ pub fn mesh_chunk_full(
     let mut mask: [Option<GreedyCell>; 256] = [None; 256];
     let mut light_sources = LightSources::new(hood, registry);
 
-    for sec in center.sections() {
-        if sec.is_empty() {
+    for section_y in center.min_y().div_euclid(16)..center.max_y().div_euclid(16) {
+        if !center.section_has_blocks(section_y) {
             continue;
         }
-        let sec_base_y = sec.section_y * 16;
+        let sec_base_y = section_y * 16;
 
         // 1. Greedy pass across all 6 cardinal face directions for full-cube blocks.
         for dir in FaceDir::ALL {
@@ -250,11 +250,9 @@ pub fn mesh_chunk_full(
         //    carpets, cross-plants, rails, grass_block overlay, chests, etc.).
         for ly in 0..16usize {
             let wy = sec_base_y + ly as i32;
-            let y_off = ly << 8;
             for lz in 0..16usize {
-                let z_off = y_off | (lz << 4);
                 for lx in 0..16usize {
-                    let sid = sec.block_states[z_off | lx];
+                    let sid = center.get_block(lx, wy, lz);
                     if sid == 0 {
                         continue;
                     }

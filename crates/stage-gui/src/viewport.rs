@@ -489,6 +489,9 @@ pub fn show_viewport(
         ui.allocate_exact_size(avail.max(Vec2::new(200.0, 180.0)), Sense::click_and_drag());
 
     let is_real_replay = session.as_ref().is_some_and(|s| s.is_real_replay_loaded());
+    let is_saved_world = session.as_ref().is_some_and(|s| s.has_loaded_world()) && !is_real_replay;
+    let frozen = session.as_ref().is_some_and(|s| s.is_exporting());
+    let navigation_enabled = navigation_enabled && !frozen;
 
     state.pointer_over_viewport = ui.rect_contains_pointer(rect);
     if state.walk_active() {
@@ -605,17 +608,21 @@ pub fn show_viewport(
 
     // 2. Render live 3D wgpu HDR scene via `egui_wgpu::CallbackTrait`!
     if let Some(eng) = session {
-        let frame_params = eng.prepare_viewport_frame(
-            project,
-            camera,
-            state.orthographic_height(),
-            state.show_splines,
-            state.show_frustum,
-            elapsed_secs,
-        );
-        tod = frame_params.look.time_of_day;
-        let cb = stage_render::paint_callback(rect, Arc::clone(&eng.renderer), frame_params);
-        painter.add(cb);
+        if frozen {
+            painter.add(stage_render::paint_frozen_callback(rect, Arc::clone(&eng.renderer)));
+        } else {
+            let frame_params = eng.prepare_viewport_frame(
+                project,
+                camera,
+                state.orthographic_height(),
+                state.show_splines,
+                state.show_frustum,
+                elapsed_secs,
+            );
+            tod = frame_params.look.time_of_day;
+            let cb = stage_render::paint_callback(rect, Arc::clone(&eng.renderer), frame_params);
+            painter.add(cb);
+        }
     } else {
         painter.rect_filled(rect, CornerRadius::ZERO, palette.bg);
     }
@@ -759,12 +766,16 @@ pub fn show_viewport(
         cam_name,
         focal,
         camera.fov_deg,
-        if is_real_replay {
+        if frozen {
+            " · VIEWPORT PAUSED"
+        } else if is_real_replay {
             " · WGPU LIVE"
+        } else if is_saved_world {
+            " · SAVED WORLD"
         } else {
             " · WGPU DEMO"
         },
-        if playing { " · ● PLAY" } else { "" }
+        if playing && !frozen { " · ● PLAY" } else { "" }
     );
     paint_hud_plate(
         &painter,

@@ -1,0 +1,823 @@
+//! Read-only Minecraft Java Anvil terrain. Keep the saved section palettes
+//! packed in memory so distant chunks don't consume replay-sized voxel arrays.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use flate2::read::{GzDecoder, ZlibDecoder};
+use glam::Vec3;
+use hashbrown::HashMap;
+use stage_assets::{builtin_blockstates_tsv, parse_blockstates_tsv};
+use stage_replay::BinReader;
+
+pub(crate) type ChunkKey = (i32, i32);
+const MAX_NBT: usize = 16 * 1024 * 1024;
+const SECTOR: u64 = 4096;
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::{Compression, write::ZlibEncoder};
+    use stage_replay::{ChunkSection, DecodedChunk, ReplayFrameDelta};
+
+    use super::*;
+    use crate::store::WorldStore;
+
+    fn tag(out: &mut Vec<u8>, id: u8, name: &str) {
+        out.push(id);
+        string(out, name);
+    }
+
+    fn string(out: &mut Vec<u8>, value: &str) {
+        out.extend((value.len() as u16).to_be_bytes());
+        out.extend(value.as_bytes());
+    }
+
+    fn payload(cx: i32) -> Vec<u8> {
+        let mut nbt = Vec::new();
+        tag(&mut nbt, 10, "");
+        tag(&mut nbt, 3, "xPos");
+        nbt.extend(cx.to_be_bytes());
+        tag(&mut nbt, 3, "zPos");
+        nbt.extend(0_i32.to_be_bytes());
+        tag(&mut nbt, 9, "sections");
+        nbt.push(10);
+        nbt.extend(1_i32.to_be_bytes());
+        tag(&mut nbt, 1, "Y");
+        nbt.push((-1_i8) as u8);
+        tag(&mut nbt, 10, "block_states");
+        tag(&mut nbt, 9, "palette");
+        nbt.push(10);
+        nbt.extend(2_i32.to_be_bytes());
+        for block in ["minecraft:air", "minecraft:stone"] {
+            tag(&mut nbt, 8, "Name");
+            string(&mut nbt, block);
+            nbt.push(0);
+        }
+        tag(&mut nbt, 12, "data");
+        nbt.extend(256_i32.to_be_bytes());
+        nbt.extend(16_u64.to_be_bytes());
+        nbt.extend([0; 255 * 8]);
+        nbt.push(0);
+        for (name, light) in [("BlockLight", 0x70), ("SkyLight", 0xb0)] {
+            tag(&mut nbt, 7, name);
+            nbt.extend(2048_i32.to_be_bytes());
+            nbt.push(light);
+            nbt.extend([0; 2047]);
+        }
+        nbt.extend([0, 0]);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&nbt).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn saved_region_supplies_unrecorded_chunks_and_yields_to_replay() {
+        let directory = tempfile::tempdir().unwrap();
+        let region_dir = directory.path().join("region");
+        fs::create_dir(&region_dir).unwrap();
+        let sector_bytes = SECTOR as usize;
+        let mut region = vec![0; 4 * sector_bytes];
+        for (cx, sector) in [(-1_i32, 2), (-2, 3)] {
+            let header = cx.rem_euclid(32) as usize * 4;
+            region[header..header + 4].copy_from_slice(&[0, 0, sector as u8, 1]);
+            let chunk = payload(cx);
+            let offset = sector * sector_bytes;
+            region[offset..offset + 4].copy_from_slice(&((chunk.len() + 1) as u32).to_be_bytes());
+            region[offset + 4] = 2;
+            region[offset + 5..offset + 5 + chunk.len()].copy_from_slice(&chunk);
+        }
+        fs::write(region_dir.join("r.-1.0.mca"), region).unwrap();
+
+        let world = SavedWorld::open(directory.path()).unwrap();
+        assert_eq!(world.nearby((-1, 0), 0).count(), 1);
+        let locations: Vec<_> = world.nearby((-1, 0), u32::MAX).collect();
+        assert_eq!(
+            locations.iter().map(|loc| loc.key).collect::<Vec<_>>(),
+            [(-1, 0), (-2, 0)]
+        );
+        let states = StateIds::new(&world.version);
+        let mut files = RegionFiles::default();
+        let mut store = WorldStore::new(false, 128);
+        let mut insert_saved = |store: &mut WorldStore, loc| {
+            assert!(store.insert_saved(world.read(loc, &states, &mut files).unwrap(), (-1, 0)));
+        };
+        for &location in &locations {
+            insert_saved(&mut store, location);
+        }
+        let stone = store.get_block(-15, -16, 0);
+        assert_ne!(stone, 0);
+        assert_eq!(store.get_block(-16, -16, 0), 0);
+        assert_eq!(
+            store.get_chunk(-1, 0).unwrap().get_light(1, -16, 0),
+            (7, 11)
+        );
+
+        store.apply_frame_delta(&ReplayFrameDelta {
+            loaded_chunks: vec![DecodedChunk {
+                cx: -1,
+                cz: 0,
+                min_y: -16,
+                sections: vec![ChunkSection::empty(-1)],
+            }],
+            ..Default::default()
+        });
+        insert_saved(&mut store, locations[0]);
+        assert_eq!(store.get_block(-15, -16, 0), 0);
+        assert_eq!(store.get_block(-31, -16, 0), stone);
+
+        store.apply_frame_delta(&ReplayFrameDelta {
+            full_reset: true,
+            ..Default::default()
+        });
+        assert!(!store.contains_chunk(-1, 0));
+        assert_eq!(store.get_block(-31, -16, 0), stone);
+        insert_saved(&mut store, locations[0]);
+        assert_eq!(store.get_block(-15, -16, 0), stone);
+    }
+}
+
+pub struct SavedWorld {
+    regions: HashMap<ChunkKey, PathBuf>,
+    pub version: String,
+    pub spawn: Vec3,
+    default_sky: u8,
+}
+
+impl SavedWorld {
+    /// Accept the save root, its region directory, or a vanilla dimension folder.
+    pub fn open(path: &Path) -> Result<Self> {
+        let region_dir = if path.join("region").is_dir() {
+            path.join("region")
+        } else {
+            path.to_owned()
+        };
+        let mut regions = HashMap::new();
+        for entry in fs::read_dir(&region_dir)
+            .with_context(|| format!("Cannot read {}", region_dir.display()))?
+        {
+            let entry = entry?;
+            let filename = entry.file_name();
+            let Some(name) = filename
+                .to_str()
+                .and_then(|s| s.strip_prefix("r."))
+                .and_then(|s| s.strip_suffix(".mca"))
+            else {
+                continue;
+            };
+            let Some((x, z)) = name.split_once('.') else {
+                continue;
+            };
+            let (Ok(x), Ok(z)) = (x.parse::<i32>(), z.parse::<i32>()) else {
+                continue;
+            };
+            if x.abs_diff(0) <= 62_500 && z.abs_diff(0) <= 62_500 && entry.file_type()?.is_file() {
+                regions.insert((x, z), entry.path());
+            }
+        }
+        ensure!(
+            !regions.is_empty(),
+            "No Java Edition Anvil region files found in {}",
+            region_dir.display()
+        );
+
+        let parent = region_dir.parent().unwrap_or(path);
+        let overworld = !parent
+            .file_name()
+            .is_some_and(|name| name == "DIM-1" || name == "DIM1");
+        let fallback = regions
+            .keys()
+            .min_by_key(|&&(x, z)| (x.abs_diff(0).max(z.abs_diff(0)), x, z))
+            .map(|&(x, z)| Vec3::new(x as f32 * 512.0 + 256.0, 72.0, z as f32 * 512.0 + 256.0))
+            .unwrap();
+        let metadata_root = if overworld {
+            Some(parent)
+        } else {
+            parent.parent()
+        };
+        let metadata = metadata_root.and_then(|root| read_metadata(&root.join("level.dat")).ok());
+        let (version, spawn) = metadata.unwrap_or_else(|| ("26.3".into(), None));
+        let spawn = spawn
+            .filter(|p| {
+                overworld
+                    && regions
+                        .contains_key(&((p.x / 512.0).floor() as i32, (p.z / 512.0).floor() as i32))
+            })
+            .unwrap_or(fallback);
+        Ok(Self {
+            regions,
+            version,
+            spawn,
+            default_sky: if overworld { 15 } else { 0 },
+        })
+    }
+
+    pub(crate) fn nearby(&self, center: ChunkKey, radius: u32) -> Nearby<'_> {
+        let queued = self
+            .regions
+            .keys()
+            .filter_map(|&(rx, rz)| {
+                let x = center.0.clamp(rx * 32, rx * 32 + 31);
+                let z = center.1.clamp(rz * 32, rz * 32 + 31);
+                let distance = distance(center, (x, z));
+                (distance <= radius).then_some(Reverse((distance, Candidate::Region(rx, rz))))
+            })
+            .collect();
+        Nearby {
+            world: self,
+            center,
+            radius,
+            queued,
+        }
+    }
+
+    pub(crate) fn read(
+        &self,
+        location: ChunkLocation,
+        states: &StateIds,
+        files: &mut RegionFiles,
+    ) -> Result<SavedChunk> {
+        let ChunkLocation {
+            key: (cx, cz),
+            sector,
+            sectors,
+        } = location;
+        let region = (cx.div_euclid(32), cz.div_euclid(32));
+        let path = &self.regions[&region];
+        let file = files.open(region, path)?;
+        file.seek(SeekFrom::Start(u64::from(sector) * SECTOR))?;
+        let mut header = [0; 5];
+        file.read_exact(&mut header)?;
+        let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        ensure!(
+            len >= 1 && len <= sectors as usize * SECTOR as usize - 4,
+            "Invalid chunk length"
+        );
+        let compression = header[4];
+        let mut data = Vec::new();
+        if compression & 0x80 != 0 {
+            ensure!(len == 1, "Invalid external chunk length");
+            let path = path.with_file_name(format!("c.{cx}.{cz}.mcc"));
+            File::open(path)?
+                .take(MAX_NBT as u64 + 1)
+                .read_to_end(&mut data)?;
+        } else {
+            data.resize(len - 1, 0);
+            file.read_exact(&mut data)?;
+        }
+        let nbt = match compression & 0x7f {
+            1 => decompress(GzDecoder::new(data.as_slice()))?,
+            2 => decompress(ZlibDecoder::new(data.as_slice()))?,
+            3 => data,
+            other => bail!("Unsupported Anvil chunk compression {other}"),
+        };
+        ensure!(nbt.len() <= MAX_NBT, "Saved chunk exceeds maximum NBT size");
+        decode_chunk(&nbt, location.key, states, self.default_sky)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Candidate {
+    Region(i32, i32),
+    Chunk(ChunkLocation),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ChunkLocation {
+    pub key: ChunkKey,
+    sector: u32,
+    sectors: u8,
+}
+
+pub(crate) fn distance(a: ChunkKey, b: ChunkKey) -> u32 {
+    a.0.abs_diff(b.0).max(a.1.abs_diff(b.1))
+}
+
+pub(crate) struct Nearby<'a> {
+    world: &'a SavedWorld,
+    center: ChunkKey,
+    radius: u32,
+    queued: BinaryHeap<Reverse<(u32, Candidate)>>,
+}
+
+impl Iterator for Nearby<'_> {
+    type Item = ChunkLocation;
+
+    fn next(&mut self) -> Option<ChunkLocation> {
+        while let Some(Reverse((_, candidate))) = self.queued.pop() {
+            let (rx, rz) = match candidate {
+                Candidate::Chunk(location) => return Some(location),
+                Candidate::Region(x, z) => (x, z),
+            };
+            let mut locations = [0; 4096];
+            let path = &self.world.regions[&(rx, rz)];
+            if let Err(error) =
+                File::open(path).and_then(|mut file| file.read_exact(&mut locations))
+            {
+                tracing::warn!(%error, path = %path.display(), "Could not read Minecraft region index");
+                continue;
+            }
+            for (slot, word) in locations.chunks_exact(4).enumerate() {
+                let sector = u32::from_be_bytes([0, word[0], word[1], word[2]]);
+                let sectors = word[3];
+                if sector < 2 || sectors == 0 {
+                    continue;
+                }
+                let key = (rx * 32 + slot as i32 % 32, rz * 32 + slot as i32 / 32);
+                let distance = distance(self.center, key);
+                if distance <= self.radius {
+                    self.queued.push(Reverse((
+                        distance,
+                        Candidate::Chunk(ChunkLocation {
+                            key,
+                            sector,
+                            sectors,
+                        }),
+                    )));
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RegionFiles(HashMap<ChunkKey, File>);
+
+impl RegionFiles {
+    fn open(&mut self, key: ChunkKey, path: &Path) -> Result<&mut File> {
+        if !self.0.contains_key(&key) {
+            if self.0.len() >= 16 {
+                self.0.clear();
+            }
+            self.0.insert(key, File::open(path)?);
+        }
+        Ok(self.0.get_mut(&key).unwrap())
+    }
+}
+
+type Properties = Vec<(String, String)>;
+
+pub(crate) struct StateIds {
+    named: HashMap<String, (u32, HashMap<Properties, u32>)>,
+    unknown: u32,
+}
+
+impl StateIds {
+    pub fn new(version: &str) -> Self {
+        let mut named = HashMap::new();
+        for mut entry in parse_blockstates_tsv(builtin_blockstates_tsv(version)) {
+            entry.properties.sort_unstable();
+            let (_, variants) = named
+                .entry(entry.block_name)
+                .or_insert_with(|| (entry.state_id, HashMap::new()));
+            variants.insert(entry.properties, entry.state_id);
+        }
+        let unknown = named.get("minecraft:stone").map_or(0, |(id, _)| *id);
+        Self { named, unknown }
+    }
+
+    fn state_id(&self, state: &Nbt<'_>) -> Result<u32> {
+        let name = state
+            .get("Name")
+            .and_then(Nbt::string)
+            .context("Block palette entry has no Name")?;
+        if matches!(
+            name,
+            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+        ) {
+            return Ok(0);
+        }
+        let name = match name {
+            "minecraft:grass_path" => "minecraft:dirt_path",
+            "minecraft:grass" if !self.named.contains_key(name) => "minecraft:short_grass",
+            _ => name,
+        };
+        let Some((fallback, variants)) = self.named.get(name) else {
+            return Ok(self.unknown);
+        };
+        let mut properties: Properties = state
+            .get("Properties")
+            .and_then(Nbt::compound)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| Some(((*key).to_owned(), value.string()?.to_owned())))
+            .collect();
+        properties.sort_unstable();
+        Ok(variants.get(&properties).copied().unwrap_or(*fallback))
+    }
+}
+
+#[derive(Debug)]
+enum SavedLight {
+    Uniform(u8),
+    Nibbles(Box<[u8; 2048]>),
+}
+
+impl SavedLight {
+    fn from_nbt(value: Option<&Nbt<'_>>, fallback: u8) -> Self {
+        let Some(Nbt::Bytes(bytes)) = value else {
+            return Self::Uniform(fallback);
+        };
+        let Ok(array) = <&[u8; 2048]>::try_from(*bytes) else {
+            return Self::Uniform(fallback);
+        };
+        let first = array[0];
+        if first >> 4 == first & 15 && array.iter().all(|&b| b == first) {
+            Self::Uniform(first & 15)
+        } else {
+            Self::Nibbles(Box::new(*array))
+        }
+    }
+
+    fn at(&self, idx: usize) -> u8 {
+        match self {
+            Self::Uniform(value) => *value,
+            Self::Nibbles(values) => values[idx / 2] >> ((idx % 2) * 4) & 15,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        if matches!(self, Self::Nibbles(_)) {
+            2048
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SavedSection {
+    palette: Box<[u32]>,
+    words: Box<[u64]>,
+    bits: u32,
+    padded: bool,
+    sky: SavedLight,
+    block: SavedLight,
+}
+
+impl SavedSection {
+    fn state(&self, index: usize) -> u32 {
+        if self.words.is_empty() {
+            return self.palette[0];
+        }
+        let bits = self.bits as usize;
+        let (word, shift) = if self.padded {
+            let per_word = 64 / bits;
+            (index / per_word, index % per_word * bits)
+        } else {
+            (index * bits / 64, index * bits % 64)
+        };
+        let mut value = self.words[word] >> shift;
+        if shift + bits > 64 {
+            value |= self.words[word + 1] << (64 - shift);
+        }
+        self.palette
+            .get((value & ((1 << bits) - 1)) as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SavedChunk {
+    pub key: ChunkKey,
+    pub min_section: i32,
+    sections: Box<[Option<SavedSection>]>,
+    pub non_air_bounds: (i32, i32),
+    pub estimated_bytes: usize,
+    default_sky: u8,
+}
+
+impl SavedChunk {
+    pub fn max_y(&self) -> i32 {
+        (self.min_section + self.sections.len() as i32) * 16
+    }
+
+    pub fn section_has_blocks(&self, y: i32) -> bool {
+        self.section(y * 16)
+            .is_some_and(|s| s.palette.iter().any(|&id| id != 0))
+    }
+
+    fn section(&self, y: i32) -> Option<&SavedSection> {
+        self.sections
+            .get((y.div_euclid(16) - self.min_section) as usize)?
+            .as_ref()
+    }
+
+    pub fn get_block(&self, x: usize, y: i32, z: usize) -> u32 {
+        self.section(y).map_or(0, |sec| sec.state(voxel(x, y, z)))
+    }
+
+    pub fn get_light(&self, x: usize, y: i32, z: usize) -> (u8, u8) {
+        let idx = voxel(x, y, z);
+        self.section(y).map_or_else(
+            || {
+                (
+                    0,
+                    if y >= self.non_air_bounds.1 {
+                        self.default_sky
+                    } else {
+                        0
+                    },
+                )
+            },
+            |sec| (sec.block.at(idx), sec.sky.at(idx)),
+        )
+    }
+}
+
+fn voxel(x: usize, y: i32, z: usize) -> usize {
+    ((y as usize & 15) << 8) | (z << 4) | x
+}
+
+fn decode_chunk(
+    data: &[u8],
+    key: ChunkKey,
+    states: &StateIds,
+    default_sky: u8,
+) -> Result<SavedChunk> {
+    let root = read_root(data)?;
+    let level = root.get("Level").unwrap_or(&root);
+    for (name, coord) in [("xPos", key.0), ("zPos", key.1)] {
+        ensure!(
+            level
+                .get(name)
+                .and_then(Nbt::int)
+                .is_none_or(|n| n == coord),
+            "Chunk coordinates do not match region slot"
+        );
+    }
+    let sections = level
+        .get("sections")
+        .or_else(|| level.get("Sections"))
+        .and_then(Nbt::list)
+        .context("Chunk has no sections")?;
+    let mut parsed = Vec::new();
+    let mut bounds = (i32::MAX, i32::MIN);
+    let highest = sections
+        .iter()
+        .filter(|section| {
+            let blocks = section.get("block_states").unwrap_or(section);
+            blocks
+                .get("palette")
+                .or_else(|| blocks.get("Palette"))
+                .and_then(Nbt::list)
+                .is_some_and(|palette| {
+                    palette
+                        .iter()
+                        .any(|entry| states.state_id(entry).is_ok_and(|id| id != 0))
+                })
+        })
+        .filter_map(|section| section.get("Y")?.int())
+        .max()
+        .unwrap_or(i32::MIN);
+    for section in sections {
+        let Some(y) = section.get("Y").and_then(Nbt::int) else {
+            continue;
+        };
+        ensure!((-128..=127).contains(&y), "Invalid Anvil section height");
+        ensure!(
+            section.get("Blocks").is_none(),
+            "This save uses pre-palette chunks. Open and convert it in a modern Minecraft version first"
+        );
+        let blocks = section.get("block_states").unwrap_or(section);
+        let palette = match blocks
+            .get("palette")
+            .or_else(|| blocks.get("Palette"))
+            .and_then(Nbt::list)
+        {
+            Some(palette) => palette
+                .iter()
+                .map(|state| states.state_id(state))
+                .collect::<Result<Vec<_>>>()?,
+            None => vec![0],
+        };
+        ensure!(
+            (1..=4096).contains(&palette.len()),
+            "Invalid block palette size"
+        );
+        let bits = 4.max(usize::BITS - (palette.len() - 1).leading_zeros());
+        let (words, padded) = if palette.len() == 1 {
+            (Box::default(), true)
+        } else {
+            let Some(Nbt::Longs(raw)) = blocks.get("data").or_else(|| blocks.get("BlockStates"))
+            else {
+                bail!("Multi-state palette has no packed block data");
+            };
+            let count = raw.len() / 8;
+            let padded_count = 4096_usize.div_ceil(64 / bits as usize);
+            let contiguous_count = (4096 * bits as usize).div_ceil(64);
+            ensure!(
+                count == padded_count || count == contiguous_count,
+                "Invalid packed block array length"
+            );
+            (
+                raw.chunks_exact(8)
+                    .map(|w| u64::from_be_bytes(w.try_into().unwrap()))
+                    .collect(),
+                count == padded_count,
+            )
+        };
+        let sky = SavedLight::from_nbt(
+            section.get("SkyLight"),
+            if y >= highest { default_sky } else { 0 },
+        );
+        let block = SavedLight::from_nbt(section.get("BlockLight"), 0);
+        if palette.iter().any(|&id| id != 0) {
+            bounds.0 = bounds.0.min(y * 16);
+            bounds.1 = bounds.1.max((y + 1) * 16);
+        }
+        parsed.push((
+            y,
+            SavedSection {
+                palette: palette.into_boxed_slice(),
+                words,
+                bits,
+                padded,
+                sky,
+                block,
+            },
+        ));
+    }
+    let base = parsed.iter().map(|(y, _)| *y).min().unwrap_or(0);
+    let end = parsed.iter().map(|(y, _)| *y + 1).max().unwrap_or(base);
+    let mut saved: Box<[Option<SavedSection>]> = (base..end).map(|_| None).collect();
+    for (y, section) in parsed {
+        saved[(y - base) as usize] = Some(section);
+    }
+    let estimated_bytes = size_of::<SavedChunk>()
+        + size_of_val(saved.as_ref())
+        + saved
+            .iter()
+            .flatten()
+            .map(|s| {
+                s.palette.len() * 4 + s.words.len() * 8 + s.sky.heap_bytes() + s.block.heap_bytes()
+            })
+            .sum::<usize>();
+    Ok(SavedChunk {
+        key,
+        min_section: base,
+        sections: saved,
+        non_air_bounds: bounds,
+        estimated_bytes,
+        default_sky,
+    })
+}
+
+fn decompress(decoder: impl Read) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    decoder.take(MAX_NBT as u64 + 1).read_to_end(&mut output)?;
+    ensure!(output.len() <= MAX_NBT, "Saved NBT payload is too large");
+    Ok(output)
+}
+
+fn read_metadata(path: &Path) -> Result<(String, Option<Vec3>)> {
+    let bytes = decompress(GzDecoder::new(File::open(path)?))?;
+    let root = read_root(&bytes)?;
+    let data = root.get("Data").unwrap_or(&root);
+    let version = data
+        .get("Version")
+        .and_then(|version| version.get("Name"))
+        .and_then(Nbt::string)
+        .unwrap_or("26.3")
+        .to_owned();
+    let spawn = (|| {
+        if let Some(position) = data.get("spawn").and_then(|spawn| spawn.get("pos")) {
+            if let Nbt::Ints(bytes) = position
+                && bytes.len() == 12
+            {
+                let xyz: Vec<_> = bytes
+                    .chunks_exact(4)
+                    .map(|v| i32::from_be_bytes(v.try_into().unwrap()) as f32)
+                    .collect();
+                return Some(Vec3::new(xyz[0], xyz[1], xyz[2]));
+            }
+        }
+        Some(Vec3::new(
+            data.get("SpawnX")?.int()? as f32,
+            data.get("SpawnY")?.int()? as f32,
+            data.get("SpawnZ")?.int()? as f32,
+        ))
+    })();
+    Ok((version, spawn))
+}
+
+enum Nbt<'a> {
+    Int(i32),
+    Text(&'a str),
+    Bytes(&'a [u8]),
+    Ints(&'a [u8]),
+    Longs(&'a [u8]),
+    List(Vec<Nbt<'a>>),
+    Compound(HashMap<&'a str, Nbt<'a>>),
+    Other,
+}
+
+impl<'a> Nbt<'a> {
+    fn get(&self, name: &str) -> Option<&Self> {
+        self.compound()?.get(name)
+    }
+    fn compound(&self) -> Option<&HashMap<&'a str, Self>> {
+        if let Self::Compound(tags) = self {
+            Some(tags)
+        } else {
+            None
+        }
+    }
+    fn list(&self) -> Option<&[Self]> {
+        if let Self::List(tags) = self {
+            Some(tags)
+        } else {
+            None
+        }
+    }
+    fn string(&self) -> Option<&'a str> {
+        if let Self::Text(value) = self {
+            Some(value)
+        } else {
+            None
+        }
+    }
+    fn int(&self) -> Option<i32> {
+        if let Self::Int(value) = self {
+            Some(*value)
+        } else {
+            None
+        }
+    }
+}
+
+fn read_root(bytes: &[u8]) -> Result<Nbt<'_>> {
+    let mut reader = BinReader::new(bytes);
+    ensure!(reader.read_u8()? == 10, "Invalid NBT root");
+    nbt_text(&mut reader)?;
+    nbt_value(&mut reader, 10, 0)
+}
+
+fn nbt_text<'a>(reader: &mut BinReader<'a>) -> Result<&'a str> {
+    let len = usize::from(reader.read_u16_be()?);
+    // Java uses modified UTF-8. Keys and names read by Stage are ASCII;
+    // unrelated custom strings can be ignored without discarding the chunk.
+    Ok(std::str::from_utf8(reader.read_bytes(len)?).unwrap_or(""))
+}
+
+fn nbt_value<'a>(reader: &mut BinReader<'a>, tag: u8, depth: u8) -> Result<Nbt<'a>> {
+    ensure!(depth < 48, "NBT nesting limit exceeded");
+    Ok(match tag {
+        1 => Nbt::Int(reader.read_i8()?.into()),
+        2 => Nbt::Int(reader.read_i16_be()?.into()),
+        3 => Nbt::Int(reader.read_i32_be()?),
+        4..=6 => {
+            reader.skip(if tag == 5 { 4 } else { 8 })?;
+            Nbt::Other
+        }
+        7 | 11 | 12 => {
+            let len = usize::try_from(reader.read_i32_be()?)?;
+            let size = match tag {
+                11 => 4,
+                12 => 8,
+                _ => 1,
+            };
+            ensure!(len <= reader.remaining() / size, "Invalid NBT array length");
+            let bytes = reader.read_bytes(len * size)?;
+            match tag {
+                11 => Nbt::Ints(bytes),
+                12 => Nbt::Longs(bytes),
+                _ => Nbt::Bytes(bytes),
+            }
+        }
+        8 => Nbt::Text(nbt_text(reader)?),
+        9 => {
+            let element = reader.read_u8()?;
+            let len = reader.read_i32_be()?.max(0) as usize;
+            ensure!(
+                len <= reader.remaining().min(250_000),
+                "Invalid NBT list length"
+            );
+            let mut values = Vec::new();
+            for _ in 0..len {
+                values.push(nbt_value(reader, element, depth + 1)?);
+            }
+            Nbt::List(values)
+        }
+        10 => {
+            let mut values = HashMap::new();
+            loop {
+                let child = reader.read_u8()?;
+                if child == 0 {
+                    break;
+                }
+                let name = nbt_text(reader)?;
+                values.insert(name, nbt_value(reader, child, depth + 1)?);
+            }
+            Nbt::Compound(values)
+        }
+        _ => bail!("Unknown NBT tag {tag}"),
+    })
+}

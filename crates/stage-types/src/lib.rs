@@ -187,6 +187,8 @@ pub struct StageProject {
     pub name: String,
     pub mc_version: String,
     pub clips: Vec<FlashbackClipRef>,
+    #[serde(default)]
+    pub saved_world: Option<std::path::PathBuf>,
     pub timeline: TimelineConfig,
     pub camera_tracks: Vec<CameraTrack>,
     pub camera_cuts: Vec<CameraCut>,
@@ -224,7 +226,7 @@ impl StageProject {
 
     /// Returns true if all clips in this project are synthetic demo placeholders.
     pub fn is_demo_project(&self) -> bool {
-        self.clips
+        self.saved_world.is_none() && self.clips
             .iter()
             .all(|c| c.source_kind == ClipSourceKind::Demo)
     }
@@ -888,6 +890,7 @@ impl StageProject {
             name: "Citadel Mega-Build Timelapse".into(),
             mc_version: "1.21.4".into(),
             clips,
+            saved_world: None,
             timeline,
             camera_tracks: vec![cam_orbit, cam_hero, cam_detail],
             camera_cuts,
