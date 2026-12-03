@@ -4,6 +4,15 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Stage version tag to build
+        required: true
+        type: string
+
+env:
+  STAGE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: read
@@ -37,6 +46,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |
@@ -48,7 +59,7 @@ jobs:
           set -euo pipefail
           rustup update stable --no-self-update
           version="$(python -c 'import re; from pathlib import Path; print(re.search(r"(?m)^version = \"([^\"]+)\"", Path("Cargo.toml").read_text())[1])')"
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "$STAGE_TAG" = "v$version"
           printf 'STAGE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
       - name: Build Stage
         run: cargo +stable build --locked --release -p stage-gui
@@ -57,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           binary="target/release/${{ matrix.binary }}"
-          test "$("$binary" --version)" = "Stage $STAGE_VERSION"
+          test "$("$binary" --version | tr -d '\r')" = "Stage $STAGE_VERSION"
           python scripts/package_release.py --binary "$binary" --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" --version "$STAGE_VERSION" --output dist
       - uses: actions/upload-artifact@v4
         with:
@@ -83,6 +94,6 @@ jobs:
           set -euo pipefail
           archives=(dist/Stage-*.zip)
           test "${#archives[@]}" -eq 4
-          gh release create "$GITHUB_REF_NAME" "${archives[@]}" \
+          gh release create "$STAGE_TAG" "${archives[@]}" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest --generate-notes \
-            --title "Stage ${GITHUB_REF_NAME#v}"
+            --title "Stage ${STAGE_TAG#v}"
