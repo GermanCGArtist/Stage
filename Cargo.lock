@@ -3447,7 +3447,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stage-assets"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "hashbrown 0.15.5",
@@ -3462,7 +3462,7 @@ dependencies = [
 
 [[package]]
 name = "stage-encode"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3479,7 +3479,7 @@ dependencies = [
 
 [[package]]
 name = "stage-gui"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "stage-render"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3530,7 +3530,7 @@ dependencies = [
 
 [[package]]
 name = "stage-replay"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -3549,7 +3549,7 @@ dependencies = [
 
 [[package]]
 name = "stage-types"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "glam",
  "serde",
@@ -3559,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "stage-world"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "bytemuck",
