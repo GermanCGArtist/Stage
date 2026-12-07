@@ -46,9 +46,9 @@ def package(binary: Path, platform: str, arch: str, version: str, output: Path,
         if platform != "windows":
             os.chmod(executable, 0o755)
         if platform == "macos":
-            app = bundle.parent
-            subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
-            subprocess.run(["codesign", "--verify", "--strict", app], check=True)
+            # Sign the binary independently so the existing in-app updater can replace it.
+            subprocess.run(["codesign", "--force", "--sign", "-", executable], check=True)
+            subprocess.run(["codesign", "--verify", executable], check=True)
         shutil.copy2(ROOT / "LICENSE", root / "LICENSE")
         shutil.copy2(ROOT / "README.md", root / "README.md")
         if ffmpeg_bundle is not None:
