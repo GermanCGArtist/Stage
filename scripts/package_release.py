@@ -25,12 +25,16 @@ def package(binary: Path, platform: str, arch: str, version: str, output: Path,
             bundle = root / "Stage.app" / "Contents"
             executable = bundle / "MacOS" / "stage"
             executable.parent.mkdir(parents=True)
+            resources = bundle / "Resources"
+            resources.mkdir()
+            shutil.copy2(ROOT / "crates/stage-gui/assets/AppIcon.icns", resources / "AppIcon.icns")
             (bundle / "Info.plist").write_bytes(plistlib.dumps({
                 "CFBundleName": "Stage",
                 "CFBundleDisplayName": "Stage",
                 "CFBundleIdentifier": "com.germancgartist.stage",
                 "CFBundleExecutable": "stage",
                 "CFBundlePackageType": "APPL",
+                "CFBundleIconFile": "AppIcon.icns",
                 "CFBundleShortVersionString": version,
                 "CFBundleVersion": version,
                 "LSMinimumSystemVersion": "11.0",
@@ -42,9 +46,9 @@ def package(binary: Path, platform: str, arch: str, version: str, output: Path,
         if platform != "windows":
             os.chmod(executable, 0o755)
         if platform == "macos":
-            # Sign the Mach-O ad hoc on its native runner. The bundle stays portable.
-            subprocess.run(["codesign", "--force", "--sign", "-", executable], check=True)
-            subprocess.run(["codesign", "--verify", executable], check=True)
+            app = bundle.parent
+            subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
+            subprocess.run(["codesign", "--verify", "--strict", app], check=True)
         shutil.copy2(ROOT / "LICENSE", root / "LICENSE")
         shutil.copy2(ROOT / "README.md", root / "README.md")
         if ffmpeg_bundle is not None:

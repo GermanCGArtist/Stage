@@ -907,95 +907,30 @@ pub fn term_divider(ui: &mut egui::Ui, palette: &Palette) {
     ui.add_space(3.0);
 }
 
-/// Custom Stage 10x10 pixel emblem: camera aperture/lens inside a sharp voxel frame.
-pub fn paint_stage_emblem(ui: &mut egui::Ui, palette: &Palette, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-
-    let p = ui.painter();
-    let cell = size / 10.0;
-    let px = |gx: u8, gy: u8, gw: u8, gh: u8, col: Color32| {
-        let r = Rect::from_min_max(
-            Pos2::new(rect.left() + gx as f32 * cell, rect.top() + gy as f32 * cell),
-            Pos2::new(
-                rect.left() + (gx + gw) as f32 * cell,
-                rect.top() + (gy + gh) as f32 * cell,
-            ),
+/// Draw the application logo in the title area.
+pub fn paint_stage_emblem(ui: &mut egui::Ui, _palette: &Palette, size: f32) {
+    let id = Id::new("application-logo");
+    let existing = ui.ctx().data(|data| data.get_temp::<TextureHandle>(id));
+    let texture = existing.unwrap_or_else(|| {
+        let icon = build_window_icon();
+        let image = ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
         );
-        p.rect_filled(r, CornerRadius::ZERO, col);
-    };
-
-    // Voxel frame backdrop
-    p.rect_filled(rect, CornerRadius::ZERO, palette.bg);
-    // Sharp outer bevel frame (top/left focus, bottom/right border_hi)
-    px(0, 0, 10, 1, palette.focus);
-    px(0, 0, 1, 10, palette.focus);
-    px(0, 9, 10, 1, palette.border_hi);
-    px(9, 0, 1, 10, palette.border_hi);
-    // Camera chassis body
-    px(2, 2, 6, 6, palette.surface);
-    // Top viewfinder tally dot (amber/orange HDR indicator)
-    px(7, 2, 1, 1, palette.cf);
-    // Aperture lens ring (cyan + orchid optical housing)
-    px(3, 3, 4, 1, palette.player);
-    px(3, 6, 4, 1, palette.bot);
-    px(3, 4, 1, 2, palette.player);
-    px(6, 4, 1, 2, palette.bot);
-    // Inner dark glass + bright specular pixel glint
-    px(4, 4, 2, 2, palette.bg);
-    px(4, 4, 1, 1, palette.ink);
+        let texture = ui
+            .ctx()
+            .load_texture("application-logo", image, TextureOptions::LINEAR);
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, texture.clone()));
+        texture
+    });
+    ui.image((texture.id(), Vec2::splat(size)));
 }
 
-/// Crisp 64x64 pixel-art window/taskbar icon matching the Stage aperture pixel emblem.
+/// The application mark used in the title area and for the native window.
 pub fn build_window_icon() -> IconData {
-    const N: usize = 64;
-    let p = Palette::for_preset(ThemePreset::SynthTerminal);
-    let mut rgba_buf = vec![0u8; N * N * 4];
-
-    for y in 0..N {
-        for x in 0..N {
-            let color = if !(2..62).contains(&x) || !(2..62).contains(&y) {
-                p.bg
-            } else {
-                let gx = (x - 2) / 6;
-                let gy = (y - 2) / 6;
-
-                if gy == 9 || gx == 9 {
-                    p.border_hi
-                } else if gy == 0 || gx == 0 {
-                    p.focus
-                } else if gx == 7 && gy == 2 {
-                    p.cf
-                } else if gx == 4 && gy == 4 {
-                    p.ink
-                } else if (4..=5).contains(&gx) && (4..=5).contains(&gy) {
-                    p.bg
-                } else if ((3..=6).contains(&gx) && gy == 3) || (gx == 3 && (4..=5).contains(&gy)) {
-                    p.player
-                } else if ((3..=6).contains(&gx) && gy == 6) || (gx == 6 && (4..=5).contains(&gy)) {
-                    p.bot
-                } else if (2..=7).contains(&gx) && (2..=7).contains(&gy) {
-                    p.surface
-                } else {
-                    p.bg
-                }
-            };
-
-            let idx = (y * N + x) * 4;
-            rgba_buf[idx] = color.r();
-            rgba_buf[idx + 1] = color.g();
-            rgba_buf[idx + 2] = color.b();
-            rgba_buf[idx + 3] = 255;
-        }
-    }
-
-    IconData {
-        rgba: rgba_buf,
-        width: N as u32,
-        height: N as u32,
-    }
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .expect("the application logo must be a valid PNG")
 }
 
 #[cfg(test)]
@@ -1010,8 +945,8 @@ mod tests {
             let _ = Palette::for_preset(preset);
         }
         let icon = build_window_icon();
-        assert_eq!(icon.width, 64);
-        assert_eq!(icon.height, 64);
-        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert_eq!(icon.width, 512);
+        assert_eq!(icon.height, 512);
+        assert_eq!(icon.rgba.len(), 512 * 512 * 4);
     }
 }

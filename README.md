@@ -1,5 +1,7 @@
 # Stage
 
+<img src="crates/stage-gui/assets/icon.png" width="112" alt="Stage logo">
+
 Stage turns Minecraft Flashback recordings into cinematic timelapses. It stitches replay clips, renders them with Minecraft assets, and lets you edit cameras, playback speed, and lighting before exporting a video.
 
 ## Run Stage
