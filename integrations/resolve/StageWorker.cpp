@@ -153,7 +153,8 @@ bool StageWorker::read(void* output, std::size_t length, const std::function<boo
 }
 
 StageWorker::Result StageWorker::render(const std::filesystem::path& executable, const std::string& request,
-                                       std::size_t frame_bytes, const std::function<bool()>& cancelled) {
+                                       std::size_t frame_bytes, const std::function<bool()>& cancelled,
+                                       const std::function<void(LoadPhase)>& progress) {
     error.clear();
     if (cancelled()) return Result::cancelled;
     if (process_.value && WaitForSingleObject(process_.value, 0) == WAIT_OBJECT_0) stop();
@@ -173,8 +174,23 @@ StageWorker::Result StageWorker::render(const std::filesystem::path& executable,
     const auto deadline = std::chrono::steady_clock::now() + 180s;
     std::array<std::uint8_t, 5> header{};
     if (!read(header.data(), header.size(), cancelled, deadline)) return failed();
-    const auto payload_size = std::uint32_t(header[1]) | (std::uint32_t(header[2]) << 8)
-        | (std::uint32_t(header[3]) << 16) | (std::uint32_t(header[4]) << 24);
+    auto size = [&] {
+        return std::uint32_t(header[1]) | (std::uint32_t(header[2]) << 8)
+            | (std::uint32_t(header[3]) << 16) | (std::uint32_t(header[4]) << 24);
+    };
+    auto last_phase = LoadPhase::idle;
+    while (header[0] == 2 && size() == 1) {
+        LoadPhase phase{};
+        if (!read(&phase, sizeof(phase), cancelled, deadline)) return failed();
+        if (phase <= last_phase || phase > LoadPhase::frame) {
+            error = "The Stage worker returned an invalid loading phase.";
+            return failed();
+        }
+        last_phase = phase;
+        if (progress) progress(phase);
+        if (!read(header.data(), header.size(), cancelled, deadline)) return failed();
+    }
+    const auto payload_size = size();
     if (header[0] == 0 && payload_size == frame_bytes + sizeof(base_angles)) {
         pixels.resize(frame_bytes);
         if (!read(base_angles, sizeof(base_angles), cancelled, deadline)) return failed();

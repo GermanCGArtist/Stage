@@ -19,14 +19,18 @@ For manual installation, copy the bundle into `C:\Program Files\Common Files\OFX
 1. Drag **Stage** from **Effects Library → Open FX → Generators** onto the Edit timeline.
 2. Select the clip and open **Inspector → Video → Generator**. Click **Import Flashback Replay** and choose a Flashback ZIP. Each Stage clip can open its own ZIP. Use **Browse Stage Project** to bring in an already edited `.stage.json` project. Keep the source files accessible and install the matching Minecraft client for its vanilla assets.
 3. Trim or extend the clip. Directly imported replays play at their recorded speed. **Source Offset (s)** moves the point where Stage starts sampling. Moving the clip on the timeline preserves its source timing. Requests outside the source hold the nearest endpoint.
-4. Keyframe camera offsets, FOV, and exposure in the Inspector. Enable the time-of-day or rain switches to override the source sky. **Reload Stage Source** rereads the file while retaining Resolve keyframes.
+4. Drag the numeric sliders in the Inspector to adjust camera offsets, FOV, exposure, or timing. Enter a value directly for larger offsets. Enable the time-of-day or rain switches to override the source sky. **Reload Stage Source** rereads the file while retaining Resolve keyframes.
 5. Render from Resolve’s Deliver page. Use Resolve’s render cache for playback on heavier scenes.
 
 ## Fly the camera in the viewer
 
-Select the Stage clip and switch the timeline viewer to **Open FX Overlay**. Click the center reticle to activate camera controls. Drag in the viewer to look around, use **W/A/S/D** to move, and use **Q/E** to descend or rise. Press **Esc** or **Enter** to leave camera mode and keep your changes.
+Select the Stage clip and switch the timeline viewer to **Open FX Overlay**. Click the center reticle to activate camera controls. Drag in the viewer to look around, use **W/A/S/D** to move, and use **Q/E** to descend or rise. Press **Esc** or **Enter**, or click outside the viewer, to leave camera mode and keep your changes.
 
 Viewer navigation updates the same position and rotation offsets as the Inspector. If an offset is already animated, navigation edits that offset at the current frame. The reticle and instructions appear in the viewer overlay only.
+
+## Loading a source
+
+The replay and project pickers show a cancellable progress window for the first frame. The five stages cover opening the source, starting graphics, loading Minecraft assets, preparing replay and terrain, and rendering. With **Open FX Overlay** visible, Stage can also show the current loading stage over the viewer during a cold load. Loading feedback stays out of the exported frames.
 
 ## Verify the host
 

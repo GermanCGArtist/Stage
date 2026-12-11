@@ -15,6 +15,7 @@
 class StageWorker {
 public:
     enum class Result { frame, cancelled, error };
+    enum class LoadPhase : std::uint8_t { idle, source, graphics, assets, world, frame };
 
     StageWorker() = default;
     ~StageWorker();
@@ -22,7 +23,8 @@ public:
     StageWorker& operator=(const StageWorker&) = delete;
 
     Result render(const std::filesystem::path& executable, const std::string& request,
-                  std::size_t frame_bytes, const std::function<bool()>& cancelled);
+                  std::size_t frame_bytes, const std::function<bool()>& cancelled,
+                  const std::function<void(LoadPhase)>& progress = {});
 
     std::vector<std::uint8_t> pixels;
     float base_angles[2]{};

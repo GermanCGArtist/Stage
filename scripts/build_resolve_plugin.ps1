@@ -36,7 +36,7 @@ $null = New-Item -ItemType Directory -Force -Path $bundle
 
 Push-Location $output
 try {
-    $build = 'call "{0}" >nul && cl /nologo /DWIN32 /W4 /WX /EHsc /O2 /std:c++17 /LD /MT /I"{1}" /Fe"{2}\{3}.ofx" {4} /link /IMPLIB:{3}.lib Comdlg32.lib User32.lib' -f $vcvars, $headers, $bundle, $name, $sources
+    $build = 'call "{0}" >nul && cl /nologo /DWIN32 /W4 /WX /EHsc /O2 /std:c++17 /LD /MT /I"{1}" /Fe"{2}\{3}.ofx" {4} /link /IMPLIB:{3}.lib Comdlg32.lib User32.lib Ole32.lib Uuid.lib' -f $vcvars, $headers, $bundle, $name, $sources
     & cmd.exe /d /c $build
     if ($LASTEXITCODE -ne 0) {
         throw "Resolve plugin build failed with exit code $LASTEXITCODE."

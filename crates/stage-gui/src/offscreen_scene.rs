@@ -54,7 +54,7 @@ impl OffscreenScene {
         cached_assets: Option<(Arc<TextureAtlas>, Arc<BlockRegistryVisuals>)>,
         skins: PlayerSkinBank,
     ) -> Result<Self> {
-        Self::with_replay(project, cached_assets, skins, None)
+        Self::with_replay(project, cached_assets, skins, None, || Ok(()))
     }
 
     pub(crate) fn with_replay(
@@ -62,6 +62,7 @@ impl OffscreenScene {
         cached_assets: Option<(Arc<TextureAtlas>, Arc<BlockRegistryVisuals>)>,
         mut skins: PlayerSkinBank,
         player: Option<VirtualTimelinePlayer>,
+        loading_assets: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
         let gpu = HeadlessGpuContext::for_mode(project.look.renderer)
             .context("Failed to initialize the offscreen graphics device")?;
@@ -76,6 +77,7 @@ impl OffscreenScene {
             .clips
             .iter()
             .any(|clip| clip.enabled && clip.source_kind != ClipSourceKind::Demo);
+        loading_assets()?;
         let replay = if project.saved_world.is_none() && !has_replay {
             if project.clips.iter().any(|clip| clip.enabled) {
                 for chunk in build_demo_citadel_chunks() {

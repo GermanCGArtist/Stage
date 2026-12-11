@@ -1,6 +1,7 @@
 #include "StageWorker.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <commdlg.h>
 #include <cstdio>
@@ -11,8 +12,11 @@
 #include <locale>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <shlobj.h>
 #include <sstream>
 #include <string_view>
+#include <utility>
 
 #include "ofxImageEffect.h"
 #include "ofxDrawSuite.h"
@@ -37,21 +41,31 @@ struct Control {
     double initial;
     double minimum;
     double maximum;
+    double slider_minimum;
+    double slider_maximum;
+    double increment;
 };
 
 constexpr Control controls[] = {
-    {"offset", "Source Offset (s)", 0, -86400, 86400},
-    {"x", "Camera X Offset", 0, -30000000, 30000000},
-    {"y", "Camera Y Offset", 0, -4096, 4096},
-    {"z", "Camera Z Offset", 0, -30000000, 30000000},
-    {"yaw", "Yaw Offset", 0, -3600, 3600},
-    {"pitch", "Pitch Offset", 0, -180, 180},
-    {"roll", "Roll Offset", 0, -3600, 3600},
-    {"fov", "FOV Offset", 0, -180, 180},
-    {"exposure", "Exposure Offset (EV)", 0, -16, 16},
-    {"time_of_day", "Time of Day (h)", 12, 0, 24},
-    {"rain", "Rain Amount", 0, 0, 1},
+    {"offset", "Source Offset (s)", 0, -86400, 86400, -60, 60, 0.1},
+    {"x", "Camera X Offset", 0, -30000000, 30000000, -128, 128, 0.25},
+    {"y", "Camera Y Offset", 0, -4096, 4096, -64, 64, 0.25},
+    {"z", "Camera Z Offset", 0, -30000000, 30000000, -128, 128, 0.25},
+    {"yaw", "Yaw Offset", 0, -3600, 3600, -180, 180, 0.5},
+    {"pitch", "Pitch Offset", 0, -180, 180, -90, 90, 0.5},
+    {"roll", "Roll Offset", 0, -3600, 3600, -180, 180, 0.5},
+    {"fov", "FOV Offset", 0, -180, 180, -45, 45, 0.5},
+    {"exposure", "Exposure Offset (EV)", 0, -16, 16, -4, 4, 0.05},
+    {"time_of_day", "Time of Day (h)", 12, 0, 24, 0, 24, 0.1},
+    {"rain", "Rain Amount", 0, 0, 1, 0, 1, 0.01},
 };
+
+using LoadPhase = StageWorker::LoadPhase;
+constexpr const char* load_labels[] = {"", "Opening Stage source", "Starting graphics",
+    "Loading Minecraft assets", "Preparing replay and terrain", "Rendering first frame"};
+constexpr const wchar_t* wide_load_labels[] = {L"", L"Opening Stage source", L"Starting graphics",
+    L"Loading Minecraft assets", L"Preparing replay and terrain", L"Rendering first frame"};
+constexpr auto phase_count = static_cast<unsigned>(LoadPhase::frame);
 
 HMODULE module;
 OfxHost* host;
@@ -75,11 +89,61 @@ void trace(const char* event, double value = 0) {
 
 struct Instance {
     StageWorker worker;
+    std::mutex worker_mutex;
+    std::atomic<LoadPhase> loading{LoadPhase::idle};
     std::string message;
     std::mutex camera_mutex;
     double camera_time = std::numeric_limits<double>::quiet_NaN();
     double base_yaw = 0;
     double base_pitch = 0;
+};
+
+struct Loading {
+    std::atomic<LoadPhase>& phase;
+    explicit Loading(Instance& state) : phase(state.loading) {}
+    ~Loading() { phase.store(LoadPhase::idle); }
+    void update(LoadPhase value) { phase.store(value); }
+};
+
+struct ImportProgress {
+    HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    IProgressDialog* dialog = nullptr;
+
+    explicit ImportProgress(HWND parent) {
+        if (!parent || (FAILED(com) && com != RPC_E_CHANGED_MODE)) return;
+        if (FAILED(CoCreateInstance(CLSID_ProgressDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&dialog)))) return;
+        dialog->SetTitle(L"Loading Stage");
+        if (FAILED(dialog->StartProgressDialog(parent, nullptr,
+                PROGDLG_MODAL | PROGDLG_NOTIME | PROGDLG_NOMINIMIZE, nullptr))) {
+            dialog->Release();
+            dialog = nullptr;
+            return;
+        }
+        update(LoadPhase::source);
+    }
+
+    ~ImportProgress() {
+        close();
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
+
+    void close() {
+        if (dialog) {
+            dialog->StopProgressDialog();
+            dialog->Release();
+            dialog = nullptr;
+        }
+    }
+
+    void update(LoadPhase phase) const {
+        const auto step = static_cast<unsigned>(phase);
+        wchar_t status[32];
+        swprintf_s(status, L"Step %u of %u", step, phase_count);
+        dialog->SetLine(1, wide_load_labels[step], FALSE, nullptr);
+        dialog->SetLine(2, status, FALSE, nullptr);
+        dialog->SetProgress(step - 1, phase_count);
+    }
 };
 
 struct OutputImage {
@@ -159,19 +223,26 @@ void define_parameters(OfxImageEffectHandle effect) {
         props->propSetDouble(numeric, kOfxParamPropDefault, 0, control.initial);
         props->propSetDouble(numeric, kOfxParamPropMin, 0, control.minimum);
         props->propSetDouble(numeric, kOfxParamPropMax, 0, control.maximum);
+        props->propSetDouble(numeric, kOfxParamPropDisplayMin, 0, control.slider_minimum);
+        props->propSetDouble(numeric, kOfxParamPropDisplayMax, 0, control.slider_maximum);
+        props->propSetDouble(numeric, kOfxParamPropIncrement, 0, control.increment);
         props->propSetInt(numeric, kOfxParamPropAnimates, 0, 1);
         props->propSetInt(numeric, kOfxParamPropPluginMayWrite, 0, 1);
     }
 }
 
-std::string browse_source(bool replay) {
-    std::wstring filename(32768, L'\0');
+HWND resolve_window() {
     const auto window = GetForegroundWindow();
     DWORD owner_process = 0;
     GetWindowThreadProcessId(window, &owner_process);
+    return owner_process == GetCurrentProcessId() ? window : nullptr;
+}
+
+std::string browse_source(bool replay) {
+    std::wstring filename(32768, L'\0');
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
-    dialog.hwndOwner = owner_process == GetCurrentProcessId() ? window : nullptr;
+    dialog.hwndOwner = resolve_window();
     dialog.lpstrTitle = replay ? L"Import Flashback Replay" : L"Open Stage Project";
     dialog.lpstrFilter = replay ? L"Flashback replays (*.zip)\0*.zip\0"
                                  : L"Stage projects (*.stage.json)\0*.stage.json\0";
@@ -206,13 +277,14 @@ void json_string(std::ostream& out, std::string_view value) {
 }
 
 std::string frame_request(OfxImageEffectHandle effect, const char* path, double time,
-                          double fps, int width, int height) {
+                          double fps, int width, int height, std::optional<int> revision = {}) {
     std::ostringstream json;
     json.imbue(std::locale::classic());
     json << std::setprecision(std::numeric_limits<double>::max_digits10);
     json << "{\"project\":";
     json_string(json, path);
-    json << ",\"revision\":" << value_at<int>(effect, revision_parameter, time)
+    json << ",\"progress\":true,\"revision\":"
+         << (revision ? *revision : value_at<int>(effect, revision_parameter, time))
          << ",\"width\":" << width << ",\"height\":" << height
          << ",\"seconds\":" << time / fps + number_at(effect, controls[0], time)
          << ",\"position\":[" << number_at(effect, controls[1], time) << ','
@@ -227,6 +299,38 @@ std::string frame_request(OfxImageEffectHandle effect, const char* path, double 
     }
     json << "}\n";
     return json.str();
+}
+
+bool prepare_source(OfxImageEffectHandle effect, OfxPropertySetHandle in, const char* path,
+                    std::optional<int> revision = {}) {
+    double time = 0, fps = 0;
+    props->propGetDouble(in, kOfxPropTime, 0, &time);
+    props->propGetDouble(effect_properties(effect), kOfxImageEffectPropFrameRate, 0, &fps);
+    if (!std::isfinite(time) || !std::isfinite(fps) || fps <= 0) return true;
+    auto& state = *instance(effect);
+    // Resolve may be finishing another frame. Let its normal render action load the source.
+    std::unique_lock lock(state.worker_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return true;
+    ImportProgress dialog(resolve_window());
+    if (!dialog.dialog) return true;
+    constexpr int width = 320, height = 180;
+    const auto request = frame_request(effect, path, time, fps, width, height, revision);
+    if (request.size() > 64 * 1024) return true;
+    Loading loading(state);
+    loading.update(LoadPhase::source);
+    const auto result = state.worker.render(worker_path(), request, width * height * 4,
+        [&] { return dialog.dialog->HasUserCancelled() != FALSE; },
+        [&](LoadPhase phase) {
+            loading.update(phase);
+            dialog.update(phase);
+        });
+    if (result == StageWorker::Result::error) {
+        const auto error = state.worker.error;
+        lock.unlock();
+        dialog.close();
+        if (messages) messages->message(effect, kOfxMessageError, "stage-source", "%s", error.c_str());
+    }
+    return result == StageWorker::Result::frame;
 }
 
 void show_message(OfxImageEffectHandle effect, Instance& state, const std::string& message) {
@@ -266,6 +370,7 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle in) {
     if (!buffer || !depth || std::strcmp(depth, kOfxBitDepthFloat) != 0) return kOfxStatErrFormat;
 
     auto& state = *instance(effect);
+    std::lock_guard worker_lock(state.worker_mutex);
     const int width = bounds[2] - bounds[0];
     const int height = bounds[3] - bounds[1];
     trace("output width", width);
@@ -294,8 +399,10 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle in) {
         const auto request = frame_request(effect, path, time, fps, width, height);
         trace("worker frame requested", time);
         if (request.size() > 64 * 1024) return kOfxStatErrValue;
+        Loading loading(state);
         const auto result = state.worker.render(worker_path(), request, static_cast<std::size_t>(size),
-                                                [&] { return effects->abort(effect) != 0; });
+            [&] { return effects->abort(effect) != 0; },
+            [&](LoadPhase phase) { loading.update(phase); });
         if (result == StageWorker::Result::cancelled) return kOfxStatOK;
         if (result == StageWorker::Result::error) {
             show_message(effect, state, state.worker.error);
@@ -323,10 +430,109 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle in) {
     return kOfxStatOK;
 }
 
+struct Movement {
+    int forward = 0;
+    int right = 0;
+    int up = 0;
+    bool any() const { return forward || right || up; }
+};
+
+Movement movement_for_key(int key) {
+    if (key >= 'a' && key <= 'z') key -= 'a' - 'A';
+    return {(key == 'W') - (key == 'S'), (key == 'D') - (key == 'A'), (key == 'E') - (key == 'Q')};
+}
+
+struct ViewerKeyboard {
+    OfxInteractHandle overlay = nullptr;
+    HWND foreground = nullptr;
+    HWND focus = nullptr;
+    HHOOK hook = nullptr;
+    std::mutex mutex;
+    Movement pending;
+    bool leaving = false;
+    bool enabled = false;
+
+    ~ViewerKeyboard() { if (hook) UnhookWindowsHookEx(hook); }
+};
+
+thread_local std::weak_ptr<ViewerKeyboard> viewer_keyboard;
+
+bool route_viewer_message(ViewerKeyboard& keyboard, MSG& message, HWND foreground, HWND focus,
+                          bool shortcut_modifier) {
+    std::lock_guard lock(keyboard.mutex);
+    if (message.message == WM_LBUTTONDOWN || message.message == WM_RBUTTONDOWN
+        || message.message == WM_MBUTTONDOWN || message.message == WM_NCLBUTTONDOWN) {
+        // Only a subsequent OpenFX pen action can rearm the keyboard after a click.
+        keyboard.enabled = false;
+        keyboard.pending = {};
+        return false;
+    }
+    if (!keyboard.enabled || message.message != WM_KEYDOWN || shortcut_modifier
+        || keyboard.foreground != foreground || keyboard.focus != focus || keyboard.focus != message.hwnd) {
+        return false;
+    }
+    const auto key = static_cast<int>(message.wParam);
+    const bool exiting = key == VK_ESCAPE || key == VK_RETURN;
+    const auto movement = movement_for_key(key);
+    if (!exiting && !movement.any()) return false;
+    keyboard.leaving = exiting;
+    constexpr int max_steps = 24;
+    keyboard.pending.forward = std::clamp(keyboard.pending.forward + movement.forward, -max_steps, max_steps);
+    keyboard.pending.right = std::clamp(keyboard.pending.right + movement.right, -max_steps, max_steps);
+    keyboard.pending.up = std::clamp(keyboard.pending.up + movement.up, -max_steps, max_steps);
+    message.message = WM_NULL;
+    return true;
+}
+
+LRESULT CALLBACK viewer_message(int code, WPARAM remove, LPARAM raw) {
+    if (code == HC_ACTION && remove == PM_REMOVE) {
+        if (auto keyboard = viewer_keyboard.lock()) {
+            auto& message = *reinterpret_cast<MSG*>(raw);
+            const bool shortcut = message.message == WM_KEYDOWN &&
+                (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0
+                 || GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0);
+            if (route_viewer_message(*keyboard, message, GetForegroundWindow(), GetFocus(), shortcut)) {
+                interacts->interactRedraw(keyboard->overlay);
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, remove, raw);
+}
+
 struct ViewerCamera {
     bool active = false;
     bool dragging = false;
+    bool handling_keyboard = false;
     OfxPointD previous{};
+    std::shared_ptr<ViewerKeyboard> keyboard;
+
+    void arm_keyboard(OfxInteractHandle overlay) {
+        const auto foreground = resolve_window();
+        const auto focus = GetFocus();
+        if (!foreground || !focus || GetAncestor(focus, GA_ROOT) != foreground
+            || GetWindowThreadProcessId(focus, nullptr) != GetCurrentThreadId()) return;
+        if (!keyboard || keyboard->focus != focus) {
+            keyboard.reset();
+            if (!viewer_keyboard.expired()) return;
+            auto input = std::make_shared<ViewerKeyboard>();
+            input->foreground = foreground;
+            input->focus = focus;
+            input->overlay = overlay;
+            input->hook = SetWindowsHookExW(WH_GETMESSAGE, viewer_message, nullptr, GetCurrentThreadId());
+            trace("camera keyboard hook", input->hook ? 1 : 0);
+            if (!input->hook) return;
+            viewer_keyboard = input;
+            keyboard = std::move(input);
+        }
+        std::lock_guard lock(keyboard->mutex);
+        keyboard->enabled = true;
+        keyboard->leaving = false;
+    }
+
+    void deactivate() {
+        active = dragging = false;
+        keyboard.reset();
+    }
 };
 
 struct CameraEdit {
@@ -350,11 +556,41 @@ void set_offset(OfxImageEffectHandle effect, const Control& control, double time
     }
 }
 
-void draw_camera(OfxPropertySetHandle in, OfxPointD center, const double* scale, bool active) {
+void draw_camera(OfxPropertySetHandle in, OfxPointD center, const double* scale, const double* size,
+                 bool active, LoadPhase phase) {
     void* raw_context = nullptr;
     if (props->propGetPointer(in, kOfxInteractPropDrawContext, 0, &raw_context) != kOfxStatOK
         || !raw_context) return;
     const auto context = static_cast<OfxDrawContextHandle>(raw_context);
+    if (phase != LoadPhase::idle) {
+        const OfxPointD picture[] = {{center.x - size[0] / 2, center.y - size[1] / 2},
+                                    {center.x + size[0] / 2, center.y + size[1] / 2}};
+        const double half_width = 145 * scale[0], half_height = 48 * scale[1];
+        const OfxPointD panel[] = {{center.x - half_width, center.y - half_height},
+                                  {center.x + half_width, center.y + half_height}};
+        const OfxRGBAColourF backdrop{0.025f, 0.03f, 0.04f, 0.98f},
+            background{0.055f, 0.065f, 0.08f, 1.0f}, foreground{1, 1, 1, 1},
+            accent{0.25f, 0.9f, 1.0f, 1.0f}, track{0.22f, 0.26f, 0.32f, 1.0f};
+        draw->setColour(context, &backdrop);
+        draw->draw(context, kOfxDrawPrimitiveRectangle, picture, 2);
+        draw->setColour(context, &background);
+        draw->draw(context, kOfxDrawPrimitiveRectangle, panel, 2);
+        const auto step = static_cast<unsigned>(phase);
+        const auto label = std::string(load_labels[step]) + "  " + std::to_string(step)
+            + "/" + std::to_string(phase_count);
+        const OfxPointD label_pos{center.x, center.y + 11 * scale[1]};
+        draw->setColour(context, &foreground);
+        draw->drawText(context, label.c_str(), &label_pos, kOfxDrawTextAlignmentCenterH);
+        const double width = 118 * scale[0];
+        OfxPointD bar[] = {{center.x - width, center.y - 20 * scale[1]},
+                          {center.x + width, center.y - 14 * scale[1]}};
+        draw->setColour(context, &track);
+        draw->draw(context, kOfxDrawPrimitiveRectangle, bar, 2);
+        bar[1].x = bar[0].x + 2 * width * step / phase_count;
+        draw->setColour(context, &accent);
+        draw->draw(context, kOfxDrawPrimitiveRectangle, bar, 2);
+        return;
+    }
     const double x = 14 * scale[0], y = 14 * scale[1];
     const OfxPointD ring[] = {{center.x - x, center.y - y}, {center.x + x, center.y + y}};
     const OfxPointD cross[] = {{center.x - x / 2, center.y}, {center.x + x / 2, center.y},
@@ -369,6 +605,55 @@ void draw_camera(OfxPropertySetHandle in, OfxPointD center, const double* scale,
     draw->drawText(context, active ? "WASD move  |  Q/E height  |  drag to look  |  Esc exit"
                                    : "Click to fly the Stage camera",
                    &label, kOfxDrawTextAlignmentCenterH);
+}
+
+bool camera_angles(Instance& state, double time, double& yaw, double& pitch) {
+    std::lock_guard lock(state.camera_mutex);
+    if (!std::isfinite(state.camera_time) || std::abs(state.camera_time - time) > 0.001) return false;
+    yaw = state.base_yaw;
+    pitch = state.base_pitch;
+    return true;
+}
+
+void move_camera(OfxImageEffectHandle effect, double time, double base_yaw, double base_pitch,
+                 Movement movement) {
+    constexpr double radians = 0.017453292519943295;
+    constexpr double step = 1.6;
+    const double yaw = (base_yaw + number_at(effect, controls[4], time)) * radians;
+    const double pitch = (base_pitch + number_at(effect, controls[5], time)) * radians;
+    const double delta[] = {
+        movement.forward * std::sin(yaw) * std::cos(pitch) + movement.right * std::cos(yaw),
+        movement.forward * std::sin(pitch) + movement.up,
+        -movement.forward * std::cos(yaw) * std::cos(pitch) + movement.right * std::sin(yaw)
+    };
+    CameraEdit edit(effect);
+    for (std::size_t axis = 0; axis < std::size(delta); ++axis) {
+        if (std::abs(delta[axis]) < 0.000001) continue;
+        const auto& control = controls[axis + 1];
+        set_offset(effect, control, time, number_at(effect, control, time) + delta[axis] * step);
+    }
+}
+
+void apply_viewer_keys(ViewerCamera& viewer, Instance& state, OfxImageEffectHandle effect, double time) {
+    if (!viewer.keyboard || viewer.handling_keyboard) return;
+    Movement movement;
+    bool leave;
+    {
+        std::lock_guard lock(viewer.keyboard->mutex);
+        movement = std::exchange(viewer.keyboard->pending, {});
+        leave = viewer.keyboard->leaving || !viewer.keyboard->enabled;
+    }
+    if (leave) {
+        viewer.deactivate();
+        return;
+    }
+    double yaw, pitch;
+    if (movement.any() && camera_angles(state, time, yaw, pitch)) {
+        // The Windows callback only queues events. Parameter changes belong to OFX actions.
+        viewer.handling_keyboard = true;
+        struct Reset { bool& flag; ~Reset() { flag = false; } } reset{viewer.handling_keyboard};
+        move_camera(effect, time, yaw, pitch, movement);
+    }
 }
 
 OfxStatus camera_interact(const char* action, const void* handle, OfxPropertySetHandle in,
@@ -393,7 +678,7 @@ OfxStatus camera_interact(const char* action, const void* handle, OfxPropertySet
         return kOfxStatOK;
     }
     if (name == kOfxInteractActionLoseFocus) {
-        viewer.active = viewer.dragging = false;
+        viewer.deactivate();
         interacts->interactRedraw(overlay);
         return kOfxStatOK;
     }
@@ -402,7 +687,7 @@ OfxStatus camera_interact(const char* action, const void* handle, OfxPropertySet
     if (key_action && viewer.active) {
         check(props->propGetInt(in, kOfxPropKeySym, 0, &key));
         if (key == kOfxKey_Escape || key == kOfxKey_Return) {
-            viewer.active = viewer.dragging = false;
+            viewer.deactivate();
             interacts->interactRedraw(overlay);
             return kOfxStatOK;
         }
@@ -415,7 +700,9 @@ OfxStatus camera_interact(const char* action, const void* handle, OfxPropertySet
         return kOfxStatReplyDefault;
     }
     const auto* path = value_at<char*>(effect, project_parameter, time);
-    if (!path || !*path) return kOfxStatReplyDefault;
+    auto& state = *instance(effect);
+    const auto phase = state.loading.load();
+    if ((!path || !*path) && phase == LoadPhase::idle) return kOfxStatReplyDefault;
 
     double size[2]{}, origin[2]{}, scale[2]{1, 1};
     const auto effect_props = effect_properties(effect);
@@ -435,9 +722,11 @@ OfxStatus camera_interact(const char* action, const void* handle, OfxPropertySet
     if (!(size[0] > 0 && size[1] > 0 && scale[0] > 0 && scale[1] > 0)) return kOfxStatReplyDefault;
     const OfxPointD center{origin[0] + size[0] / 2, origin[1] + size[1] / 2};
     if (name == kOfxInteractActionDraw) {
-        draw_camera(in, center, scale, viewer.active);
+        if (phase == LoadPhase::idle) apply_viewer_keys(viewer, state, effect, time);
+        draw_camera(in, center, scale, size, viewer.active, phase);
         return kOfxStatOK;
     }
+    if (phase != LoadPhase::idle) return kOfxStatReplyDefault;
     if (name == kOfxInteractActionPenUp && viewer.dragging) {
         viewer.dragging = false;
         return kOfxStatOK;
@@ -450,21 +739,14 @@ OfxStatus camera_interact(const char* action, const void* handle, OfxPropertySet
             || std::abs(position.y - center.y) > 24 * scale[1])) return kOfxStatReplyDefault;
         viewer.active = viewer.dragging = true;
         viewer.previous = position;
+        viewer.arm_keyboard(overlay);
         interacts->interactRedraw(overlay);
         return kOfxStatOK;
     }
     if (!viewer.active) return kOfxStatReplyDefault;
 
-    auto& state = *instance(effect);
     double base_yaw, base_pitch;
-    {
-        std::lock_guard lock(state.camera_mutex);
-        if (std::abs(state.camera_time - time) > 0.001 || !std::isfinite(state.camera_time)) {
-            return kOfxStatReplyDefault;
-        }
-        base_yaw = state.base_yaw;
-        base_pitch = state.base_pitch;
-    }
+    if (!camera_angles(state, time, base_yaw, base_pitch)) return kOfxStatReplyDefault;
     if (name == kOfxInteractActionPenMotion && viewer.dragging) {
         OfxPointD position{};
         check(props->propGetDouble(in, kOfxInteractPropPenPosition, 0, &position.x));
@@ -479,25 +761,9 @@ OfxStatus camera_interact(const char* action, const void* handle, OfxPropertySet
         return kOfxStatOK;
     }
     if (!key_action) return kOfxStatReplyDefault;
-    if (key >= 'A' && key <= 'Z') key += 'a' - 'A';
-    const int forward = (key == 'w') - (key == 's');
-    const int right = (key == 'd') - (key == 'a');
-    const int up = (key == 'e') - (key == 'q');
-    if (!(forward || right || up)) return kOfxStatReplyDefault;
-    constexpr double radians = 0.017453292519943295;
-    constexpr double step = 1.6;
-    const double yaw = (base_yaw + number_at(effect, controls[4], time)) * radians;
-    const double pitch = (base_pitch + number_at(effect, controls[5], time)) * radians;
-    const double move[] = {
-        forward * std::sin(yaw) * std::cos(pitch) + right * std::cos(yaw),
-        forward * std::sin(pitch) + up,
-        -forward * std::cos(yaw) * std::cos(pitch) + right * std::sin(yaw)
-    };
-    CameraEdit edit(effect);
-    for (std::size_t axis = 0; axis < std::size(move); ++axis) {
-        const auto& control = controls[axis + 1];
-        set_offset(effect, control, time, number_at(effect, control, time) + move[axis] * step);
-    }
+    const auto movement = movement_for_key(key);
+    if (!movement.any()) return kOfxStatReplyDefault;
+    move_camera(effect, time, base_yaw, base_pitch, movement);
     return kOfxStatOK;
 } catch (OfxStatus status) {
     trace("camera interact error", status);
@@ -573,14 +839,22 @@ OfxStatus dispatch(const char* action, const void* handle, OfxPropertySetHandle 
         const bool browse_replay = std::strcmp(changed, replay_parameter) == 0;
         if (browse_replay || std::strcmp(changed, browse_parameter) == 0) {
             const auto selected = browse_source(browse_replay);
-            if (!selected.empty()) check(params->paramSetValue(parameter(effect, project_parameter), selected.c_str()));
+            if (!selected.empty() && prepare_source(effect, in, selected.c_str())) {
+                check(params->paramSetValue(parameter(effect, project_parameter), selected.c_str()));
+            }
             return kOfxStatOK;
         }
         if (std::strcmp(changed, reload_parameter) == 0) {
             const auto revision = parameter(effect, revision_parameter);
             int current = 0;
             check(params->paramGetValue(revision, &current));
-            check(params->paramSetValue(revision, current == std::numeric_limits<int>::max() ? 0 : current + 1));
+            const int next = current == std::numeric_limits<int>::max() ? 0 : current + 1;
+            char* path = nullptr;
+            check(params->paramGetValue(parameter(effect, project_parameter), &path));
+            const std::string source = path ? path : "";
+            if (source.empty() || prepare_source(effect, in, source.c_str(), next)) {
+                check(params->paramSetValue(revision, next));
+            }
             return kOfxStatOK;
         }
     }
@@ -597,7 +871,7 @@ OfxStatus dispatch(const char* action, const void* handle, OfxPropertySetHandle 
 }
 
 void set_host(OfxHost* supplied_host) { host = supplied_host; }
-OfxPlugin plugin = {kOfxImageEffectPluginApi, 1, "com.stage.resolve.generator", 1, 1, set_host, dispatch};
+OfxPlugin plugin = {kOfxImageEffectPluginApi, 1, "com.stage.resolve.generator", 1, 2, set_host, dispatch};
 }
 
 BOOL WINAPI DllMain(HINSTANCE dll, DWORD reason, LPVOID) {

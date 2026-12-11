@@ -1,7 +1,8 @@
 //! Local child-process protocol used by the Stage OpenFX generator.
 //! Each UTF-8 JSON request line receives a status byte, a little-endian u32 payload
 //! length, and either two little-endian f32 base camera angles followed by
-//! top-down RGBA8 pixels or a UTF-8 error message.
+//! top-down RGBA8 pixels or a UTF-8 error message. A cold load can first
+//! send status 2 messages containing a one-byte load phase.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Read, Write};
@@ -20,9 +21,21 @@ const MAX_REQUEST: u64 = 64 * 1024;
 const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CACHED_FRAMES: usize = 32;
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum LoadPhase {
+    Source = 1,
+    Graphics = 2,
+    Assets = 3,
+    World = 4,
+    Frame = 5,
+}
+
 #[derive(Deserialize)]
 struct Request {
     project: PathBuf,
+    #[serde(default)]
+    progress: bool,
     revision: i32,
     width: u32,
     height: u32,
@@ -91,16 +104,22 @@ fn open_replay(path: &Path) -> Result<(StageProject, VirtualTimelinePlayer)> {
         .local_player
         .map(|player| player.position_f32())
         .or_else(|| {
-            first
+            let first_chunk = first.loaded_chunks.first()?;
+            let initial = (
+                [first_chunk.cx, first_chunk.cz],
+                [first_chunk.cx, first_chunk.cz],
+            );
+            let (min, max) = first
                 .loaded_chunks
-                .get(first.loaded_chunks.len() / 2)
-                .map(|chunk| {
-                    Vec3::new(
-                        chunk.cx as f32 * 16.0 + 8.0,
-                        68.0,
-                        chunk.cz as f32 * 16.0 + 8.0,
+                .iter()
+                .fold(initial, |(min, max), chunk| {
+                    (
+                        [min[0].min(chunk.cx), min[1].min(chunk.cz)],
+                        [max[0].max(chunk.cx), max[1].max(chunk.cz)],
                     )
-                })
+                });
+            let center = |axis: usize| (min[axis] as f32 + max[axis] as f32) * 8.0 + 8.0;
+            Some(Vec3::new(center(0), 68.0, center(1)))
         })
         .unwrap_or(Vec3::new(0.0, 68.0, 0.0));
     // The scene starts with a fresh seek so the renderer receives the initial chunk delta.
@@ -126,7 +145,12 @@ struct Clip {
 }
 
 impl Clip {
-    fn open(path: PathBuf, revision: i32) -> Result<Self> {
+    fn open(
+        path: PathBuf,
+        revision: i32,
+        progress: &mut impl FnMut(LoadPhase) -> Result<()>,
+    ) -> Result<Self> {
+        progress(LoadPhase::Source)?;
         ensure!(
             path.is_absolute(),
             "Choose a Stage project or Flashback replay using its full file path"
@@ -175,7 +199,11 @@ impl Clip {
                 pack.filename = pack_path.to_string_lossy().into_owned();
             }
         }
-        let scene = OffscreenScene::with_replay(&project, None, Default::default(), player)?;
+        progress(LoadPhase::Graphics)?;
+        let scene =
+            OffscreenScene::with_replay(&project, None, Default::default(), player, || {
+                progress(LoadPhase::Assets)
+            })?;
         Ok(Self {
             path,
             revision,
@@ -187,7 +215,12 @@ impl Clip {
         })
     }
 
-    fn render(&mut self, request: &Request) -> Result<&RenderedFrame> {
+    fn render(
+        &mut self,
+        request: &Request,
+        cold_load: bool,
+        progress: &mut impl FnMut(LoadPhase) -> Result<()>,
+    ) -> Result<&RenderedFrame> {
         let (width, height) = (request.width, request.height);
         let limits = self.scene.gpu.device.limits();
         let max_side = limits.max_texture_dimension_2d;
@@ -222,12 +255,20 @@ impl Clip {
                 .expect("cache index was just found");
             self.frames.push_back(hit);
         } else {
-            self.render_uncached(frame)?;
+            self.render_uncached(frame, cold_load, progress)?;
         }
         Ok(&self.frames.back().expect("frame was cached").1)
     }
 
-    fn render_uncached(&mut self, frame: Frame) -> Result<()> {
+    fn render_uncached(
+        &mut self,
+        frame: Frame,
+        cold_load: bool,
+        progress: &mut impl FnMut(LoadPhase) -> Result<()>,
+    ) -> Result<()> {
+        if cold_load {
+            progress(LoadPhase::World)?;
+        }
         let (width, height) = frame.size;
         let device = &self.scene.gpu.device;
         if self
@@ -244,6 +285,9 @@ impl Clip {
             .scene
             .prepare_frame(&self.project, frame.seconds, frame.adjustments, || false)?
             .context("Stage frame render was cancelled")?;
+        if cold_load {
+            progress(LoadPhase::Frame)?;
+        }
         let gpu = &self.scene.gpu;
         let texture = self.scene.renderer.render_offscreen_hdr(
             &gpu.device,
@@ -310,7 +354,12 @@ pub fn run() -> Result<()> {
             line.ends_with(b"\n"),
             "Incomplete or oversized Stage render request"
         );
-        match render_request(&mut active, &line) {
+        let response = render_request(&mut active, &line, &mut |phase| {
+            write_response(&mut output, 2, &[phase as u8])?;
+            output.flush()?;
+            Ok(())
+        });
+        match response {
             Ok(frame) => {
                 output.write_all(&[0])?;
                 output.write_all(&u32::try_from(frame.pixels.len() + 8)?.to_le_bytes())?;
@@ -325,19 +374,34 @@ pub fn run() -> Result<()> {
     }
 }
 
-fn render_request<'a>(active: &'a mut Option<Clip>, line: &[u8]) -> Result<&'a RenderedFrame> {
+fn render_request<'a>(
+    active: &'a mut Option<Clip>,
+    line: &[u8],
+    progress: &mut impl FnMut(LoadPhase) -> Result<()>,
+) -> Result<&'a RenderedFrame> {
     let request: Request = serde_json::from_slice(line).context("Invalid Stage render request")?;
-    if active
+    let mut progress = |phase| {
+        if request.progress {
+            progress(phase)
+        } else {
+            Ok(())
+        }
+    };
+    let cold_load = active
         .as_ref()
-        .is_none_or(|clip| clip.path != request.project || clip.revision != request.revision)
-    {
+        .is_none_or(|clip| clip.path != request.project || clip.revision != request.revision);
+    if cold_load {
         *active = None; // Release the previous scene's GPU resources before opening the next one.
-        *active = Some(Clip::open(request.project.clone(), request.revision)?);
+        *active = Some(Clip::open(
+            request.project.clone(),
+            request.revision,
+            &mut progress,
+        )?);
     }
     active
         .as_mut()
         .expect("Stage project was opened")
-        .render(&request)
+        .render(&request, cold_load, &mut progress)
 }
 
 fn write_response(output: &mut impl Write, status: u8, payload: &[u8]) -> Result<()> {
