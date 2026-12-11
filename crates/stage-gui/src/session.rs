@@ -20,7 +20,7 @@ use stage_encode::{
     VideoExporter,
 };
 use stage_render::{
-    AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, HeadlessGpuContext,
+    AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind,
     MeshBufferData, MeshKind, PlayerSkinUpload, RenderFrameParams, StageRenderer, TerrainVertex,
     build_camera_gizmos, build_demo_citadel_chunks,
 };
@@ -31,6 +31,8 @@ use stage_replay::{
 use stage_types::{CameraPose, ClipSourceKind, SceneVisibility, StageProject, output_time_to_replay_tick};
 use stage_world::{SavedWorld, WorldMeshManager, WorldMeshUpdates};
 use tracing::{info, warn};
+
+use crate::offscreen_scene::{FrameAdjustments, OffscreenScene};
 
 /// Converts `stage_assets::TextureAtlas` into `stage_render::AtlasUpload`.
 pub fn atlas_to_upload(atlas: &TextureAtlas) -> AtlasUpload {
@@ -77,7 +79,7 @@ pub fn convert_chunk_upload(u: stage_world::ChunkMeshUpload) -> ChunkMeshUpload 
     }
 }
 
-fn skin_bank_to_uploads(bank: &PlayerSkinBank) -> Vec<PlayerSkinUpload> {
+pub(crate) fn skin_bank_to_uploads(bank: &PlayerSkinBank) -> Vec<PlayerSkinUpload> {
     bank.skins
         .iter()
         .map(|s| PlayerSkinUpload {
@@ -178,7 +180,7 @@ pub fn convert_entities(
         .collect()
 }
 
-fn demo_entities(project: &StageProject, anim_secs: f32) -> Vec<EntityRenderInstance> {
+pub(crate) fn demo_entities(project: &StageProject, anim_secs: f32) -> Vec<EntityRenderInstance> {
     if !project.clips.iter().any(|clip| clip.enabled) || !project.visibility.players {
         return Vec::new();
     }
@@ -859,11 +861,10 @@ impl SessionEngine {
     ) -> Result<()> {
         let project_clone = project.clone();
         let caps_clone = self.capabilities.clone();
-        let cached_assets = self.cached_assets.clone();
-        let mut skin_bank_clone = self.skin_bank.clone();
-        let has_enabled_clips = project.clips.iter().any(|clip| clip.enabled);
-        let has_replay = project.clips.iter().any(|clip| clip.enabled && clip.source_kind != ClipSourceKind::Demo);
-        let is_demo = project.saved_world.is_none() && !has_replay;
+        let cached_assets = self.cached_assets.as_ref().map(|(_, atlas, visuals)| {
+            (Arc::clone(atlas), Arc::clone(visuals))
+        });
+        let skins = self.skin_bank.clone();
 
         let total_frames = (project.timeline.target_duration_secs
             * project.export.fps.max(1) as f64)
@@ -899,60 +900,9 @@ impl SessionEngine {
             .name("stage-video-export".into())
             .spawn(move || {
                 let run = || -> Result<()> {
-                    let gpu = HeadlessGpuContext::for_mode(project_clone.look.renderer)
-                        .context("Failed to initialize headless wgpu device for export")?;
-                    let mut renderer = StageRenderer::new(
-                        &gpu.device,
-                        &gpu.queue,
-                        wgpu::TextureFormat::Rgba8Unorm,
-                    );
-                    if project_clone.look.renderer == stage_types::RenderMode::RayTracing
-                        && !renderer.supports_ray_tracing()
-                    {
-                        tracing::warn!(
-                            "Export GPU does not support ray tracing. Using raster lighting."
-                        );
-                    }
-                    renderer.set_vram_budget_mb(project_clone.world.vram_budget_mb);
-
-                    let mut world_state = None;
-                    if is_demo {
-                        for chunk in build_demo_citadel_chunks().into_iter()
-                            .filter(|_| has_enabled_clips)
-                        {
-                            renderer.upload_chunk(&gpu.device, chunk, Vec3::new(0.0, 90.0, 90.0));
-                        }
-                    } else {
-                        let player = has_replay.then(|| VirtualTimelinePlayer::from_clip_refs(&project_clone.clips)).transpose()?;
-                        let (atlas, visuals) = if let Some((_, a, v)) = cached_assets {
-                            (a, v)
-                        } else {
-                            let extra = enabled_extra_pack_paths(&project_clone);
-                            let (a, v, stack) = load_default_assets(
-                                Some(&project_clone.mc_version),
-                                &extra,
-                                &AssetBuildConfig::default(),
-                            )?;
-                            skin_bank_clone = load_player_skins_from_packs(&stack);
-                            (Arc::new(a), Arc::new(v))
-                        };
-                        renderer.upload_atlas(&gpu.device, &gpu.queue, &atlas_to_upload(&atlas));
-                        let mut world = WorldMeshManager::new(visuals, project_clone.world.clone());
-                        if let Some(path) = project_clone.saved_world.as_deref() {
-                            world.attach_saved_world(SavedWorld::open(path)?, &project_clone.mc_version);
-                        }
-                        world_state = Some((player, world));
-                    }
-
-                    let mut uploaded_skin_rev = skin_bank_clone.revision();
-                    renderer.upload_player_skins(
-                        &gpu.device,
-                        &gpu.queue,
-                        &skin_bank_to_uploads(&skin_bank_clone),
-                    );
-
+                    let mut scene = OffscreenScene::new(&project_clone, cached_assets, skins)?;
                     let mut exporter = VideoExporter::begin(
-                        &gpu.device,
+                        &scene.gpu.device,
                         &job_cfg,
                         &caps_clone,
                         Some(tx.clone()),
@@ -960,107 +910,31 @@ impl SessionEngine {
                     )?;
                     let (w, h) = exporter.dimensions();
                     let fps = project_clone.export.fps.max(1) as f64;
-                    let mut raw_entities: Vec<EntitySnapshot> = Vec::new();
-                    let mut last_tick: Option<u64> = None;
-                    let mut replay_sky = None;
+                    let cancelled = || cancel_worker.load(Ordering::Relaxed);
 
                     for f in 0..total_frames {
-                        if cancel_worker.load(Ordering::Relaxed) {
+                        if cancelled() {
                             break;
                         }
-                        let t_secs = f as f64 / fps;
-                        let cam_pose = project_clone
-                            .active_camera_at(t_secs)
-                            .map(|(_, e)| CameraPose::from(e))
-                            .unwrap_or(CameraPose {
-                                position: Vec3::new(-45.0, 96.0, 68.0),
-                                yaw_deg: 34.0,
-                                pitch_deg: -18.0,
-                                roll_deg: 0.0,
-                                fov_deg: 68.0,
-                            });
-
-                        let mut sub_alpha = 1.0_f32;
-                        if let Some((player, world)) = &mut world_state {
-                            if let Some(player) = player {
-                                let exact_tick = output_time_to_replay_tick(
-                                    t_secs,
-                                    &project_clone.timeline,
-                                    player.total_ticks(),
-                                );
-                                let tick = exact_tick.floor().max(0.0) as u64;
-                                sub_alpha = (exact_tick - tick as f64).clamp(0.0, 1.0) as f32;
-                                if last_tick != Some(tick) {
-                                    let delta = player.seek_to_tick(tick)?;
-                                    if delta.full_reset && project_clone.saved_world.is_none() {
-                                        renderer.clear_chunks();
-                                    }
-                                    world.apply_frame_delta(&delta);
-                                    for e in &delta.entities {
-                                        if e.is_player || e.is_local_player {
-                                            let uname = e.username.as_deref().or(e.name.as_deref());
-                                            let _ = skin_bank_clone.resolve_or_load(
-                                                e.skin_hash.as_deref(),
-                                                uname,
-                                                e.slim_arms,
-                                            );
-                                        }
-                                    }
-                                    if skin_bank_clone.revision() != uploaded_skin_rev {
-                                        uploaded_skin_rev = skin_bank_clone.revision();
-                                        renderer.upload_player_skins(
-                                            &gpu.device,
-                                            &gpu.queue,
-                                            &skin_bank_to_uploads(&skin_bank_clone),
-                                        );
-                                    }
-                                    raw_entities = delta.entities;
-                                    replay_sky = Some((mc_ticks_to_hours(delta.time_of_day_ticks), delta.rain_level));
-                                    last_tick = Some(tick);
-                                }
-                            }
-                            world.load_saved_world_sync(cam_pose.position, usize::MAX, || cancel_worker.load(Ordering::Relaxed));
-                            if cancel_worker.load(Ordering::Relaxed) { break; }
-                            let upd = world.flush_sync(cam_pose.position);
-                            for (cx, cz, kind) in upd.removals {
-                                renderer.remove_chunk_kind(cx, cz, convert_mesh_kind(kind));
-                            }
-                            for upload in upd.uploads {
-                                renderer.upload_chunk(&gpu.device, convert_chunk_upload(upload), cam_pose.position);
-                            }
-                        }
-
-                        let eff_look = project_clone.effective_look_at(t_secs, replay_sky);
-                        let entities = if is_demo {
-                            demo_entities(&project_clone, t_secs as f32)
-                        } else {
-                            convert_entities(&raw_entities, t_secs as f32, sub_alpha, project_clone.visibility)
+                        let Some(frame) = scene.prepare_frame(
+                            &project_clone,
+                            f as f64 / fps,
+                            FrameAdjustments::default(),
+                            cancelled,
+                        )? else {
+                            break;
                         };
-                        let frame = RenderFrameParams {
-                            camera: cam_pose,
-                            orthographic_height: None,
-                            look: eff_look,
-                            time_secs: t_secs as f32,
-                            render_distance_chunks: project_clone.world.render_distance_chunks,
-                            entities,
-                            gizmos: Vec::new(),
-                            show_gizmos: false,
-                            near_plane: 0.25,
-                            far_plane: (project_clone.world.render_distance_chunks as f32 * 16.0
-                                + 256.0)
-                                .max(1024.0),
-                        };
-                        let hdr_tex = renderer.render_offscreen_hdr(
-                            &gpu.device,
-                            &gpu.queue,
+                        let hdr_tex = scene.renderer.render_offscreen_hdr(
+                            &scene.gpu.device,
+                            &scene.gpu.queue,
                             w,
                             h,
                             &frame,
                         );
-                        exporter.submit_hdr_frame(&gpu.device, &gpu.queue, hdr_tex)?;
+                        exporter.submit_hdr_frame(&scene.gpu.device, &scene.gpu.queue, hdr_tex)?;
                     }
 
-                    exporter.finish(&gpu.device)?;
+                    exporter.finish(&scene.gpu.device)?;
                     Ok(())
                 };
 
@@ -1094,7 +968,7 @@ impl SessionEngine {
     }
 }
 
-fn enabled_extra_pack_paths(project: &StageProject) -> Vec<PathBuf> {
+pub(crate) fn enabled_extra_pack_paths(project: &StageProject) -> Vec<PathBuf> {
     project
         .resource_packs
         .iter()
@@ -1105,7 +979,7 @@ fn enabled_extra_pack_paths(project: &StageProject) -> Vec<PathBuf> {
         .collect()
 }
 
-fn mc_ticks_to_hours(time_of_day_ticks: i64) -> f32 {
+pub(crate) fn mc_ticks_to_hours(time_of_day_ticks: i64) -> f32 {
     let wrapped = time_of_day_ticks.rem_euclid(24_000) as f32;
     ((wrapped / 1000.0) + 6.0).rem_euclid(24.0)
 }

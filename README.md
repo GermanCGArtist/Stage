@@ -12,6 +12,10 @@ Release builds include FFmpeg for video export. Stage prepares a private copy in
 
 Install the corresponding Minecraft client version through your launcher to give Stage access to vanilla textures. FFmpeg is needed for video export. The demo can run without either.
 
+## Use Stage in DaVinci Resolve Studio
+
+The Windows OpenFX generator opens Flashback replay ZIPs and Stage projects on the Resolve Edit timeline. See [installation and camera controls](integrations/resolve/README.md).
+
 ## Edit a timelapse
 
 1. Click **New** and browse for a Flashback replay ZIP or a folder of clips. Use **Ctrl+S** (Command+S on macOS) to save the resulting `.stage.json` project. Keep the replay files available at their original paths.

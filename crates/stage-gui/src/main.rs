@@ -5,13 +5,11 @@ mod export_modal;
 mod inspector;
 mod left_rail;
 mod mub_import_modal;
-mod session;
 mod startup;
 mod theme;
 mod timeline;
 mod timeline_history;
 mod updates;
-mod video_tools;
 mod viewport;
 
 use std::path::{Path, PathBuf};
@@ -22,7 +20,7 @@ use export_modal::{ExportModalAction, ExportModalState, show_export_modal};
 use inspector::{InspectorAction, InspectorTab, show_inspector};
 use left_rail::{LeftRailAction, LeftTab, show_left_rail};
 use mub_import_modal::{MubImportAction, MubImportModalState, show_mub_import_modal};
-use session::SessionEngine;
+use stage_gui::session::{self, SessionEngine};
 use stage_encode::ExportStatus;
 use stage_types::{
     ClipSourceKind, FlashbackClipRef, MubSessionSummary, ResourcePackEntry, StageProject,

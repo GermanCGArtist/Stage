@@ -8,6 +8,14 @@ license.workspace = true
 name = "stage"
 path = "src/main.rs"
 
+[[bin]]
+name = "stage-resolve-worker"
+path = "src/bin/resolve_worker.rs"
+required-features = ["resolve-worker"]
+
+[features]
+resolve-worker = []
+
 [dependencies]
 stage-types = { path = "../stage-types" }
 stage-replay = { path = "../stage-replay" }
