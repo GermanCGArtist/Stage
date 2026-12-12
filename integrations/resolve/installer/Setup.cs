@@ -106,20 +106,56 @@ internal delegate void Report(int percent, string status);
 
 internal static class Installer
 {
+    private static bool IsProcessAlive(Process process)
+    {
+        try
+        {
+            if (process.HasExited) return false;
+            return process.Threads.Count > 0;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     internal static string[] RunningApplications()
     {
-        var names = Process.GetProcessesByName("Resolve").Any() ? new[] { "DaVinci Resolve" } : new string[0];
+        var names = new System.Collections.Generic.List<string>();
+        foreach (var process in Process.GetProcessesByName("Resolve"))
+        {
+            try
+            {
+                if (IsProcessAlive(process))
+                {
+                    names.Add("DaVinci Resolve");
+                    break;
+                }
+            }
+            finally
+            {
+                process.Dispose();
+            }
+        }
         var editor = Path.Combine(Setup.EditorRoot, "stage.exe");
         foreach (var process in Process.GetProcessesByName("stage"))
         {
             try
             {
-                if (string.Equals(process.MainModule.FileName, editor, StringComparison.OrdinalIgnoreCase))
-                    return names.Concat(new[] { "the Stage editor" }).ToArray();
+                if (IsProcessAlive(process) &&
+                    string.Equals(process.MainModule.FileName, editor, StringComparison.OrdinalIgnoreCase))
+                {
+                    names.Add("the Stage editor");
+                    break;
+                }
             }
             catch (Exception) { }
+            finally
+            {
+                process.Dispose();
+            }
         }
-        return names;
+        return names.ToArray();
     }
 
     internal static void WaitForApplications(Report report, CancellationToken cancel)
