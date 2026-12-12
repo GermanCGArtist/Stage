@@ -152,56 +152,111 @@ bool StageWorker::read(void* output, std::size_t length, const std::function<boo
     return false;
 }
 
-StageWorker::Result StageWorker::render(const std::filesystem::path& executable, const std::string& request,
-                                       std::size_t frame_bytes, const std::function<bool()>& cancelled,
-                                       const std::function<void(LoadPhase)>& progress) {
+bool StageWorker::send(const std::filesystem::path& executable, const std::string& request) {
     error.clear();
-    if (cancelled()) return Result::cancelled;
     if (process_.value && WaitForSingleObject(process_.value, 0) == WAIT_OBJECT_0) stop();
-    if (!process_.value && !start(executable)) return Result::error;
+    if (!process_.value && !start(executable)) return false;
+    DWORD written = 0;
+    if (!WriteFile(input_.value, request.data(), static_cast<DWORD>(request.size()), &written, nullptr)
+        || written != request.size()) {
+        error = "Could not send the request to the Stage worker.";
+        stop();
+        return false;
+    }
+    return true;
+}
 
+bool StageWorker::read_header(std::uint8_t& status, std::uint32_t& size,
+                              const std::function<bool()>& cancelled,
+                              std::chrono::steady_clock::time_point deadline,
+                              const std::function<void(LoadPhase)>& progress,
+                              const std::function<void(int)>& percent) {
+    std::array<std::uint8_t, 5> header{};
+    auto last_phase = LoadPhase::idle;
+    for (;;) {
+        if (!read(header.data(), header.size(), cancelled, deadline)) return false;
+        status = header[0];
+        size = std::uint32_t(header[1]) | (std::uint32_t(header[2]) << 8)
+            | (std::uint32_t(header[3]) << 16) | (std::uint32_t(header[4]) << 24);
+        if ((status == 2 || status == 4) && size == 1) {
+            std::uint8_t value = 0;
+            if (!read(&value, 1, cancelled, deadline)) return false;
+            if (status == 2) {
+                const auto phase = static_cast<LoadPhase>(value);
+                if (phase <= last_phase || phase > LoadPhase::frame) {
+                    error = "The Stage worker returned an invalid loading phase.";
+                    return false;
+                }
+                last_phase = phase;
+                if (progress) progress(phase);
+            } else if (percent) {
+                percent(std::min<int>(value, 100));
+            }
+            continue;
+        }
+        if (status == 5 && size <= 64 * 1024) {
+            std::string text(size, '\0');
+            if (!read(text.data(), text.size(), cancelled, deadline)) return false;
+            info = std::move(text);
+            continue;
+        }
+        return true;
+    }
+}
+
+StageWorker::Result StageWorker::command(const std::filesystem::path& executable, const std::string& request,
+                                        const std::function<bool()>& cancelled,
+                                        const std::function<void(int)>& percent,
+                                        std::chrono::seconds timeout) {
+    reply.clear();
+    if (cancelled()) return Result::cancelled;
+    if (!send(executable, request)) return Result::error;
     auto failed = [&]() {
         stop();
         return cancelled() ? Result::cancelled : Result::error;
     };
-    DWORD written = 0;
-    if (!WriteFile(input_.value, request.data(), static_cast<DWORD>(request.size()), &written, nullptr)
-        || written != request.size()) {
-        error = "Could not send the frame request to the Stage worker.";
-        return failed();
-    }
-
-    const auto deadline = std::chrono::steady_clock::now() + 180s;
-    std::array<std::uint8_t, 5> header{};
-    if (!read(header.data(), header.size(), cancelled, deadline)) return failed();
-    auto size = [&] {
-        return std::uint32_t(header[1]) | (std::uint32_t(header[2]) << 8)
-            | (std::uint32_t(header[3]) << 16) | (std::uint32_t(header[4]) << 24);
-    };
-    auto last_phase = LoadPhase::idle;
-    while (header[0] == 2 && size() == 1) {
-        LoadPhase phase{};
-        if (!read(&phase, sizeof(phase), cancelled, deadline)) return failed();
-        if (phase <= last_phase || phase > LoadPhase::frame) {
-            error = "The Stage worker returned an invalid loading phase.";
-            return failed();
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::uint8_t status = 0;
+    std::uint32_t size = 0;
+    if (!read_header(status, size, cancelled, deadline, {}, percent)) return failed();
+    if ((status == 1 || status == 3) && size <= 1024 * 1024) {
+        std::string text(size, '\0');
+        if (!read(text.data(), text.size(), cancelled, deadline)) return failed();
+        if (status == 3) {
+            reply = std::move(text);
+            return Result::frame;
         }
-        last_phase = phase;
-        if (progress) progress(phase);
-        if (!read(header.data(), header.size(), cancelled, deadline)) return failed();
+        error = std::move(text);
+        return Result::error;
     }
-    const auto payload_size = size();
-    if (header[0] == 0 && payload_size == frame_bytes + sizeof(base_angles)) {
+    error = "The Stage worker returned an unexpected response. Reinstall Stage for Resolve.";
+    return failed();
+}
+
+StageWorker::Result StageWorker::render(const std::filesystem::path& executable, const std::string& request,
+                                       std::size_t frame_bytes, const std::function<bool()>& cancelled,
+                                       const std::function<void(LoadPhase)>& progress) {
+    if (cancelled()) return Result::cancelled;
+    if (!send(executable, request)) return Result::error;
+    auto failed = [&]() {
+        stop();
+        return cancelled() ? Result::cancelled : Result::error;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + 300s;
+    std::uint8_t status = 0;
+    std::uint32_t payload_size = 0;
+    if (!read_header(status, payload_size, cancelled, deadline, progress, {})) return failed();
+    if (status == 0 && payload_size == frame_bytes + sizeof(base_angles)) {
         pixels.resize(frame_bytes);
         if (!read(base_angles, sizeof(base_angles), cancelled, deadline)) return failed();
         return read(pixels.data(), pixels.size(), cancelled, deadline) ? Result::frame : failed();
     }
-    if (header[0] == 1 && payload_size <= 64 * 1024) {
+    if (status == 1 && payload_size <= 64 * 1024) {
         std::string message(payload_size, '\0');
         if (!read(message.data(), message.size(), cancelled, deadline)) return failed();
         error = std::move(message);
         return Result::error;
     }
-    error = "The Stage worker returned an unexpected response. Check that the bundle matches this Stage version.";
+    error = "The Stage worker returned an unexpected response. Reinstall Stage for Resolve.";
     return failed();
 }

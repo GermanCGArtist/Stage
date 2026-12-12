@@ -26,9 +26,18 @@ public:
                   std::size_t frame_bytes, const std::function<bool()>& cancelled,
                   const std::function<void(LoadPhase)>& progress = {});
 
+    // Sends a non-frame request. On success, `reply` holds the worker's JSON answer.
+    Result command(const std::filesystem::path& executable, const std::string& request,
+                   const std::function<bool()>& cancelled,
+                   const std::function<void(int)>& percent = {},
+                   std::chrono::seconds timeout = std::chrono::seconds(900));
+
     std::vector<std::uint8_t> pixels;
     float base_angles[2]{};
     std::string error;
+    // JSON that describes the most recently loaded source.
+    std::string info;
+    std::string reply;
 
 private:
     struct Handle {
@@ -41,6 +50,12 @@ private:
     };
 
     bool start(const std::filesystem::path& executable);
+    bool send(const std::filesystem::path& executable, const std::string& request);
+    // Reads progress messages until a final response header arrives.
+    bool read_header(std::uint8_t& status, std::uint32_t& size, const std::function<bool()>& cancelled,
+                     std::chrono::steady_clock::time_point deadline,
+                     const std::function<void(LoadPhase)>& progress,
+                     const std::function<void(int)>& percent);
     void stop();
     bool read(void* output, std::size_t length, const std::function<bool()>& cancelled,
               std::chrono::steady_clock::time_point deadline);

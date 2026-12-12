@@ -14,7 +14,7 @@ Install the corresponding Minecraft client version through your launcher to give
 
 ## Use Stage in DaVinci Resolve Studio
 
-The Windows OpenFX generator opens Flashback replay ZIPs and Stage projects on the Resolve Edit timeline. See [installation and camera controls](integrations/resolve/README.md).
+Stage for DaVinci Resolve puts Flashback replays, Minecraft worlds, and Stage projects on the Resolve Edit timeline as a generator, with Stage's looks, lighting, and camera controls in the Inspector. Download `Install-Stage-for-Resolve.exe` from the newest **Stage for DaVinci Resolve** release and run it. See [the Resolve guide](integrations/resolve/README.md).
 
 ## Edit a timelapse
 

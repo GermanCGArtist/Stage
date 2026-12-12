@@ -1,0 +1,2 @@
+// The Stage logo for the plugin UI. The build script adds crates/stage-gui/assets to the include path.
+1 RCDATA "icon.png"

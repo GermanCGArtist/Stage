@@ -11,7 +11,9 @@ use stage_render::{
 };
 use stage_replay::{EntitySnapshot, VirtualTimelinePlayer};
 use stage_types::{
-    CameraPose, ClipSourceKind, RenderMode, StageProject, output_time_to_replay_tick,
+    CameraPose, ClipSourceKind, LensEffects, LookPresetKind, LookSettings, RenderMode,
+    SceneVisibility, StageProject, TonemapperKind, VisualStyle, evaluate_camera_track,
+    output_time_to_replay_tick,
 };
 use stage_world::{SavedWorld, WorldMeshManager};
 
@@ -20,7 +22,8 @@ use crate::session::{
     enabled_extra_pack_paths, mc_ticks_to_hours, skin_bank_to_uploads,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Per-frame overrides applied on top of a Stage project. The defaults leave the project unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FrameAdjustments {
     pub position: Vec3,
     pub yaw: f32,
@@ -30,6 +33,129 @@ pub(crate) struct FrameAdjustments {
     pub exposure: f32,
     pub time_of_day: Option<f32>,
     pub rain: Option<f32>,
+    /// `Some(n)` renders camera track `n` instead of following the director cuts.
+    pub camera: Option<usize>,
+    pub look_preset: Option<LookPresetKind>,
+    pub style: Option<VisualStyle>,
+    pub tonemapper: Option<TonemapperKind>,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub vibrance: f32,
+    pub bloom: f32,
+    pub fog: f32,
+    pub clouds: f32,
+    pub water: f32,
+    /// Sun elevation and azimuth in degrees.
+    pub sun: Option<[f32; 2]>,
+    /// Streaks, streak angle, flares, vignette, and chromatic fringing.
+    pub lens: Option<[f32; 5]>,
+    /// Multipliers indexed by `SceneLight` discriminant, like `SceneLightMix::strength`.
+    pub lights: [f32; 12],
+    /// Players, mobs, and other entities. Each is combined with the project setting.
+    pub visibility: [bool; 3],
+}
+
+impl Default for FrameAdjustments {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            fov: 0.0,
+            exposure: 0.0,
+            time_of_day: None,
+            rain: None,
+            camera: None,
+            look_preset: None,
+            style: None,
+            tonemapper: None,
+            contrast: 1.0,
+            saturation: 1.0,
+            vibrance: 1.0,
+            bloom: 1.0,
+            fog: 1.0,
+            clouds: 1.0,
+            water: 1.0,
+            sun: None,
+            lens: None,
+            lights: [1.0; 12],
+            visibility: [true; 3],
+        }
+    }
+}
+
+impl FrameAdjustments {
+    fn apply_to_look(&self, look: &mut LookSettings) {
+        if let Some(preset) = self.look_preset {
+            let graded = LookSettings::from_preset(preset);
+            look.preset = graded.preset;
+            look.peak_nits = graded.peak_nits;
+            look.exposure_ev = graded.exposure_ev;
+            look.vibrance = graded.vibrance;
+            look.saturation = graded.saturation;
+            look.contrast = graded.contrast;
+            look.cloud_coverage = graded.cloud_coverage;
+            look.cloud_density = graded.cloud_density;
+            look.fog_density = graded.fog_density;
+            look.water_reflection = graded.water_reflection;
+            look.water_caustics = graded.water_caustics;
+            look.bloom_intensity = graded.bloom_intensity;
+            look.tonemapper = graded.tonemapper;
+        }
+        if let Some(style) = self.style {
+            look.style = style;
+        }
+        if let Some(tonemapper) = self.tonemapper {
+            look.tonemapper = tonemapper;
+        }
+        look.exposure_ev += self.exposure;
+        look.contrast *= self.contrast;
+        look.saturation *= self.saturation;
+        look.vibrance *= self.vibrance;
+        look.bloom_intensity *= self.bloom;
+        look.fog_density = (look.fog_density * self.fog).clamp(0.0, 1.0);
+        look.cloud_coverage = (look.cloud_coverage * self.clouds).clamp(0.0, 1.0);
+        look.water_reflection = (look.water_reflection * self.water).clamp(0.0, 1.0);
+        if let Some([elevation, azimuth]) = self.sun {
+            look.custom_sun = true;
+            look.sun_elevation_deg = elevation;
+            look.sun_azimuth_deg = azimuth;
+        }
+        if let Some([streaks, angle, flares, vignette, fringing]) = self.lens {
+            look.lens = LensEffects {
+                streaks,
+                streak_angle_deg: angle,
+                flares,
+                vignette,
+                chromatic_aberration: fringing,
+            };
+        }
+        for (strength, factor) in look.lights.strength.iter_mut().zip(self.lights) {
+            *strength *= factor;
+        }
+        if let Some(hours) = self.time_of_day {
+            look.time_of_day = hours.rem_euclid(24.0);
+        }
+        if let Some(rain) = self.rain {
+            look.weather_rain = rain.clamp(0.0, 1.0);
+        }
+    }
+
+    fn visibility(&self, project: SceneVisibility) -> SceneVisibility {
+        SceneVisibility {
+            players: project.players && self.visibility[0],
+            mobs: project.mobs && self.visibility[1],
+            other_entities: project.other_entities && self.visibility[2],
+        }
+    }
+}
+
+/// Minecraft assets that a caller loaded ahead of time, for example to reuse them across reloads.
+pub(crate) struct LoadedAssets {
+    pub atlas: Arc<TextureAtlas>,
+    pub visuals: Arc<BlockRegistryVisuals>,
+    pub skins: PlayerSkinBank,
 }
 
 struct ReplayScene {
@@ -54,7 +180,7 @@ impl OffscreenScene {
         cached_assets: Option<(Arc<TextureAtlas>, Arc<BlockRegistryVisuals>)>,
         skins: PlayerSkinBank,
     ) -> Result<Self> {
-        Self::with_replay(project, cached_assets, skins, None, || Ok(()))
+        Self::with_replay(project, cached_assets, skins, None, || Ok(None))
     }
 
     pub(crate) fn with_replay(
@@ -62,7 +188,7 @@ impl OffscreenScene {
         cached_assets: Option<(Arc<TextureAtlas>, Arc<BlockRegistryVisuals>)>,
         mut skins: PlayerSkinBank,
         player: Option<VirtualTimelinePlayer>,
-        loading_assets: impl FnOnce() -> Result<()>,
+        loading_assets: impl FnOnce() -> Result<Option<LoadedAssets>>,
     ) -> Result<Self> {
         let gpu = HeadlessGpuContext::for_mode(project.look.renderer)
             .context("Failed to initialize the offscreen graphics device")?;
@@ -77,7 +203,7 @@ impl OffscreenScene {
             .clips
             .iter()
             .any(|clip| clip.enabled && clip.source_kind != ClipSourceKind::Demo);
-        loading_assets()?;
+        let provided = loading_assets()?;
         let replay = if project.saved_world.is_none() && !has_replay {
             if project.clips.iter().any(|clip| clip.enabled) {
                 for chunk in build_demo_citadel_chunks() {
@@ -91,9 +217,13 @@ impl OffscreenScene {
                 None if has_replay => Some(VirtualTimelinePlayer::from_clip_refs(&project.clips)?),
                 None => None,
             };
-            let (atlas, visuals) = match cached_assets {
-                Some(assets) => assets,
-                None => {
+            let (atlas, visuals) = match (cached_assets, provided) {
+                (Some(assets), _) => assets,
+                (None, Some(loaded)) => {
+                    skins = loaded.skins;
+                    (loaded.atlas, loaded.visuals)
+                }
+                (None, None) => {
                     let extra = enabled_extra_pack_paths(project);
                     let (atlas, visuals, packs) = load_default_assets(
                         Some(&project.mc_version),
@@ -136,9 +266,13 @@ impl OffscreenScene {
         adjustments: FrameAdjustments,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<RenderFrameParams>> {
-        let mut camera = project
-            .active_camera_at(time)
-            .map(|(_, camera)| CameraPose::from(camera))
+        let chosen = adjustments.camera.and_then(|index| {
+            let track = project.camera_tracks.get(index)?;
+            evaluate_camera_track(track, time)
+        });
+        let mut camera = chosen
+            .or_else(|| project.active_camera_at(time).map(|(_, camera)| camera))
+            .map(CameraPose::from)
             .unwrap_or(CameraPose {
                 position: Vec3::new(-45.0, 96.0, 68.0),
                 yaw_deg: 34.0,
@@ -210,7 +344,12 @@ impl OffscreenScene {
                 );
             }
             (
-                convert_entities(&replay.entities, time as f32, sub_alpha, project.visibility),
+                convert_entities(
+                    &replay.entities,
+                    time as f32,
+                    sub_alpha,
+                    adjustments.visibility(project.visibility),
+                ),
                 replay.sky,
             )
         } else {
@@ -218,13 +357,7 @@ impl OffscreenScene {
         };
 
         let mut look = project.effective_look_at(time, sky);
-        look.exposure_ev += adjustments.exposure;
-        if let Some(hours) = adjustments.time_of_day {
-            look.time_of_day = hours.rem_euclid(24.0);
-        }
-        if let Some(rain) = adjustments.rain {
-            look.weather_rain = rain.clamp(0.0, 1.0);
-        }
+        adjustments.apply_to_look(&mut look);
         Ok(Some(RenderFrameParams {
             camera,
             orthographic_height: None,
