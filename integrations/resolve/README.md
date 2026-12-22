@@ -29,7 +29,7 @@ Until a source is chosen, the clip shows a card that explains these steps.
 - **Lens Effects** overrides light streaks, flares, vignette, and chromatic fringing.
 - **Block Lights** scales torches, lanterns, glowstone, and the other light sources one by one.
 - **Visibility** hides recorded players, mobs, or items and vehicles.
-- **Render and Output** chooses the output (8-bit or 16-bit SDR Rec.709, HDR10 PQ, or HLG), the renderer (raster or ray tracing), and the draw distance.
+- **Render and Output** chooses the output (8-bit or 16-bit SDR Rec.709, HDR10 PQ, or HLG), the renderer (raster or ray tracing), and the draw distance. **Anti-Aliasing** sets the samples per pixel. Choose **Fast** or **Off** while editing on a slow GPU. **Motion Blur** is a shutter angle for camera movement, including your keyframed camera offsets. 180 looks like film and 0 is off.
 
 Every number and checkbox can be animated with Resolve keyframes. The defaults keep the look stored in the source.
 
@@ -40,6 +40,8 @@ Click **Edit in Stage**. For a replay or world, Stage first saves a `.stage.json
 ## Fly the camera in the viewer
 
 Select the Stage clip and switch the timeline viewer to **Open FX Overlay**. Click the reticle in the center. Drag to look around, use **W/A/S/D** to move and **Q/E** to go down or up, and hold **Shift** to move four times as far. Press **Esc** or **Enter**, or click outside the viewer, to finish. Your moves land in the camera offsets, and if an offset is keyframed, they edit the key at the current frame.
+
+A clip that has not been needed for 15 minutes frees its memory. It loads again the next time you view it.
 
 While a source loads, the viewer overlay shows its loading step. Loading feedback never appears in renders.
 

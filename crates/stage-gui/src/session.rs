@@ -21,7 +21,7 @@ use stage_encode::{
 };
 use stage_render::{
     AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind,
-    MeshBufferData, MeshKind, PlayerSkinUpload, RenderFrameParams, StageRenderer, TerrainVertex,
+    MeshBufferData, MeshKind, PlayerSkinUpload, RenderFrameParams, StageRenderer,
     build_camera_gizmos, build_demo_citadel_chunks,
 };
 use stage_replay::{
@@ -32,7 +32,7 @@ use stage_types::{CameraPose, ClipSourceKind, SceneVisibility, StageProject, out
 use stage_world::{SavedWorld, WorldMeshManager, WorldMeshUpdates};
 use tracing::{info, warn};
 
-use crate::offscreen_scene::{FrameAdjustments, OffscreenScene};
+use crate::offscreen_scene::{FrameAdjustments, FrameSampling, OffscreenScene};
 
 /// Converts `stage_assets::TextureAtlas` into `stage_render::AtlasUpload`.
 pub fn atlas_to_upload(atlas: &TextureAtlas) -> AtlasUpload {
@@ -61,9 +61,8 @@ pub fn convert_mesh_kind(kind: stage_world::MeshKind) -> MeshKind {
 /// (both use the exact locked 32-byte `TerrainVertex` layout).
 pub fn convert_chunk_upload(u: stage_world::ChunkMeshUpload) -> ChunkMeshUpload {
     fn conv_buf(b: stage_world::MeshBufferData) -> MeshBufferData {
-        let vertices: Vec<TerrainVertex> = bytemuck::cast_slice(&b.vertices).to_vec();
         MeshBufferData {
-            vertices,
+            vertices: bytemuck::allocation::cast_vec(b.vertices),
             indices: b.indices,
         }
     }
@@ -226,7 +225,7 @@ pub struct SessionEngine {
     live_local_player: Option<LocalPlayerPov>,
     live_world_tod_hours: Option<f32>,
     live_rain_level: f32,
-    last_world_settings_sig: (u32, u32, bool, bool, u32, u32),
+    last_world_settings_sig: (u32, u32, bool, bool, u32, u32, u32),
 
     // FPS tracking
     last_frame_instant: Instant,
@@ -282,7 +281,7 @@ impl SessionEngine {
             live_local_player: None,
             live_world_tod_hours: None,
             live_rain_level: 0.0,
-            last_world_settings_sig: (0, 0, false, false, 0, 0),
+            last_world_settings_sig: (0, 0, false, false, 0, 0, 0),
             last_frame_instant: Instant::now(),
             smoothed_fps: 120.0,
             active_export: None,
@@ -704,9 +703,13 @@ impl SessionEngine {
             ws.distant_horizons_lods,
             ws.vram_budget_mb,
             ws.ram_budget_mb,
+            ws.shadow_resolution,
         );
         if sig != self.last_world_settings_sig {
             self.last_world_settings_sig = sig;
+            self.renderer
+                .lock()
+                .set_shadow_resolution(&self.device, ws.shadow_resolution);
             self.renderer.lock().set_vram_budget_mb(ws.vram_budget_mb);
             if let Some(world) = &mut self.world {
                 world.update_settings(ws.clone());
@@ -734,12 +737,8 @@ impl SessionEngine {
 
             while let Some(ev) = stream.poll_delta() {
                 match ev {
-                    AsyncReplayEvent::Delta(delta) => {
-                        if delta.full_reset && project.saved_world.is_none() {
-                            self.renderer.lock().clear_chunks();
-                            self.pending_gpu_uploads.clear();
-                        }
-                        world.apply_frame_delta(&delta);
+                    AsyncReplayEvent::Delta(mut delta) => {
+                        world.take_frame_delta(&mut delta);
                         self.live_entities = delta.entities;
                         if delta.local_player.is_some() {
                             self.live_local_player = delta.local_player;
@@ -838,6 +837,7 @@ impl SessionEngine {
             show_gizmos: show_splines || show_frustum,
             near_plane: 0.25,
             far_plane,
+            ..Default::default()
         }
     }
 
@@ -910,6 +910,7 @@ impl SessionEngine {
                     )?;
                     let (w, h) = exporter.dimensions();
                     let fps = project_clone.export.fps.max(1) as f64;
+                    let sampling = FrameSampling::for_export(&project_clone.export);
                     let cancelled = || cancel_worker.load(Ordering::Relaxed);
 
                     for f in 0..total_frames {
@@ -920,6 +921,7 @@ impl SessionEngine {
                             &project_clone,
                             f as f64 / fps,
                             FrameAdjustments::default(),
+                            sampling,
                             cancelled,
                         )? else {
                             break;

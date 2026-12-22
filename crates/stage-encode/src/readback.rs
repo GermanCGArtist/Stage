@@ -194,7 +194,9 @@ impl GpuReadbackRing {
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("stage_encode_colorspace_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(COLORSPACE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}\n{COLORSPACE_WGSL}", stage_types::TONEMAP_WGSL).into(),
+            ),
         });
 
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

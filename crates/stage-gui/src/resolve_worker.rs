@@ -14,8 +14,8 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use glam::Vec3;
@@ -34,13 +34,16 @@ use stage_types::{
 };
 use stage_world::SavedWorld;
 
-use crate::offscreen_scene::{FrameAdjustments, LoadedAssets, OffscreenScene};
+use crate::offscreen_scene::{FrameAdjustments, FrameSampling, LoadedAssets, OffscreenScene};
 use crate::session::enabled_extra_pack_paths;
 
 const MAX_REQUEST: u64 = 64 * 1024;
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CACHED_FRAMES: usize = 32;
 const MAX_CACHED_BYTES: usize = 192 * 1024 * 1024;
+/// A worker without requests for this long exits and frees its memory. The plugin starts a new one
+/// when the clip is needed again.
+const IDLE_EXIT: Duration = Duration::from_secs(15 * 60);
 const VERSION: &str = match option_env!("STAGE_RESOLVE_VERSION") {
     Some(version) => version,
     None => "0.0.0",
@@ -142,6 +145,19 @@ struct FrameRequest {
     lights: [f32; 12],
     #[serde(default = "all_visible")]
     visibility: [bool; 3],
+    /// Anti-aliasing samples per pixel.
+    #[serde(default = "one_sample")]
+    samples: u32,
+    /// Seconds of source time that the shutter stays open. 0 turns motion blur off.
+    #[serde(default)]
+    shutter: f64,
+    /// How far position, yaw, pitch, roll and field of view move while the shutter is open.
+    #[serde(default)]
+    drift: [f32; 7],
+}
+
+fn one_sample() -> u32 {
+    1
 }
 
 fn one() -> f32 {
@@ -193,6 +209,18 @@ impl FrameRequest {
             lens: self.lens.filter(|lens| lens.iter().all(|v| v.is_finite())),
             lights: self.lights.map(|v| finite(v, 1.0).clamp(0.0, 16.0)),
             visibility: self.visibility,
+        }
+    }
+
+    fn sampling(&self) -> FrameSampling {
+        FrameSampling {
+            samples: self.samples.clamp(1, stage_render::MAX_FRAME_SAMPLES),
+            shutter_secs: if self.shutter.is_finite() {
+                self.shutter.clamp(0.0, 60.0)
+            } else {
+                0.0
+            },
+            drift: self.drift.map(|v| finite(v, 0.0)),
         }
     }
 
@@ -249,6 +277,7 @@ struct Frame {
     seconds: f64,
     output: u8,
     adjustments: FrameAdjustments,
+    sampling: FrameSampling,
 }
 
 struct RenderedFrame {
@@ -583,6 +612,7 @@ impl Clip {
             seconds: request.seconds.clamp(0.0, duration.max(0.0)),
             output: request.output,
             adjustments: request.adjustments(),
+            sampling: request.sampling(),
         };
 
         if let Some(index) = self.frames.iter().position(|(key, _)| *key == frame) {
@@ -623,7 +653,13 @@ impl Clip {
         }
         let params = self
             .scene
-            .prepare_frame(&self.project, frame.seconds, frame.adjustments, || false)?
+            .prepare_frame(
+                &self.project,
+                frame.seconds,
+                frame.adjustments,
+                frame.sampling,
+                || false,
+            )?
             .context("Stage frame render was cancelled")?;
         if cold_load {
             progress(LoadPhase::Frame)?;
@@ -676,7 +712,36 @@ impl Clip {
     }
 }
 
+/// Ends the process once it has waited for a request for `IDLE_EXIT`.
+struct IdleExit(Arc<Mutex<Option<Instant>>>);
+
+impl IdleExit {
+    fn watch() -> Result<Self> {
+        let waiting_since = Arc::new(Mutex::new(None::<Instant>));
+        let watched = Arc::clone(&waiting_since);
+        std::thread::Builder::new()
+            .name("stage-idle-exit".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(20));
+                    // Holding the lock keeps a request from starting while the process ends.
+                    let since = watched.lock().unwrap_or_else(|error| error.into_inner());
+                    if since.is_some_and(|since| since.elapsed() >= IDLE_EXIT) {
+                        std::process::exit(0);
+                    }
+                }
+            })?;
+        Ok(Self(waiting_since))
+    }
+
+    fn set_waiting(&self, waiting: bool) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) =
+            waiting.then(Instant::now);
+    }
+}
+
 pub fn run() -> Result<()> {
+    let idle = IdleExit::watch()?;
     let mut input = std::io::stdin().lock();
     let mut output = std::io::BufWriter::new(std::io::stdout().lock());
     let mut line = Vec::new();
@@ -684,12 +749,13 @@ pub fn run() -> Result<()> {
     let mut assets: Option<AssetCache> = None;
     loop {
         line.clear();
-        if input
+        idle.set_waiting(true);
+        let received = input
             .by_ref()
             .take(MAX_REQUEST)
-            .read_until(b'\n', &mut line)?
-            == 0
-        {
+            .read_until(b'\n', &mut line)?;
+        idle.set_waiting(false);
+        if received == 0 {
             return Ok(());
         }
         ensure!(

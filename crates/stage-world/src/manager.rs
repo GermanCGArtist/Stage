@@ -14,7 +14,7 @@ use stage_types::{RenderTelemetry, WorldRenderSettings};
 use crate::anvil::SavedWorld;
 use crate::lod::mesh_chunk_lod;
 use crate::mesher::{ChunkMeshUpload, MeshKind, mesh_chunk_full};
-use crate::store::{ChunkNeighborhood, WorldStore};
+use crate::store::{ChunkNeighborhood, PreparedChunk, WorldStore};
 use crate::saved_terrain::SavedTerrain;
 
 /// Batch of GPU mesh uploads and removals emitted each frame by [`WorldMeshManager`].
@@ -202,6 +202,24 @@ impl WorldMeshManager {
     pub fn apply_frame_delta(&mut self, delta: &ReplayFrameDelta) {
         let had_dirty = self.store.dirty_count();
         self.store.apply_frame_delta(delta);
+        self.after_frame_delta(delta, had_dirty);
+    }
+
+    /// Like [`Self::apply_frame_delta`], but moves the decoded chunks instead of copying them.
+    pub fn take_frame_delta(&mut self, delta: &mut ReplayFrameDelta) {
+        let had_dirty = self.store.dirty_count();
+        self.store.take_frame_delta(delta);
+        self.after_frame_delta(delta, had_dirty);
+    }
+
+    /// Applies a delta whose chunks were prepared earlier with [`PreparedChunk::prepare_all`].
+    pub fn apply_prepared_delta(&mut self, delta: &ReplayFrameDelta, prepared: Vec<PreparedChunk>) {
+        let had_dirty = self.store.dirty_count();
+        self.store.apply_prepared_delta(delta, prepared);
+        self.after_frame_delta(delta, had_dirty);
+    }
+
+    fn after_frame_delta(&mut self, delta: &ReplayFrameDelta, had_dirty: usize) {
         if (delta.full_reset || !self.settings.keep_unloaded_chunks && !delta.unloaded_chunks.is_empty())
             && let Some(saved) = &mut self.saved_terrain
         {

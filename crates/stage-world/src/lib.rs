@@ -20,7 +20,7 @@ pub use manager::{WorldMeshManager, WorldMeshUpdates, WorldStats};
 pub use mesher::{
     ChunkMeshUpload, MeshBufferData, MeshKind, TerrainVertex, VERTEX_FLAG_LOD, mesh_chunk_full,
 };
-pub use store::{ChunkColumn, ChunkNeighborhood, WorldStore, compute_chunk_content_hash};
+pub use store::{ChunkColumn, ChunkNeighborhood, PreparedChunk, WorldStore, compute_chunk_content_hash};
 
 #[cfg(test)]
 mod tests {
@@ -650,5 +650,55 @@ mod tests {
         assert_eq!(via_meta.databases.len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn changing_clips_keeps_shared_terrain_and_its_meshes() {
+        let row = |xs: std::ops::Range<i32>| xs.map(|cx| flat_chunk(cx, 0, 3, 1)).collect::<Vec<_>>();
+        let clip = |tick, loaded_chunks| stage_replay::ReplayFrameDelta {
+            tick,
+            full_reset: true,
+            loaded_chunks,
+            ..Default::default()
+        };
+        let cam = Vec3::new(80.0, 20.0, 8.0);
+        for keep in [true, false] {
+            let settings = WorldRenderSettings {
+                render_distance_chunks: 64,
+                near_detail_chunks: 64,
+                keep_unloaded_chunks: keep,
+                distant_horizons_lods: true,
+                lod_quality: 3,
+                vram_budget_mb: 4096,
+                ram_budget_mb: 4096,
+                worker_threads: 4,
+                shadow_resolution: 2048,
+                msaa_samples: 1,
+            };
+            let mut mgr = WorldMeshManager::new(synthetic_registry(), settings);
+            mgr.apply_frame_delta(&clip(10, row(0..12)));
+            assert_eq!(mgr.flush_sync(cam).uploads.len(), 12);
+
+            // The next recording starts two chunks further and saw one changed chunk.
+            let mut next = row(2..14);
+            next[5] = flat_chunk(7, 0, 4, 1);
+            mgr.apply_frame_delta(&clip(20, next));
+            assert_eq!(mgr.store().contains_chunk(0, 0), keep);
+            assert_eq!(mgr.store().get_block(7 * 16, 4, 0), 1);
+            let uploads = mgr.flush_sync(cam).uploads;
+            assert!(uploads.iter().any(|u| u.cx == 7));
+            assert!(uploads.iter().all(|u| ![3, 4, 9, 10].contains(&u.cx)), "unchanged terrain was rebuilt");
+
+            // Going back must not show terrain that was only recorded later.
+            mgr.apply_frame_delta(&clip(10, row(0..12)));
+            assert!(!mgr.store().contains_chunk(13, 0));
+            assert_eq!(mgr.store().get_block(7 * 16, 4, 0), 0);
+
+            // Another world never mixes with the previous one.
+            let other = (20..32).map(|cx| flat_chunk(cx, 0, 3, 1)).collect();
+            mgr.apply_frame_delta(&clip(30, other));
+            assert!(!mgr.store().contains_chunk(5, 0));
+            assert_eq!(mgr.store().chunk_count(), 12);
+        }
     }
 }

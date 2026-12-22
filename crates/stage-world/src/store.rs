@@ -209,6 +209,42 @@ pub struct WorldStore {
     total_ram_bytes: usize,
     next_revision: u64,
     access_clock: u64,
+    /// Replay tick of the last applied delta.
+    last_tick: Option<u64>,
+}
+
+/// Outcome of an insert, carrying whatever is no longer needed.
+enum Inserted {
+    New,
+    Unchanged(#[allow(dead_code)] DecodedChunk),
+    Replaced(#[allow(dead_code)] Arc<ChunkColumn>),
+}
+
+/// A decoded chunk with the derived data that can be computed off the main thread.
+pub struct PreparedChunk {
+    chunk: DecodedChunk,
+    content_hash: u64,
+    non_air: (i32, i32),
+    estimated_bytes: usize,
+}
+
+impl PreparedChunk {
+    pub fn new(chunk: DecodedChunk) -> Self {
+        Self {
+            content_hash: compute_chunk_content_hash(&chunk),
+            non_air: compute_non_air_y_bounds(&chunk),
+            estimated_bytes: estimate_chunk_ram_bytes(&chunk),
+            chunk,
+        }
+    }
+
+    pub fn prepare_all(chunks: Vec<DecodedChunk>) -> Vec<Self> {
+        if chunks.len() >= 4 {
+            chunks.into_par_iter().map(Self::new).collect()
+        } else {
+            chunks.into_iter().map(Self::new).collect()
+        }
+    }
 }
 
 impl Default for WorldStore {
@@ -228,6 +264,7 @@ impl WorldStore {
             total_ram_bytes: 0,
             next_revision: 1,
             access_clock: 1,
+            last_tick: None,
         }
     }
 
@@ -285,36 +322,43 @@ impl WorldStore {
     /// block states and light content hash, only `last_access` is refreshed and `false` is
     /// returned (no revision bump, no dirty flag, ZERO unnecessary remesh or flicker!).
     pub fn insert_chunk(&mut self, chunk: DecodedChunk) -> bool {
-        let key = (chunk.cx, chunk.cz);
-        self.access_clock += 1;
-        let new_hash = compute_chunk_content_hash(&chunk);
+        !matches!(self.insert_prepared(PreparedChunk::new(chunk)), Inserted::Unchanged(_))
+    }
 
-        if let Some(existing_arc) = self.chunks.get_mut(&key)
-            && !existing_arc.is_saved() && existing_arc.content_hash == new_hash
+    fn insert_prepared(&mut self, p: PreparedChunk) -> Inserted {
+        let key = (p.chunk.cx, p.chunk.cz);
+        self.access_clock += 1;
+        if let Some(existing) = self.chunks.get_mut(&key)
+            && !existing.is_saved()
+            && existing.content_hash == p.content_hash
         {
-            if let Some(col) = Arc::get_mut(existing_arc) {
+            if let Some(col) = Arc::get_mut(existing) {
                 col.last_access = self.access_clock;
             }
-            return false;
+            return Inserted::Unchanged(p.chunk);
         }
 
-        let rev = self.next_revision;
+        let revision = self.next_revision;
         self.next_revision += 1;
-
-        let col = Arc::new(ChunkColumn::from_decoded_with_hash(
-            chunk,
-            rev,
-            new_hash,
-            self.access_clock,
-        ));
-        let new_bytes = col.estimated_bytes;
-        if let Some(old) = self.chunks.insert(key, col) {
+        let col = Arc::new(ChunkColumn {
+            data: ChunkData::Replay(p.chunk),
+            revision,
+            content_hash: p.content_hash,
+            last_access: self.access_clock,
+            min_non_air_y: p.non_air.0,
+            max_non_air_y: p.non_air.1,
+            estimated_bytes: p.estimated_bytes,
+        });
+        let replaced = self.chunks.insert(key, col);
+        if let Some(old) = &replaced {
             self.total_ram_bytes = self.total_ram_bytes.saturating_sub(old.estimated_bytes);
         }
-        self.total_ram_bytes += new_bytes;
-
+        self.total_ram_bytes += p.estimated_bytes;
         self.mark_dirty_with_cardinal_neighbors(key.0, key.1);
-        true
+        match replaced {
+            Some(old) => Inserted::Replaced(old),
+            None => Inserted::New,
+        }
     }
 
     /// Unloads a chunk unless `self.keep_unloaded_chunks` is enabled.
@@ -327,6 +371,10 @@ impl WorldStore {
     }
 
     fn force_remove_chunk(&mut self, cx: i32, cz: i32) -> bool {
+        self.detach_chunk(cx, cz).is_some()
+    }
+
+    fn detach_chunk(&mut self, cx: i32, cz: i32) -> Option<Arc<ChunkColumn>> {
         let key = (cx, cz);
         if let Some(old) = self.chunks.remove(&key) {
             self.total_ram_bytes = self.total_ram_bytes.saturating_sub(old.estimated_bytes);
@@ -337,15 +385,33 @@ impl WorldStore {
                     self.dirty_chunks.insert((nx, nz));
                 }
             }
-            true
+            Some(old)
         } else {
-            false
+            None
         }
     }
 
     /// Applies a single live block mutation in world coordinates.
     /// Uses copy-on-write on the owning chunk and marks border neighbors dirty when needed.
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, state_id: u32) -> bool {
+        let changed = self.set_block_unhashed(x, y, z, state_id);
+        if changed {
+            self.rehash_chunk((x.div_euclid(16), z.div_euclid(16)));
+        }
+        changed
+    }
+
+    /// Recomputes the exact content hash so a later snapshot reload matches if identical.
+    fn rehash_chunk(&mut self, key: (i32, i32)) {
+        if let Some(arc_col) = self.chunks.get_mut(&key) {
+            let col = Arc::make_mut(arc_col);
+            if let ChunkData::Replay(chunk) = &col.data {
+                col.content_hash = compute_chunk_content_hash(chunk);
+            }
+        }
+    }
+
+    fn set_block_unhashed(&mut self, x: i32, y: i32, z: i32, state_id: u32) -> bool {
         let cx = x.div_euclid(16);
         let cz = z.div_euclid(16);
         let lx = x.rem_euclid(16) as usize;
@@ -366,10 +432,6 @@ impl WorldStore {
         self.next_revision += 1;
         col.last_access = self.access_clock;
         col.revision = self.next_revision;
-        // Recompute exact content hash so a subsequent snapshot reload matches if identical.
-        if let ChunkData::Replay(chunk) = &col.data {
-            col.content_hash = compute_chunk_content_hash(chunk);
-        }
 
         self.dirty_chunks.insert((cx, cz));
         if lx == 0 && self.chunks.contains_key(&(cx - 1, cz)) {
@@ -399,78 +461,63 @@ impl WorldStore {
     /// Convenience helper for applying a batch of [`BlockUpdate`] mutations.
     pub fn apply_block_updates(&mut self, updates: &[BlockUpdate]) -> usize {
         let mut applied = 0usize;
+        // Hashing covers the whole column, so do it once per chunk rather than once per block.
+        let mut touched: HashSet<(i32, i32)> = HashSet::new();
         for u in updates {
-            if self.set_block(u.x, u.y, u.z, u.state_id) {
+            if self.set_block_unhashed(u.x, u.y, u.z, u.state_id) {
                 applied += 1;
+                touched.insert((u.x.div_euclid(16), u.z.div_euclid(16)));
             }
+        }
+        for key in touched {
+            self.rehash_chunk(key);
         }
         applied
     }
 
-    /// Applies an entire [`ReplayFrameDelta`] emitted by `stage-replay`.
-    /// Note: `delta.full_reset` clears stale chunks (e.g. on backward seek), while
-    /// `delta.unloaded_chunks` respects `self.keep_unloaded_chunks`.
-    ///
-    /// When `delta.loaded_chunks.len() >= 4`, content hashes and non-air Y bounds are computed
-    /// in parallel via Rayon before deduplicating and inserting into the store (zero-clone on
-    /// hash-matched unchanged chunks!).
+    /// Applies an entire [`ReplayFrameDelta`] emitted by `stage-replay`, copying its chunks.
+    /// Prefer [`Self::take_frame_delta`] when the chunks are not needed afterwards.
     pub fn apply_frame_delta(&mut self, delta: &ReplayFrameDelta) {
+        self.apply_prepared_delta(delta, PreparedChunk::prepare_all(delta.loaded_chunks.clone()));
+    }
+
+    /// Applies a [`ReplayFrameDelta`] and moves its chunks into the store without copying them.
+    pub fn take_frame_delta(&mut self, delta: &mut ReplayFrameDelta) {
+        let loaded = std::mem::take(&mut delta.loaded_chunks);
+        self.apply_prepared_delta(delta, PreparedChunk::prepare_all(loaded));
+    }
+
+    /// Applies a delta whose chunks were prepared earlier, for example on a background thread.
+    /// `delta.loaded_chunks` is ignored.
+    ///
+    /// `delta.full_reset` drops chunks that the new clip does not contain, while chunks with
+    /// identical content stay in place together with their meshes. When playback moves forward
+    /// into another recording of the same world, `keep_unloaded_chunks` also keeps the terrain
+    /// that only the previous recording had seen.
+    pub fn apply_prepared_delta(&mut self, delta: &ReplayFrameDelta, prepared: Vec<PreparedChunk>) {
+        // Freeing thousands of voxel columns is slow, so leftovers are released off-thread.
+        let mut released: Vec<Inserted> = Vec::new();
         if delta.full_reset {
-            if self.chunks.values().any(|col| col.is_saved()) {
-                let replay = self.chunks.iter().filter_map(|(&key, col)| (!col.is_saved()).then_some(key))
-                    .collect::<Vec<_>>();
-                for (cx, cz) in replay { self.force_remove_chunk(cx, cz); }
-            } else {
-                self.clear();
+            let moved_forward = self.last_tick.is_some_and(|last| delta.tick >= last);
+            if !(self.keep_unloaded_chunks && moved_forward && self.is_same_world(&prepared)) {
+                let incoming: HashSet<(i32, i32)> =
+                    prepared.iter().map(|p| (p.chunk.cx, p.chunk.cz)).collect();
+                let stale: Vec<_> = self
+                    .chunks
+                    .iter()
+                    .filter_map(|(key, col)| {
+                        (!col.is_saved() && !incoming.contains(key)).then_some(*key)
+                    })
+                    .collect();
+                for (cx, cz) in stale {
+                    released.extend(self.detach_chunk(cx, cz).map(Inserted::Replaced));
+                }
             }
         }
-        if delta.loaded_chunks.len() >= 4 {
-            let prepared: Vec<(u64, (i32, i32), usize)> = delta
-                .loaded_chunks
-                .par_iter()
-                .map(|chunk| {
-                    let hash = compute_chunk_content_hash(chunk);
-                    let bounds = compute_non_air_y_bounds(chunk);
-                    let est_bytes = estimate_chunk_ram_bytes(chunk);
-                    (hash, bounds, est_bytes)
-                })
-                .collect();
+        self.last_tick = Some(delta.tick);
 
-            for (chunk, (new_hash, (min_non_air_y, max_non_air_y), new_bytes)) in
-                delta.loaded_chunks.iter().zip(prepared)
-            {
-                let key = (chunk.cx, chunk.cz);
-                self.access_clock += 1;
-                if let Some(existing_arc) = self.chunks.get_mut(&key)
-                    && !existing_arc.is_saved() && existing_arc.content_hash == new_hash
-                {
-                    if let Some(col) = Arc::get_mut(existing_arc) {
-                        col.last_access = self.access_clock;
-                    }
-                    continue;
-                }
-
-                let rev = self.next_revision;
-                self.next_revision += 1;
-                let col = Arc::new(ChunkColumn {
-                    data: ChunkData::Replay(chunk.clone()),
-                    revision: rev,
-                    content_hash: new_hash,
-                    last_access: self.access_clock,
-                    min_non_air_y,
-                    max_non_air_y,
-                    estimated_bytes: new_bytes,
-                });
-                if let Some(old) = self.chunks.insert(key, col) {
-                    self.total_ram_bytes = self.total_ram_bytes.saturating_sub(old.estimated_bytes);
-                }
-                self.total_ram_bytes += new_bytes;
-                self.mark_dirty_with_cardinal_neighbors(key.0, key.1);
-            }
-        } else {
-            for chunk in &delta.loaded_chunks {
-                self.insert_chunk(chunk.clone());
-            }
+        for p in prepared {
+            released.push(self.insert_prepared(p));
         }
         self.apply_block_updates(&delta.block_updates);
         if !self.keep_unloaded_chunks {
@@ -478,6 +525,24 @@ impl WorldStore {
                 self.unload_chunk(cx, cz);
             }
         }
+        if released.len() >= 64 {
+            rayon::spawn(move || drop(released));
+        }
+    }
+
+    /// Two recordings show the same world when enough of their overlapping chunks are identical.
+    fn is_same_world(&self, incoming: &[PreparedChunk]) -> bool {
+        let (mut overlap, mut identical) = (0usize, 0usize);
+        for p in incoming {
+            if let Some(col) = self.chunks.get(&(p.chunk.cx, p.chunk.cz))
+                && !col.is_saved()
+                && col.min_non_air_y < col.max_non_air_y
+            {
+                overlap += 1;
+                identical += usize::from(col.content_hash == p.content_hash);
+            }
+        }
+        overlap >= 8 && identical * 4 >= overlap
     }
 
     pub(crate) fn insert_saved(&mut self, chunk: SavedChunk, center: ChunkKey) -> bool {

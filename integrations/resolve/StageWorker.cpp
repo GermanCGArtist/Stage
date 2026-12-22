@@ -154,16 +154,20 @@ bool StageWorker::read(void* output, std::size_t length, const std::function<boo
 
 bool StageWorker::send(const std::filesystem::path& executable, const std::string& request) {
     error.clear();
-    if (process_.value && WaitForSingleObject(process_.value, 0) == WAIT_OBJECT_0) stop();
-    if (!process_.value && !start(executable)) return false;
-    DWORD written = 0;
-    if (!WriteFile(input_.value, request.data(), static_cast<DWORD>(request.size()), &written, nullptr)
-        || written != request.size()) {
-        error = "Could not send the request to the Stage worker.";
+    // An idle worker exits by itself to free its memory, so a failed write to an old one starts another.
+    for (;;) {
+        if (process_.value && WaitForSingleObject(process_.value, 0) == WAIT_OBJECT_0) stop();
+        const bool reused = process_.value != nullptr;
+        if (!reused && !start(executable)) return false;
+        DWORD written = 0;
+        if (WriteFile(input_.value, request.data(), static_cast<DWORD>(request.size()), &written, nullptr)
+            && written == request.size()) return true;
         stop();
-        return false;
+        if (!reused) {
+            error = "Could not send the request to the Stage worker.";
+            return false;
+        }
     }
-    return true;
 }
 
 bool StageWorker::read_header(std::uint8_t& status, std::uint32_t& size,

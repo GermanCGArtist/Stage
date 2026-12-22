@@ -15,7 +15,7 @@ pub use arena::ChunkGpuArena;
 pub use demo_world::build_demo_citadel_chunks;
 pub use entities::{generate_procedural_alex_skin, generate_procedural_steve_skin};
 pub use renderer::{
-    HeadlessGpuContext, StageRenderer, StageViewportCallback, block_on,
+    HeadlessGpuContext, MAX_FRAME_SAMPLES, StageRenderer, StageViewportCallback, block_on,
     compute_world_snapped_cascade_vp, generate_per_tile_atlas_mips, paint_callback, paint_frozen_callback,
 };
 pub use types::{
@@ -85,8 +85,8 @@ mod tests {
     #[test]
     fn csm_world_origin_texel_snapping_eliminates_subtexel_swim() {
         let sun = Vec3::new(0.5, 0.72, -0.48).normalize();
-        let (vp_a, _) = compute_world_snapped_cascade_vp(Vec3::new(10.13, 72.0, -4.27), sun, 56.0);
-        let (vp_b, _) = compute_world_snapped_cascade_vp(Vec3::new(10.48, 72.0, -4.11), sun, 56.0);
+        let (vp_a, _) = compute_world_snapped_cascade_vp(Vec3::new(10.13, 72.0, -4.27), sun, 56.0, 2048);
+        let (vp_b, _) = compute_world_snapped_cascade_vp(Vec3::new(10.48, 72.0, -4.11), sun, 56.0, 2048);
 
         // World origin projected into shadow texels MUST move by an exact integer number of texels!
         let p_a = vp_a.project_point3(Vec3::ZERO);
@@ -297,6 +297,7 @@ mod tests {
             show_gizmos: true,
             near_plane: 0.2,
             far_plane: 1024.0,
+            ..Default::default()
         };
 
         let hdr_tex = renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, 320, 180, &frame);
@@ -391,13 +392,13 @@ mod tests {
         arena.upload_chunk(&ctx.device, make_chunk(18, 0, MeshKind::Lod(8)), cam);
         arena.upload_chunk(&ctx.device, make_chunk(24, 0, MeshKind::Full), cam);
 
-        let (near, _) = compute_world_snapped_cascade_vp(cam, Vec3::Y, 56.0);
+        let (near, _) = compute_world_snapped_cascade_vp(cam, Vec3::Y, 56.0, 2048);
         arena.collect_shadow_casters_into_scratch(&Frustum::from_view_proj(near));
         assert_eq!(arena.shadow_draw_list().len(), 1);
         assert_eq!(arena.shadow_draw_list()[0].key, (1, 0));
         assert!(arena.shadow_draw_list()[0].is_full);
 
-        let (far, _) = compute_world_snapped_cascade_vp(cam, Vec3::Y, 360.0);
+        let (far, _) = compute_world_snapped_cascade_vp(cam, Vec3::Y, 360.0, 2048);
         arena.collect_shadow_casters_into_scratch(&Frustum::from_view_proj(far));
         assert_eq!(arena.shadow_draw_list().len(), 2);
         assert!(arena.shadow_draw_list().iter().any(|r| r.key == (18, 0) && !r.is_full));

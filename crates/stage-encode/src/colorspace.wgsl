@@ -48,7 +48,7 @@ fn pq_oetf_channel(l_norm: f32) -> f32 {
 fn encode_pq(linear_2020: vec3<f32>) -> vec3<f32> {
     let peak_scale = max(cfg.sdr_white_nits, 80.0) / 10000.0;
     let max_norm = clamp(cfg.peak_nits / 10000.0, 0.01, 1.0);
-    let scaled = min(linear_2020 * peak_scale, vec3<f32>(max_norm));
+    let scaled = soft_peak(linear_2020 * peak_scale, max_norm);
     return vec3<f32>(
         pq_oetf_channel(scaled.r),
         pq_oetf_channel(scaled.g),
@@ -69,8 +69,8 @@ fn hlg_oetf_channel(e_in: f32) -> f32 {
 }
 
 fn encode_hlg(linear_2020: vec3<f32>) -> vec3<f32> {
-    // Map scene linear 1.0 -> ~0.25 HLG reference, allowing 4x specular headroom up to 1.0
-    let norm = clamp(linear_2020 * 0.25, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Map scene linear 1.0 -> ~0.25 HLG reference, leaving 4x headroom for highlights
+    let norm = soft_peak(linear_2020 * 0.25, 1.0);
     return vec3<f32>(
         hlg_oetf_channel(norm.r),
         hlg_oetf_channel(norm.g),
@@ -78,81 +78,36 @@ fn encode_hlg(linear_2020: vec3<f32>) -> vec3<f32> {
     );
 }
 
-fn tonemap_agx_punchy(val: vec3<f32>) -> vec3<f32> {
-    let m_in = mat3x3<f32>(
-        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
-        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
-        vec3<f32>(0.07922375, 0.07916613, 0.87914297),
-    );
-    let m_out = mat3x3<f32>(
-        vec3<f32>( 1.19687900, -0.05289685, -0.05297163),
-        vec3<f32>(-0.09802088,  1.15190313, -0.09804345),
-        vec3<f32>(-0.09902975, -0.09896118,  1.15107367),
-    );
-    var v = max(m_in * val, vec3<f32>(1e-6));
-    v = clamp((log2(v) + 12.47393) / 16.5, vec3<f32>(0.0), vec3<f32>(1.0));
-    let v2 = v * v;
-    let v4 = v2 * v2;
-    let curved = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
-    var out = clamp(m_out * curved, vec3<f32>(0.0), vec3<f32>(1.0));
-    let lw = dot(out, vec3<f32>(0.2126, 0.7152, 0.0722));
-    out = pow(out, vec3<f32>(1.14));
-    out = mix(vec3<f32>(lw), out, 1.16);
-    return clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn tonemap_khronos_neutral(col_in: vec3<f32>) -> vec3<f32> {
-    var color = max(col_in, vec3<f32>(0.0));
-    let x = min(color.r, min(color.g, color.b));
-    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
-    color -= vec3<f32>(offset);
-    let peak = max(color.r, max(color.g, color.b));
-    let start_c = 0.76;
-    if (peak < start_c) {
-        return clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-    let d = 1.0 - start_c;
-    let new_peak = 1.0 - d * d / (peak + d - start_c);
-    color *= new_peak / peak;
-    let g = 1.0 - 1.0 / (0.15 * (peak - new_peak) + 1.0);
-    return clamp(mix(color, vec3<f32>(new_peak), g), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn tonemap_reinhard_ext(x: vec3<f32>) -> vec3<f32> {
-    return clamp((x * (1.0 + x / 16.0)) / (1.0 + x), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
-    let lo = c * 12.92;
-    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
-    return select(hi, lo, c <= vec3<f32>(0.0031308));
-}
-
 fn map_sdr_srgb(hdr: vec3<f32>) -> vec3<f32> {
-    var mapped: vec3<f32>;
     if (cfg.vanilla != 0u) {
         return linear_to_srgb(clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)));
     }
-    switch cfg.tonemapper_id {
-        case 0u: { mapped = tonemap_agx_punchy(hdr); }
-        case 1u: { mapped = tonemap_aces(hdr); }
-        case 2u: { mapped = tonemap_khronos_neutral(hdr); }
-        default: { mapped = tonemap_reinhard_ext(hdr); }
-    }
-    let c = clamp(cfg.contrast, 0.5, 1.8);
-    mapped = clamp((mapped - vec3<f32>(0.5)) * c + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
-    return clamp(linear_to_srgb(mapped), vec3<f32>(0.0), vec3<f32>(1.0));
+    return tonemap_to_srgb(hdr, cfg.tonemapper_id, cfg.contrast);
+}
+
+/// Rolls highlights off towards `peak` instead of clipping them. Scaling every channel by the
+/// same factor keeps the hue of bright lights.
+fn soft_peak(color: vec3<f32>, peak: f32) -> vec3<f32> {
+    let brightest = max(color.r, max(color.g, color.b));
+    let knee = peak * 0.6;
+    if (brightest <= knee) { return color; }
+    let range = peak - knee;
+    let rolled = knee + range * (1.0 - exp(-(brightest - knee) / range));
+    return color * (rolled / brightest);
+}
+
+/// The contrast control for HDR output, with the same pivot as the SDR grade.
+fn hdr_contrast(color: vec3<f32>) -> vec3<f32> {
+    if (cfg.vanilla != 0u) { return color; }
+    let c = clamp(cfg.contrast, 0.25, 4.0);
+    return 0.5 * pow(max(color, vec3<f32>(0.0)) * 2.0, vec3<f32>(c));
 }
 
 fn encode_hdr_transfer(hdr_709: vec3<f32>) -> vec3<f32> {
     if (cfg.hdr_mode == 1u) {
-        return encode_pq(rec709_to_rec2020(hdr_709));
+        return encode_pq(rec709_to_rec2020(hdr_contrast(hdr_709)));
     } else if (cfg.hdr_mode == 2u) {
-        return encode_hlg(rec709_to_rec2020(hdr_709));
+        return encode_hlg(rec709_to_rec2020(hdr_contrast(hdr_709)));
     } else {
         return map_sdr_srgb(hdr_709);
     }
@@ -188,9 +143,13 @@ fn cs_hdr_to_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let hdr = textureLoad(hdr_input, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
     let srgb = map_sdr_srgb(hdr);
-    let r = u32(round(srgb.r * 255.0));
-    let g = u32(round(srgb.g * 255.0));
-    let b = u32(round(srgb.b * 255.0));
+    // Ordered noise below one code value hides 8-bit banding in skies. It is fixed per pixel,
+    // so it does not flicker or cost bitrate, and pure black and white stay exact.
+    let noise = fract(52.9829189 * fract(dot(vec2<f32>(gid.xy), vec2<f32>(0.06711056, 0.00583715))));
+    let code = vec3<u32>(min(floor(srgb * 255.0 + noise), vec3<f32>(255.0)));
+    let r = code.r;
+    let g = code.g;
+    let b = code.b;
     let packed = r | (g << 8u) | (b << 16u) | (255u << 24u);
     out_words[gid.y * cfg.width + gid.x] = packed;
 }

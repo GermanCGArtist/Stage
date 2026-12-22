@@ -454,6 +454,10 @@ pub struct RenderFrameParams {
     pub show_gizmos: bool,
     pub near_plane: f32,
     pub far_plane: f32,
+    /// Anti-aliasing samples per pixel for offscreen frames. The viewport always uses one.
+    pub samples: u32,
+    /// Camera and time at even steps while the shutter is open. Empty means no motion blur.
+    pub shutter: Vec<(CameraPose, f32)>,
 }
 
 impl Default for RenderFrameParams {
@@ -475,6 +479,8 @@ impl Default for RenderFrameParams {
             show_gizmos: true,
             near_plane: 0.15,
             far_plane: 4096.0,
+            samples: 1,
+            shutter: Vec::new(),
         }
     }
 }

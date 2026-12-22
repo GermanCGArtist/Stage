@@ -33,6 +33,11 @@ const ENTITY_CHECKPOINT_INTERVAL: u64 = 16;
 /// Maximum number of base chunks kept in the small undo lookup LRU.
 const MAX_BASE_CHUNK_LRU: usize = 64;
 
+/// Recordings whose unpacked chunk caches stay in memory for quick returns.
+const WARM_CLIPS: usize = 6;
+/// Shortest distance to look ahead for the next recording, in ticks (20 s at normal speed).
+const MIN_LOOKAHEAD_TICKS: u64 = 400;
+
 /// One clip slot inside a [`VirtualTimelinePlayer`].
 #[derive(Clone)]
 pub struct VirtualClip {
@@ -259,6 +264,9 @@ pub struct VirtualTimelinePlayer {
     cache_coord_index: HashMap<(usize, u32), (i32, i32)>,
     // Cross-segment unmodified chunk dedup map: `(cx, cz) -> (clip_idx, cache_idx)`
     loaded_cache_by_coord: HashMap<(i32, i32), (usize, u32)>,
+    // Recently used and prefetched clips, oldest first
+    warm_clips: VecDeque<usize>,
+    prefetched_segments: VecDeque<(usize, usize)>,
     // Diagnostics from the most recent seek
     last_seek_deduped_chunks: usize,
 
@@ -299,6 +307,8 @@ impl VirtualTimelinePlayer {
             active_segment: None,
             cache_coord_index: HashMap::new(),
             loaded_cache_by_coord: HashMap::new(),
+            warm_clips: VecDeque::new(),
+            prefetched_segments: VecDeque::new(),
             last_seek_deduped_chunks: 0,
             chunk_sources: HashMap::new(),
             block_overrides: HashMap::new(),
@@ -632,7 +642,13 @@ impl VirtualTimelinePlayer {
         // 3. Materialize coalesced chunk loads in parallel via Rayon, skipping already-loaded cache_idx!
         let (loaded_chunks, deduped) = self.materialize_seek_batch(target_clip_idx, full_reset, &mut batch);
         self.last_seek_deduped_chunks = deduped;
-        self.current_global_tick = Some(clamped_global);
+        let previous_tick = self.current_global_tick.replace(clamped_global);
+        self.keep_clip_warm(target_clip_idx);
+        if let Some(step) = previous_tick.and_then(|previous| clamped_global.checked_sub(previous))
+            && step > 0
+        {
+            self.prefetch_ahead(clamped_global, step);
+        }
 
         let unloaded_chunks: Vec<(i32, i32)> = batch.unloaded_set.into_iter().collect();
         let entities: Vec<EntitySnapshot> = self.entities.values().cloned().collect();
@@ -652,6 +668,62 @@ impl VirtualTimelinePlayer {
             rain_level: self.rain_level,
             thunder_level: self.thunder_level,
         })
+    }
+
+    /// Marks a clip as recently used and frees the unpacked data of clips left behind.
+    fn keep_clip_warm(&mut self, clip_idx: usize) {
+        self.warm_clips.retain(|&idx| idx != clip_idx);
+        self.warm_clips.push_back(clip_idx);
+        while self.warm_clips.len() > WARM_CLIPS {
+            if let Some(cold) = self.warm_clips.pop_front() {
+                self.prefetched_segments.retain(|&(idx, _)| idx != cold);
+                self.clips[cold].archive.clear_cache();
+            }
+        }
+    }
+
+    /// Unpacks the recordings that playback at `step` ticks per frame reaches next, so that
+    /// crossing into them does not stall on decompression.
+    fn prefetch_ahead(&mut self, tick: u64, step: u64) {
+        let near = tick.saturating_add(step.max(MIN_LOOKAHEAD_TICKS));
+        let far = tick.saturating_add(step.saturating_mul(2).max(MIN_LOOKAHEAD_TICKS));
+        for target in [near, far] {
+            if target >= self.total_ticks {
+                continue;
+            }
+            let Some((clip_idx, local_tick)) = self.locate_tick(target) else {
+                continue;
+            };
+            let archive = &self.clips[clip_idx].archive;
+            let Some(seg_idx) = archive.segment_index_for_tick(local_tick) else {
+                continue;
+            };
+            let key = (clip_idx, seg_idx);
+            if key == (self.current_clip_idx, self.current_segment_idx)
+                || self.prefetched_segments.contains(&key)
+            {
+                continue;
+            }
+            let archive = Arc::clone(archive);
+            let spawned = std::thread::Builder::new()
+                .name("stage-replay-lookahead".into())
+                .spawn(move || {
+                    if let Err(e) = archive.prefetch_segment(seg_idx) {
+                        warn!("Replay lookahead (segment {seg_idx}) failed: {e}");
+                    }
+                });
+            if spawned.is_ok() {
+                self.prefetched_segments.push_back(key);
+                while self.prefetched_segments.len() > 8 {
+                    self.prefetched_segments.pop_front();
+                }
+                // Not the clip being played, so it must not count as the most recent one.
+                if !self.warm_clips.contains(&clip_idx) {
+                    let at = self.warm_clips.len().saturating_sub(1);
+                    self.warm_clips.insert(at, clip_idx);
+                }
+            }
+        }
     }
 
     fn materialize_seek_batch(

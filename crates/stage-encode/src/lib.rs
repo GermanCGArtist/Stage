@@ -150,6 +150,8 @@ Encoders:
                 bitrate_mbps: 65,
                 audio_enabled: false,
                 output_path: "out_hdr10.mp4".into(),
+                samples: 1,
+                shutter_degrees: 0.0,
             },
             total_frames: 300,
             peak_nits: 1000.0,
@@ -167,11 +169,26 @@ Encoders:
         assert!(spec.args.contains(&"main10".to_string()));
         assert!(spec.args.contains(&"+faststart".to_string()));
 
+        // The GPU already converts HDR10 to YUV.
+        assert!(!spec.args.contains(&"-vf".to_string()));
+
+        let converts = |spec: &FfmpegCommandSpec, matrix: &str| {
+            let filter = format!("scale=out_color_matrix={matrix}:out_range=tv");
+            spec.args.windows(2).any(|w| w[0] == "-vf" && w[1] == filter)
+        };
+        let mut sdr_job = job.clone();
+        sdr_job.settings.hdr_mode = HdrMode::SdrRec709;
+        let sdr_spec = build_ffmpeg_command(&sdr_job, &report).expect("build SDR");
+        assert_eq!(sdr_spec.input_pixel_format, PixelOutputFormat::Rgba8Sdr);
+        assert!(converts(&sdr_spec, "bt709"));
+
         // ProRes 422 HQ enforces -f mov, .mov extension, and omits -movflags +faststart
         let mut prores_job = job;
         prores_job.settings.codec = VideoCodec::ProRes422;
         prores_job.settings.output_path = "master_out.mp4".into();
         let prores_spec = build_ffmpeg_command(&prores_job, &report).expect("build prores");
+        assert_eq!(prores_spec.input_pixel_format, PixelOutputFormat::Rgba64Le);
+        assert!(converts(&prores_spec, "bt2020"));
         assert!(prores_spec.resolved_output_path.ends_with(".mov"));
         assert!(prores_spec.args.windows(2).any(|w| w == ["-f", "mov"]));
         assert!(!prores_spec.args.contains(&"+faststart".to_string()));
@@ -226,6 +243,8 @@ Encoders:
                     bitrate_mbps: 10,
                     audio_enabled: false,
                     output_path: out_path.to_string_lossy().into_owned(),
+                    samples: 1,
+                    shutter_degrees: 0.0,
                 },
                 total_frames: frames as u64,
                 peak_nits: look.peak_nits,
@@ -278,6 +297,7 @@ Encoders:
                     show_gizmos: false,
                     near_plane: 0.2,
                     far_plane: 1024.0,
+                    ..Default::default()
                 };
 
                 let hdr_tex = renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, w, h, &frame);

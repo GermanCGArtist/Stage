@@ -5,6 +5,9 @@ mod camera_edit;
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
+/// WGSL tone mapping functions shared by the viewport and the video encoder.
+pub const TONEMAP_WGSL: &str = include_str!("tonemap.wgsl");
+
 /// Minecraft server/replay tick rate (20 ticks per second).
 pub const TICKS_PER_SECOND: f64 = 20.0;
 
@@ -872,6 +875,8 @@ impl StageProject {
             bitrate_mbps: 65,
             audio_enabled: false,
             output_path: r"F:\Renders\Citadel_MegaBuild_4K60_HDR10.mp4".into(),
+            samples: default_export_samples(),
+            shutter_degrees: 0.0,
         };
 
         let telemetry = RenderTelemetry {
@@ -1470,8 +1475,11 @@ pub struct WorldRenderSettings {
     pub lod_quality: u8,
     pub vram_budget_mb: u32,
     pub ram_budget_mb: u32,
+    /// Not used. Stage sizes its thread pool to the machine.
     pub worker_threads: u32,
+    /// Texels along one side of each shadow cascade.
     pub shadow_resolution: u32,
+    /// Not used. `ExportSettings::samples` sets the anti-aliasing of exports.
     pub msaa_samples: u8,
 }
 
@@ -1499,8 +1507,19 @@ pub struct ExportSettings {
     pub hdr_mode: HdrMode,
     pub crf_or_cq: u8,
     pub bitrate_mbps: u32,
+    /// Not used yet. Kept so that saved projects keep the value.
     pub audio_enabled: bool,
     pub output_path: String,
+    /// Anti-aliasing samples per pixel.
+    #[serde(default = "default_export_samples")]
+    pub samples: u32,
+    /// How long the shutter stays open, where 360 is a whole frame. 0 turns motion blur off.
+    #[serde(default)]
+    pub shutter_degrees: f32,
+}
+
+const fn default_export_samples() -> u32 {
+    8
 }
 
 impl ExportSettings {

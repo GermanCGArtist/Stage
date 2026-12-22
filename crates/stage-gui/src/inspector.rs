@@ -436,8 +436,32 @@ fn ui_look_hdr_section(
             touched |= prop_slider(
                 ui,
                 palette,
+                "SATUR",
+                &mut project.look.saturation,
+                0.0..=2.0,
+                "x",
+            );
+            touched |= prop_slider(
+                ui,
+                palette,
+                "CONTR",
+                &mut project.look.contrast,
+                0.5..=1.6,
+                "x",
+            );
+            touched |= prop_slider(
+                ui,
+                palette,
                 "CLOUDS",
                 &mut project.look.cloud_coverage,
+                0.0..=1.0,
+                "",
+            );
+            touched |= prop_slider(
+                ui,
+                palette,
+                "DENSITY",
+                &mut project.look.cloud_density,
                 0.0..=1.0,
                 "",
             );
@@ -454,6 +478,14 @@ fn ui_look_hdr_section(
                 palette,
                 "WATER",
                 &mut project.look.water_reflection,
+                0.0..=1.0,
+                "",
+            );
+            touched |= prop_slider(
+                ui,
+                palette,
+                "CAUSTIC",
+                &mut project.look.water_caustics,
                 0.0..=1.0,
                 "",
             );
@@ -583,14 +615,22 @@ fn ui_world_section(ui: &mut egui::Ui, palette: &Palette, project: &mut StagePro
             4096..=65536,
             "MB",
         );
-        prop_slider_u32(
-            ui,
-            palette,
-            "WORKERS",
-            &mut project.world.worker_threads,
-            1..=32,
-            "T",
-        );
+        ui.horizontal(|ui| {
+            ui.label("Shadow detail");
+            egui::ComboBox::from_id_salt("shadow_resolution")
+                .selected_text(format!("{} px", project.world.shadow_resolution))
+                .show_ui(ui, |ui| {
+                    for size in [1024, 2048, 4096, 8192] {
+                        ui.selectable_value(
+                            &mut project.world.shadow_resolution,
+                            size,
+                            format!("{size} px"),
+                        );
+                    }
+                });
+        })
+        .response
+        .on_hover_text("Sharpness of sun shadows. 8192 px needs about 800 MB of GPU memory.");
     });
 }
 

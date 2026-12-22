@@ -28,7 +28,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wgpu = "24"
 egui-wgpu = "0.31"
-bytemuck = { version = "1.21", features = ["derive"] }
+bytemuck = { version = "1.21", features = ["derive", "extern_crate_alloc"] }
 zip = "2.2"
 flate2 = "1.0"
 rayon = "1.10"

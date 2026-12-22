@@ -464,6 +464,51 @@ pub fn show_export_modal(
                                         .suffix("M"),
                                 );
                             });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("ANTI-ALIASING")
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(palette.ink_muted),
+                                );
+                                let samples = &mut project.export.samples;
+                                let label = |count: u32| match count {
+                                    1 => "Off".to_owned(),
+                                    count => format!("{count} samples"),
+                                };
+                                egui::ComboBox::from_id_salt("export_samples")
+                                    .width(95.0)
+                                    .selected_text(label(*samples))
+                                    .show_ui(ui, |ui| {
+                                        for count in [1, 4, 8, 16, 32, 64] {
+                                            ui.selectable_value(samples, count, label(count));
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "Smooths edges and distant terrain. More samples take longer.",
+                                    );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("MOTION BLUR")
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(palette.ink_muted),
+                                );
+                                ui.spacing_mut().slider_width = 70.0;
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut project.export.shutter_degrees,
+                                        0.0..=360.0,
+                                    )
+                                    .step_by(5.0)
+                                    .suffix("°"),
+                                )
+                                .on_hover_text(
+                                    "Shutter angle for camera movement. 180° looks like film. 0° is off.",
+                                );
+                            });
                         },
                     );
 

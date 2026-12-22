@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <emmintrin.h>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -70,11 +71,13 @@ constexpr char renderer_parameter[] = "renderer";
 constexpr char distance_parameter[] = "renderDistance";
 constexpr char detail_parameter[] = "nearDetail";
 constexpr char lods_parameter[] = "lods";
+constexpr char samples_parameter[] = "samples";
 constexpr char version_parameter[] = "versionInfo";
 constexpr char update_parameter[] = "checkUpdates";
 constexpr char help_parameter[] = "openHelp";
 constexpr std::size_t max_frame_bytes = 256 * 1024 * 1024;
-constexpr int max_cameras = 8;
+constexpr int max_cameras = 16;
+constexpr int max_chunks = 256;
 
 struct Control {
     const char* name;
@@ -145,11 +148,16 @@ constexpr Control lens_controls[] = {
     {"vignette", "Vignette", "grpLens", "Darkens the corners of the frame.", 0.2, 0, 1, 0, 1, 0.01},
     {"fringing", "Chromatic Fringing", "grpLens", "Colored edges towards the frame border.", 0.1, 0, 1, 0, 1, 0.01},
 };
+constexpr Control shutter_control{"shutter", "Motion Blur (shutter angle)", "grpRender",
+    "Blurs camera movement like a real shutter. 180 looks like film. 0 turns it off.",
+    0, 0, 360, 0, 360, 1};
+// Samples per pixel for each Anti-Aliasing option.
+constexpr int sample_counts[] = {8, 1, 4, 16, 32, 64};
 constexpr Control light_control{"", "", "grpLights",
     "Multiplies this kind of block light. 0 turns it off.", 1, 0, 16, 0, 2, 0.01};
 
 const Control* find_control(std::string_view name) {
-    static const Control* all[] = {&offset_control, &speed_control, &fly_speed_control};
+    static const Control* all[] = {&offset_control, &speed_control, &fly_speed_control, &shutter_control};
     for (auto* control : all) if (name == control->name) return control;
     for (const auto& control : camera_controls) if (name == control.name) return &control;
     for (const auto& control : look_controls) if (name == control.name) return &control;
@@ -308,7 +316,7 @@ void define_count(OfxParamSetHandle set, const char* name, const char* label, co
     props->propSetInt(count, kOfxParamPropMin, 0, 0);
     props->propSetInt(count, kOfxParamPropMax, 0, maximum);
     props->propSetInt(count, kOfxParamPropDisplayMin, 0, 0);
-    props->propSetInt(count, kOfxParamPropDisplayMax, 0, maximum);
+    props->propSetInt(count, kOfxParamPropDisplayMax, 0, maximum / 2);
     props->propSetInt(count, kOfxParamPropAnimates, 0, 0);
 }
 
@@ -364,7 +372,8 @@ void define_parameters(OfxImageEffectHandle effect) {
                  "Fly the camera in the viewer with Open FX Overlay, or offset it here.");
     define_choice(set, camera_parameter, "Camera", "grpCamera",
                   {"Director (follow cuts)", "Camera 1", "Camera 2", "Camera 3", "Camera 4", "Camera 5",
-                   "Camera 6", "Camera 7", "Camera 8"},
+                   "Camera 6", "Camera 7", "Camera 8", "Camera 9", "Camera 10", "Camera 11", "Camera 12",
+                   "Camera 13", "Camera 14", "Camera 15", "Camera 16"},
                   "Follow the project's director cuts or always use one camera. The Loaded line lists the "
                   "camera names.", true);
     for (const auto& control : camera_controls) define_number(set, control);
@@ -426,9 +435,14 @@ void define_parameters(OfxImageEffectHandle effect) {
                   "HDR outputs need an HDR timeline.");
     define_choice(set, renderer_parameter, "Renderer", "grpRender", {"Project Renderer", "Raster", "Ray Tracing"},
                   "Ray tracing adds sun shadows and contact shading on GPUs with hardware ray queries.");
-    define_count(set, distance_parameter, "Render Distance (0 = project)", "grpRender", 64,
+    define_choice(set, samples_parameter, "Anti-Aliasing", "grpRender",
+                  {"Standard (8 samples)", "Off", "Fast (4 samples)", "High (16 samples)", "Very High (32 samples)",
+                   "Maximum (64 samples)"},
+                  "Smooths edges and distant terrain. More samples take longer to render.");
+    define_number(set, shutter_control);
+    define_count(set, distance_parameter, "Render Distance (0 = project)", "grpRender", max_chunks,
                  "How many chunks around the camera are drawn.");
-    define_count(set, detail_parameter, "Full-Detail Distance (0 = project)", "grpRender", 64,
+    define_count(set, detail_parameter, "Full-Detail Distance (0 = project)", "grpRender", max_chunks,
                  "Chunks drawn at full detail before Stage uses lighter meshes.");
     define_choice(set, lods_parameter, "Distant Terrain", "grpRender",
                   {"Project Setting", "Distant LODs On", "Distant LODs Off"},
@@ -585,6 +599,18 @@ std::string frame_request(OfxImageEffectHandle effect, const char* path, double 
     for (const char* name : {"yaw", "pitch", "roll", "fov", "exposure", "contrast", "saturation", "vibrance",
                              "bloom", "clouds", "fog", "water"}) {
         json << ",\"" << name << "\":" << number_at(effect, name, time);
+    }
+    const auto sample_choice = std::clamp(choice(samples_parameter), 0, static_cast<int>(std::size(sample_counts)) - 1);
+    json << ",\"samples\":" << sample_counts[sample_choice];
+    const double shutter = number_at(effect, shutter_control, time) / 360.0;
+    if (shutter > 0) {
+        json << ",\"shutter\":" << shutter / fps * number_at(effect, speed_control, time) << ",\"drift\":[";
+        // Keyframed camera offsets also move while the shutter is open.
+        for (std::size_t i = 0; i < std::size(camera_controls); ++i) {
+            json << (i ? "," : "") << number_at(effect, camera_controls[i], time + shutter / 2)
+                - number_at(effect, camera_controls[i], time - shutter / 2);
+        }
+        json << ']';
     }
     json << ",\"time_of_day\":";
     if (flag(clock_enabled)) json << number_at(effect, "time_of_day", time); else json << "null";
@@ -886,6 +912,22 @@ void show_message(OfxImageEffectHandle effect, Instance& state, const std::strin
     if (!message.empty()) OutputDebugStringA(("Stage OpenFX: " + message + "\n").c_str());
 }
 
+// Widens one RGBA pixel of 8 or 16 bits per channel to opaque floats.
+inline void copy_pixel(const std::uint8_t* source, bool wide, float* target) {
+    const auto zero = _mm_setzero_si128();
+    __m128i channels;
+    if (wide) {
+        channels = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(source));
+    } else {
+        int packed;
+        std::memcpy(&packed, source, sizeof(packed));
+        channels = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed), zero);
+    }
+    const auto scale = _mm_set1_ps(1.0f / (wide ? 65535.0f : 255.0f));
+    _mm_storeu_ps(target, _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(channels, zero)), scale));
+    target[3] = 1.0f;
+}
+
 OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle in) {
     trace("render");
     double time = 0;
@@ -966,16 +1008,11 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle in) {
         auto* row = reinterpret_cast<float*>(static_cast<char*>(buffer)
             + static_cast<std::ptrdiff_t>(y - bounds[1]) * stride);
         const auto* source_row = pixels + static_cast<std::size_t>(bounds[3] - 1 - y) * width * source_bpp;
-        for (int x = std::max(window[0], bounds[0]); x < std::min(window[2], bounds[2]); ++x) {
-            const auto column = static_cast<std::size_t>(x - bounds[0]);
-            auto* target = row + column * 4;
-            const auto* source = source_row + column * source_bpp;
-            for (int channel = 0; channel < 3; ++channel) {
-                target[channel] = wide
-                    ? (source[channel * 2] | (source[channel * 2 + 1] << 8)) / 65535.0f
-                    : source[channel] / 255.0f;
-            }
-            target[3] = 1.0f;
+        const int first = std::max(window[0], bounds[0]) - bounds[0];
+        const int last = std::min(window[2], bounds[2]) - bounds[0];
+        for (int column = first; column < last; ++column) {
+            copy_pixel(source_row + static_cast<std::size_t>(column) * source_bpp, wide,
+                       row + static_cast<std::size_t>(column) * 4);
         }
     }
     return kOfxStatOK;

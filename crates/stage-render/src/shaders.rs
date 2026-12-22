@@ -7,6 +7,7 @@
 //! 6. Bloom Bright-Pass, Separable Blur, HDR Composite, Tonemapper & FXAA 3.11 (`POST_WGSL`)
 
 use bytemuck::{Pod, Zeroable};
+use stage_types::TONEMAP_WGSL;
 
 /// Uniform buffer shared by sky, terrain, entity, gizmo, and post passes (16-byte aligned).
 #[repr(C)]
@@ -44,7 +45,8 @@ pub struct FrameUniforms {
     pub orthographic_view: [f32; 4],
     /// Streak strength, flare strength, vignette and chromatic aberration.
     pub lens_effects: [f32; 4],
-    /// Streak direction in normalized screen units, vanilla mode, unused.
+    /// Streak direction in normalized screen units, vanilla mode, texture footprint scale
+    /// (below 1 when several samples per pixel already filter the textures).
     pub lens_style: [f32; 4],
     /// Three rows of four per-source light gains, indexed by SceneLight.
     pub light_mix: [[f32; 4]; 3],
@@ -59,11 +61,11 @@ pub struct ShadowPassUniforms {
     pub atlas_grid: [f32; 4],
 }
 
-/// Small uniform for bloom bright-pass and separable Gaussian blur passes.
+/// Small uniform for the bloom bright-pass.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct PostBlurUniforms {
-    /// `xy = blur direction * texel_size`, `z = bloom_threshold`, `w = bloom_knee`
+    /// `xy` unused, `z = bloom_threshold`, `w = bloom_knee`
     pub params: [f32; 4],
 }
 
@@ -203,6 +205,50 @@ fn fs_shadow_cutout(in: ShadowVsOut) {
     .to_string()
 }
 
+pub fn entity_shadow_wgsl() -> String {
+    r#"
+struct ShadowPassUniforms {
+    light_vp: mat4x4<f32>,
+    atlas_info: vec4<f32>,
+    atlas_grid: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> pass_u: ShadowPassUniforms;
+@group(1) @binding(0) var player_skins: texture_2d_array<f32>;
+@group(1) @binding(1) var skin_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) skin_layer: u32,
+};
+
+@vertex
+fn vs_entity_shadow(
+    @location(0) pos: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(4) skin_layer: u32,
+) -> VsOut {
+    var out: VsOut;
+    out.clip_pos = pass_u.light_vp * vec4<f32>(pos, 1.0);
+    out.uv = uv;
+    out.skin_layer = skin_layer;
+    return out;
+}
+
+@fragment
+fn fs_entity_shadow(in: VsOut) {
+    let is_skinned = in.skin_layer != 0xFFFFFFFFu;
+    let layer = i32(select(0u, in.skin_layer, is_skinned));
+    let alpha = textureSampleLevel(player_skins, skin_sampler, in.uv, layer, 0.0).a;
+    if (is_skinned && alpha < 0.12) {
+        discard;
+    }
+}
+"#
+    .to_string()
+}
+
 pub fn sky_wgsl() -> String {
     format!(
         r#"{FRAME_UNIFORMS_WGSL}
@@ -305,7 +351,8 @@ fn fs_sky(in: SkyVsOut) -> @location(0) vec4<f32> {{
     // Subtle ground hemisphere gradient below horizon
     if (ray_dir.y < 0.0) {{
         let down_t = clamp(-ray_dir.y * 3.8, 0.0, 1.0);
-        sky = mix(horizon * 0.86, zenith * 0.14, down_t);
+        let ground = mix(horizon * 0.86, zenith * 0.14, down_t);
+        sky = mix(sky, ground, smoothstep(0.0, 0.18, -ray_dir.y));
     }}
 
     // Mie forward-scattering solar aureole & crisp HDR sun disc
@@ -516,7 +563,8 @@ fn compute_atlas_uv_and_grad(uv_tile: vec3<f32>) -> AtlasUvGrad {{
     let local_uv = fract(uv_tile.xy);
     // Crisp anti-aliased pixel-art magnification up close, seamlessly blending into
     // hardware 8x anisotropic trilinear mipmapping at mid/far distances.
-    let fw_uv = fwidth(uv_tile.xy) * tile_size;
+    let footprint = frame.lens_style.w;
+    let fw_uv = fwidth(uv_tile.xy) * tile_size * footprint;
     let texel_coord = local_uv * tile_size;
     let f_tex = fract(texel_coord);
     let sharp_f = clamp((f_tex - vec2<f32>(0.5)) / max(fw_uv, vec2<f32>(0.02)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
@@ -532,8 +580,8 @@ fn compute_atlas_uv_and_grad(uv_tile: vec3<f32>) -> AtlasUvGrad {{
 
     // Clamp gradient length so trilinear + 8x anisotropic filtering stay strictly within the padded tile
     let max_grad = (tile_size * 0.45) / max(atlas_w, atlas_h);
-    var dx = dpdx(uv_tile.xy) * scale;
-    var dy = dpdy(uv_tile.xy) * scale;
+    var dx = dpdx(uv_tile.xy) * scale * footprint;
+    var dy = dpdy(uv_tile.xy) * scale * footprint;
     let ldx = length(dx);
     let ldy = length(dy);
     if (ldx > max_grad) {{ dx = dx * (max_grad / ldx); }}
@@ -911,31 +959,73 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> FullscreenOut {{
     return out;
 }}
 
-@fragment
-fn fs_bloom_bright(in: FullscreenOut) -> @location(0) vec4<f32> {{
-    let col = textureSample(tex_primary, linear_sampler, in.uv).rgb;
+fn bright_tap(uv: vec2<f32>) -> vec4<f32> {{
+    let col = textureSampleLevel(tex_primary, linear_sampler, uv, 0.0).rgb;
     let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
     let threshold = blur.params.z;
     let knee = max(blur.params.w, 0.001);
     let soft = clamp(luma - threshold + knee, 0.0, 2.0 * knee);
     let contrib = max(luma - threshold, (soft * soft) / (4.0 * knee)) / max(luma, 0.0001);
-    return vec4<f32>(col * max(contrib, 0.0), 1.0);
-}}
-
-fn bloom_tap(uv: vec2<f32>, distance: f32, weight: f32) -> vec3<f32> {{
-    let offset = blur.params.xy * distance;
-    return (textureSampleLevel(tex_primary, linear_sampler, uv + offset, 0.0).rgb
-         + textureSampleLevel(tex_primary, linear_sampler, uv - offset, 0.0).rgb) * weight;
+    // Weighting by brightness keeps single hot pixels from flickering.
+    let weight = 1.0 / (1.0 + luma);
+    return vec4<f32>(col * max(contrib, 0.0) * weight, weight);
 }}
 
 @fragment
-fn fs_bloom_blur(in: FullscreenOut) -> @location(0) vec4<f32> {{
-    let acc = textureSampleLevel(tex_primary, linear_sampler, in.uv, 0.0).rgb * 0.227027
-            + bloom_tap(in.uv, 1.3846154, 0.260)
-            + bloom_tap(in.uv, 3.2307692, 0.105)
-            + bloom_tap(in.uv, 5.1, 0.020)
-            + bloom_tap(in.uv, 7.0, 0.0015);
-    return vec4<f32>(max(acc, vec3<f32>(0.0)), 1.0);
+fn fs_bloom_bright(in: FullscreenOut) -> @location(0) vec4<f32> {{
+    let texel = 1.0 / vec2<f32>(textureDimensions(tex_primary));
+    let sum = bright_tap(in.uv + texel * vec2<f32>(-1.0, -1.0))
+            + bright_tap(in.uv + texel * vec2<f32>( 1.0, -1.0))
+            + bright_tap(in.uv + texel * vec2<f32>(-1.0,  1.0))
+            + bright_tap(in.uv + texel * vec2<f32>( 1.0,  1.0));
+    return vec4<f32>(sum.rgb / sum.a, 1.0);
+}}
+
+fn bloom_tap(uv: vec2<f32>, offset: vec2<f32>) -> vec3<f32> {{
+    return textureSampleLevel(tex_primary, linear_sampler, uv + offset, 0.0).rgb;
+}}
+
+/// Halves the image with a wide 13-tap filter, so moving highlights do not shimmer.
+@fragment
+fn fs_bloom_down(in: FullscreenOut) -> @location(0) vec4<f32> {{
+    let t = 1.0 / vec2<f32>(textureDimensions(tex_primary));
+    let center = bloom_tap(in.uv, vec2<f32>(0.0)) * 0.125;
+    let inner = (bloom_tap(in.uv, t * vec2<f32>(-1.0, -1.0)) + bloom_tap(in.uv, t * vec2<f32>(1.0, -1.0))
+               + bloom_tap(in.uv, t * vec2<f32>(-1.0, 1.0)) + bloom_tap(in.uv, t * vec2<f32>(1.0, 1.0))) * 0.125;
+    let edges = (bloom_tap(in.uv, t * vec2<f32>(0.0, -2.0)) + bloom_tap(in.uv, t * vec2<f32>(-2.0, 0.0))
+               + bloom_tap(in.uv, t * vec2<f32>(2.0, 0.0)) + bloom_tap(in.uv, t * vec2<f32>(0.0, 2.0))) * 0.0625;
+    let corners = (bloom_tap(in.uv, t * vec2<f32>(-2.0, -2.0)) + bloom_tap(in.uv, t * vec2<f32>(2.0, -2.0))
+                 + bloom_tap(in.uv, t * vec2<f32>(-2.0, 2.0)) + bloom_tap(in.uv, t * vec2<f32>(2.0, 2.0))) * 0.03125;
+    return vec4<f32>(center + inner + edges + corners, 1.0);
+}}
+
+/// Doubles the image with a tent filter. Blending adds it to the next finer level.
+@fragment
+fn fs_bloom_up(in: FullscreenOut) -> @location(0) vec4<f32> {{
+    let t = 1.0 / vec2<f32>(textureDimensions(tex_primary));
+    var sum = vec3<f32>(0.0);
+    for (var y = -1; y <= 1; y += 1) {{
+        for (var x = -1; x <= 1; x += 1) {{
+            sum += bloom_tap(in.uv, t * vec2<f32>(f32(x), f32(y))) * f32((2 - abs(x)) * (2 - abs(y)));
+        }}
+    }}
+    return vec4<f32>(sum / 16.0, 1.0);
+}}
+
+/// Adds one sample of a multi-sample frame. Very bright samples count less, which keeps edges
+/// against the sun and lamps smooth after tone mapping.
+@fragment
+fn fs_accumulate(in: FullscreenOut) -> @location(0) vec4<f32> {{
+    let col = max(textureLoad(tex_primary, vec2<i32>(in.clip_pos.xy), 0).rgb, vec3<f32>(0.0));
+    let peak = max(col.r, max(col.g, col.b)) * exp2(frame.grade_params.x);
+    let weight = 1.0 / (1.0 + peak * 0.25);
+    return vec4<f32>(col * weight, weight);
+}}
+
+@fragment
+fn fs_resolve(in: FullscreenOut) -> @location(0) vec4<f32> {{
+    let sum = textureLoad(tex_primary, vec2<i32>(in.clip_pos.xy), 0);
+    return vec4<f32>(sum.rgb / max(sum.a, 0.0001), 1.0);
 }}
 
 fn apply_color_grade(hdr: vec3<f32>) -> vec3<f32> {{
@@ -951,59 +1041,7 @@ fn apply_color_grade(hdr: vec3<f32>) -> vec3<f32> {{
     return max(col, vec3<f32>(0.0));
 }}
 
-fn tonemap_agx_punchy(val: vec3<f32>) -> vec3<f32> {{
-    let m_in = mat3x3<f32>(
-        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
-        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
-        vec3<f32>(0.07922375, 0.07916613, 0.87914297),
-    );
-    let m_out = mat3x3<f32>(
-        vec3<f32>( 1.19687900, -0.05289685, -0.05297163),
-        vec3<f32>(-0.09802088,  1.15190313, -0.09804345),
-        vec3<f32>(-0.09902975, -0.09896118,  1.15107367),
-    );
-    var v = max(m_in * val, vec3<f32>(1e-6));
-    v = clamp((log2(v) + 12.47393) / 16.5, vec3<f32>(0.0), vec3<f32>(1.0));
-    let v2 = v * v;
-    let v4 = v2 * v2;
-    let curved = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
-    var out = clamp(m_out * curved, vec3<f32>(0.0), vec3<f32>(1.0));
-    let lw = dot(out, vec3<f32>(0.2126, 0.7152, 0.0722));
-    out = pow(out, vec3<f32>(1.12));
-    out = mix(vec3<f32>(lw), out, 1.12);
-    return clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));
-}}
-
-fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {{
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-}}
-
-fn tonemap_khronos_neutral(col_in: vec3<f32>) -> vec3<f32> {{
-    let start_compression = 0.76;
-    var color = max(col_in, vec3<f32>(0.0));
-    let x = min(color.r, min(color.g, color.b));
-    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
-    color -= vec3<f32>(offset);
-    let peak = max(color.r, max(color.g, color.b));
-    if (peak < start_compression) {{
-        return clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
-    }}
-    let d = 1.0 - start_compression;
-    let new_peak = 1.0 - d * d / (peak + d - start_compression);
-    color *= new_peak / peak;
-    let g = 1.0 - 1.0 / (0.15 * (peak - new_peak) + 1.0);
-    return clamp(mix(color, vec3<f32>(new_peak), g), vec3<f32>(0.0), vec3<f32>(1.0));
-}}
-
-fn tonemap_reinhard_ext(x: vec3<f32>) -> vec3<f32> {{
-    return clamp((x * (1.0 + x / 16.0)) / (1.0 + x), vec3<f32>(0.0), vec3<f32>(1.0));
-}}
-
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {{
-    let lo = c * 12.92;
-    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
-    return select(hi, lo, c <= vec3<f32>(0.0031308));
-}}
+{TONEMAP_WGSL}
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {{
     let lo = c / 12.92;
@@ -1069,18 +1107,7 @@ fn fs_tonemap_sdr(in: FullscreenOut) -> @location(0) vec4<f32> {{
         return vec4<f32>(srgb, dot(srgb, vec3<f32>(0.299, 0.587, 0.114)));
     }}
 
-    let tm_id = u32(round(frame.post_params.y));
-    var mapped: vec3<f32>;
-    switch tm_id {{
-        case 0u: {{ mapped = tonemap_agx_punchy(graded); }}
-        case 1u: {{ mapped = tonemap_aces(graded); }}
-        case 2u: {{ mapped = tonemap_khronos_neutral(graded); }}
-        default: {{ mapped = tonemap_reinhard_ext(graded); }}
-    }}
-
-    let contrast = clamp(frame.grade_params.w, 0.5, 1.8);
-    mapped = clamp((mapped - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
-    let srgb = clamp(linear_to_srgb(mapped), vec3<f32>(0.0), vec3<f32>(1.0));
+    let srgb = tonemap_to_srgb(graded, u32(round(frame.post_params.y)), frame.grade_params.w);
     let luma = dot(srgb, vec3<f32>(0.299, 0.587, 0.114));
     return vec4<f32>(srgb, luma);
 }}

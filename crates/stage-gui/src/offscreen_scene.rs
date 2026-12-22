@@ -11,12 +11,13 @@ use stage_render::{
 };
 use stage_replay::{EntitySnapshot, VirtualTimelinePlayer};
 use stage_types::{
-    CameraPose, ClipSourceKind, LensEffects, LookPresetKind, LookSettings, RenderMode,
+    CameraPose, ClipSourceKind, ExportSettings, LensEffects, LookPresetKind, LookSettings, RenderMode,
     SceneVisibility, StageProject, TonemapperKind, VisualStyle, evaluate_camera_track,
     output_time_to_replay_tick,
 };
 use stage_world::{SavedWorld, WorldMeshManager};
 
+use crate::replay_feed::ReplayFeed;
 use crate::session::{
     atlas_to_upload, convert_chunk_upload, convert_entities, demo_entities,
     enabled_extra_pack_paths, mc_ticks_to_hours, skin_bank_to_uploads,
@@ -55,6 +56,42 @@ pub(crate) struct FrameAdjustments {
     pub visibility: [bool; 3],
 }
 
+/// Anti-aliasing and motion blur of one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FrameSampling {
+    pub samples: u32,
+    /// How long the shutter is open, in seconds of the project's timeline.
+    pub shutter_secs: f64,
+    /// How far the camera adjustments move while the shutter is open: position, yaw, pitch, roll
+    /// and field of view.
+    pub drift: [f32; 7],
+}
+
+impl Default for FrameSampling {
+    fn default() -> Self {
+        Self {
+            samples: 1,
+            shutter_secs: 0.0,
+            drift: [0.0; 7],
+        }
+    }
+}
+
+impl FrameSampling {
+    /// Fewer samples than this show up as separate ghosts instead of a blur.
+    const MIN_BLUR_SAMPLES: u32 = 8;
+
+    pub fn for_export(settings: &ExportSettings) -> Self {
+        Self {
+            samples: settings.samples,
+            shutter_secs: f64::from(settings.shutter_degrees.clamp(0.0, 360.0))
+                / 360.0
+                / f64::from(settings.fps.max(1)),
+            ..Default::default()
+        }
+    }
+}
+
 impl Default for FrameAdjustments {
     fn default() -> Self {
         Self {
@@ -86,6 +123,80 @@ impl Default for FrameAdjustments {
 }
 
 impl FrameAdjustments {
+    /// The camera at `time` with these adjustments, and the track it belongs to.
+    fn camera_at(&self, project: &StageProject, time: f64) -> (CameraPose, Option<usize>) {
+        let chosen = self.camera.and_then(|index| {
+            let track = project.camera_tracks.get(index)?;
+            Some((track, evaluate_camera_track(track, time)?))
+        });
+        let active = chosen.or_else(|| project.active_camera_at(time));
+        let track = active.as_ref().and_then(|(track, _)| {
+            project
+                .camera_tracks
+                .iter()
+                .position(|other| std::ptr::eq(other, *track))
+        });
+        let mut camera = active
+            .map(|(_, camera)| CameraPose::from(camera))
+            .unwrap_or(CameraPose {
+                position: Vec3::new(-45.0, 96.0, 68.0),
+                yaw_deg: 34.0,
+                pitch_deg: -18.0,
+                roll_deg: 0.0,
+                fov_deg: 68.0,
+            });
+        camera.position += self.position;
+        camera.yaw_deg += self.yaw;
+        camera.pitch_deg += self.pitch;
+        camera.roll_deg += self.roll;
+        if self.fov != 0.0 {
+            camera.fov_deg = (camera.fov_deg + self.fov).clamp(1.0, 179.0);
+        }
+        (camera, track)
+    }
+
+    /// Camera poses spread evenly over the open shutter, or nothing when the camera is still.
+    fn shutter_path(
+        &self,
+        project: &StageProject,
+        time: f64,
+        sampling: &FrameSampling,
+    ) -> Vec<(CameraPose, f32)> {
+        if sampling.shutter_secs <= 0.0 {
+            return Vec::new();
+        }
+        let (centre, track) = self.camera_at(project, time);
+        let count = sampling.samples.max(FrameSampling::MIN_BLUR_SAMPLES);
+        let path: Vec<_> = (0..count)
+            .map(|index| {
+                let offset = (f64::from(index) + 0.5) / f64::from(count) - 0.5;
+                let moment = time + offset * sampling.shutter_secs;
+                let [x, y, z, yaw, pitch, roll, fov] =
+                    sampling.drift.map(|value| value * offset as f32);
+                let moved = Self {
+                    position: self.position + Vec3::new(x, y, z),
+                    yaw: self.yaw + yaw,
+                    pitch: self.pitch + pitch,
+                    roll: self.roll + roll,
+                    fov: self.fov + fov,
+                    ..*self
+                };
+                let (pose, moment_track) = moved.camera_at(project, moment);
+                // A shutter that spans a cut must not blend two cameras.
+                let pose = if moment_track == track { pose } else { centre };
+                (pose, moment as f32)
+            })
+            .collect();
+        let moving = path.iter().any(|(pose, _)| {
+            pose.position.distance(centre.position) > 1e-4
+                || (pose.yaw_deg - centre.yaw_deg).abs() > 1e-3
+                || (pose.pitch_deg - centre.pitch_deg).abs() > 1e-3
+                || (pose.roll_deg - centre.roll_deg).abs() > 1e-3
+                || (pose.fov_deg - centre.fov_deg).abs() > 1e-3
+        });
+        if moving { path } else { Vec::new() }
+    }
+
     fn apply_to_look(&self, look: &mut LookSettings) {
         if let Some(preset) = self.look_preset {
             let graded = LookSettings::from_preset(preset);
@@ -160,7 +271,7 @@ pub(crate) struct LoadedAssets {
 
 struct ReplayScene {
     world: WorldMeshManager,
-    player: Option<VirtualTimelinePlayer>,
+    feed: Option<ReplayFeed>,
     entities: Vec<EntitySnapshot>,
     last_tick: Option<u64>,
     sky: Option<(f32, f32)>,
@@ -198,6 +309,7 @@ impl OffscreenScene {
             tracing::warn!("Offscreen GPU does not support ray tracing. Using raster lighting.");
         }
         renderer.set_vram_budget_mb(project.world.vram_budget_mb);
+        renderer.set_shadow_resolution(&gpu.device, project.world.shadow_resolution);
 
         let has_replay = project
             .clips
@@ -241,7 +353,7 @@ impl OffscreenScene {
             }
             Some(ReplayScene {
                 world,
-                player,
+                feed: player.map(ReplayFeed::new),
                 entities: Vec::new(),
                 last_tick: None,
                 sky: None,
@@ -264,44 +376,28 @@ impl OffscreenScene {
         project: &StageProject,
         time: f64,
         adjustments: FrameAdjustments,
+        sampling: FrameSampling,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<RenderFrameParams>> {
-        let chosen = adjustments.camera.and_then(|index| {
-            let track = project.camera_tracks.get(index)?;
-            evaluate_camera_track(track, time)
-        });
-        let mut camera = chosen
-            .or_else(|| project.active_camera_at(time).map(|(_, camera)| camera))
-            .map(CameraPose::from)
-            .unwrap_or(CameraPose {
-                position: Vec3::new(-45.0, 96.0, 68.0),
-                yaw_deg: 34.0,
-                pitch_deg: -18.0,
-                roll_deg: 0.0,
-                fov_deg: 68.0,
-            });
-        camera.position += adjustments.position;
-        camera.yaw_deg += adjustments.yaw;
-        camera.pitch_deg += adjustments.pitch;
-        camera.roll_deg += adjustments.roll;
-        if adjustments.fov != 0.0 {
-            camera.fov_deg = (camera.fov_deg + adjustments.fov).clamp(1.0, 179.0);
-        }
-
+        let (camera, _) = adjustments.camera_at(project, time);
         let (entities, sky) = if let Some(replay) = &mut self.replay {
             let mut sub_alpha = 1.0;
-            if let Some(player) = &mut replay.player {
-                let exact_tick =
-                    output_time_to_replay_tick(time, &project.timeline, player.total_ticks());
+            if let Some(feed) = &mut replay.feed {
+                let total_ticks = feed.total_ticks();
+                let exact_tick = output_time_to_replay_tick(time, &project.timeline, total_ticks);
                 let tick = exact_tick.floor().max(0.0) as u64;
                 sub_alpha = (exact_tick - tick as f64).clamp(0.0, 1.0) as f32;
                 if replay.last_tick != Some(tick) {
-                    let delta = player.seek_to_tick(tick)?;
-                    if delta.full_reset && project.saved_world.is_none() {
-                        self.renderer.clear_chunks();
+                    let steps = feed.read(tick)?;
+                    for step in steps {
+                        replay.world.apply_prepared_delta(&step.delta, step.chunks);
+                        replay.sky = Some((
+                            mc_ticks_to_hours(step.delta.time_of_day_ticks),
+                            step.delta.rain_level,
+                        ));
+                        replay.entities = step.delta.entities;
                     }
-                    replay.world.apply_frame_delta(&delta);
-                    for entity in &delta.entities {
+                    for entity in &replay.entities {
                         if entity.is_player || entity.is_local_player {
                             let name = entity.username.as_deref().or(entity.name.as_deref());
                             let _ = self.skins.resolve_or_load(
@@ -319,11 +415,13 @@ impl OffscreenScene {
                             &skin_bank_to_uploads(&self.skins),
                         );
                     }
-                    replay.entities = delta.entities;
-                    replay.sky =
-                        Some((mc_ticks_to_hours(delta.time_of_day_ticks), delta.rain_level));
                     replay.last_tick = Some(tick);
                 }
+                feed.look_ahead(time, tick, |time| {
+                    output_time_to_replay_tick(time, &project.timeline, total_ticks)
+                        .floor()
+                        .max(0.0) as u64
+                });
             }
             replay
                 .world
@@ -358,6 +456,7 @@ impl OffscreenScene {
 
         let mut look = project.effective_look_at(time, sky);
         adjustments.apply_to_look(&mut look);
+        let shutter = adjustments.shutter_path(project, time, &sampling);
         Ok(Some(RenderFrameParams {
             camera,
             orthographic_height: None,
@@ -369,6 +468,103 @@ impl OffscreenScene {
             show_gizmos: false,
             near_plane: 0.25,
             far_plane: (project.world.render_distance_chunks as f32 * 16.0 + 256.0).max(1024.0),
+            samples: sampling.samples.max(shutter.len() as u32),
+            shutter,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stage_encode::{ConversionParams, GpuReadbackRing, PixelOutputFormat};
+
+    fn blurred(samples: u32) -> FrameSampling {
+        FrameSampling {
+            samples,
+            shutter_secs: 0.5,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn motion_blur_follows_the_camera_but_never_crosses_a_cut() {
+        let project = StageProject::demo_citadel();
+        let adjustments = FrameAdjustments::default();
+        let cut = project.camera_cuts[1].start_secs;
+        let (centre, track) = adjustments.camera_at(&project, cut + 0.1);
+        let path = adjustments.shutter_path(&project, cut + 0.1, &blurred(16));
+        assert_eq!(path.len(), 16);
+        for (pose, moment) in &path {
+            let (expected, other) = adjustments.camera_at(&project, f64::from(*moment));
+            let expected = if other == track { expected } else { centre };
+            assert!(pose.position.distance(expected.position) < 0.01);
+        }
+        assert!(path.iter().any(|(_, moment)| f64::from(*moment) < cut));
+
+        // No shutter, no blur.
+        assert!(
+            adjustments
+                .shutter_path(&project, 5.0, &FrameSampling::default())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn keyframed_offsets_blur_a_still_camera() {
+        let mut project = StageProject::demo_citadel();
+        project.camera_tracks.clear();
+        let adjustments = FrameAdjustments::default();
+        assert!(adjustments.shutter_path(&project, 5.0, &blurred(4)).is_empty());
+        let mut sampling = blurred(4);
+        sampling.drift[0] = 8.0;
+        let path = adjustments.shutter_path(&project, 5.0, &sampling);
+        assert_eq!(path.len(), FrameSampling::MIN_BLUR_SAMPLES as usize);
+        let travel = path[7].0.position.x - path[0].0.position.x;
+        assert!((travel - 7.0).abs() < 0.01, "travelled {travel}");
+    }
+
+    #[test]
+    fn more_samples_keep_the_exposure_and_smooth_the_edges() {
+        let project = StageProject::demo_citadel();
+        let Ok(mut scene) = OffscreenScene::new(&project, None, PlayerSkinBank::default()) else {
+            eprintln!("Skipping: no graphics device");
+            return;
+        };
+        let (width, height) = (320, 180);
+        let mut ring =
+            GpuReadbackRing::new(&scene.gpu.device, width, height, PixelOutputFormat::Rgba8Sdr)
+                .expect("readback");
+        let mut shoot = |sampling: FrameSampling| {
+            let frame = scene
+                .prepare_frame(&project, 5.0, Default::default(), sampling, || false)
+                .expect("frame")
+                .expect("not cancelled");
+            let (device, queue) = (&scene.gpu.device, &scene.gpu.queue);
+            let texture = scene
+                .renderer
+                .render_offscreen_hdr(device, queue, width, height, &frame);
+            ring.convert_and_read(device, queue, texture, ConversionParams::default())
+                .expect("pixels")
+        };
+        let mean = |pixels: &[u8]| {
+            pixels.iter().map(|v| f64::from(*v)).sum::<f64>() / pixels.len() as f64
+        };
+        let roughness = |pixels: &[u8]| {
+            pixels
+                .windows(5)
+                .map(|w| f64::from(w[0].abs_diff(w[4])))
+                .sum::<f64>()
+        };
+        let one = shoot(FrameSampling::default());
+        let many = shoot(FrameSampling {
+            samples: 16,
+            ..Default::default()
+        });
+        let blur = shoot(blurred(32));
+        assert!(mean(&one) > 80.0, "the picture is nearly black");
+        assert!((mean(&one) - mean(&many)).abs() < 3.0);
+        assert!(roughness(&many) < roughness(&one) * 0.97);
+        assert!(roughness(&blur) < roughness(&many) * 0.97);
     }
 }

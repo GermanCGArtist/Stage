@@ -101,7 +101,8 @@ pub fn build_ffmpeg_command(
     let selected = select_encoder(s.codec, s.backend, s.hdr_mode, report)?;
 
     let input_pixel_format = match (s.codec, s.hdr_mode) {
-        (VideoCodec::ProRes4444, _) => PixelOutputFormat::Rgba64Le,
+        // Both are 10-bit with more colour resolution than 4:2:0.
+        (VideoCodec::ProRes422 | VideoCodec::ProRes4444, _) => PixelOutputFormat::Rgba64Le,
         (_, HdrMode::Hdr10Pq | HdrMode::Hlg) => PixelOutputFormat::Yuv420P10Le,
         (_, HdrMode::SdrRec709) => PixelOutputFormat::Rgba8Sdr,
     };
@@ -130,9 +131,16 @@ pub fn build_ffmpeg_command(
         "-i".into(),
         "pipe:0".into(),
         "-an".into(),
-        "-c:v".into(),
-        selected.ffmpeg_encoder.clone(),
     ];
+    if input_pixel_format != PixelOutputFormat::Yuv420P10Le {
+        // FFmpeg converts RGB with the BT.601 matrix unless told otherwise, whatever the tags say.
+        let matrix = if s.hdr_mode == HdrMode::SdrRec709 { "bt709" } else { "bt2020" };
+        args.extend([
+            "-vf".into(),
+            format!("scale=out_color_matrix={matrix}:out_range=tv"),
+        ]);
+    }
+    args.extend(["-c:v".into(), selected.ffmpeg_encoder.clone()]);
 
     let is_hdr = s.hdr_mode != HdrMode::SdrRec709;
     let is_prores = matches!(s.codec, VideoCodec::ProRes422 | VideoCodec::ProRes4444);

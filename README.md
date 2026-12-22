@@ -35,6 +35,13 @@ Hover over the viewport and use WASD to move, Q/E to descend or rise, and right-
 
 Choose the save root for the Overworld, or its `DIM-1` or `DIM1` folder for the Nether or End. Stage reads existing Java Anvil chunks with block palettes and gzip, zlib, or uncompressed data. The available terrain comes from the save. The **World** distance and memory settings control how much is shown at once.
 
+## Export quality
+
+**Export Video** has two quality settings besides the codec and bitrate:
+
+- **Anti-aliasing** renders each frame several times and averages the results, which smooths edges and stops distant terrain from flickering. The default is 8 samples. The viewport always uses a faster filter.
+- **Motion blur** is a shutter angle for camera movement. 180° looks like film and 0° is off. Blocks and players are not blurred by their own movement.
+
 During video export, the editing viewport holds its last frame. The export preview and progress continue to update while the video renders.
 
 ## Lighting and visibility
@@ -44,6 +51,8 @@ In **Look/HDR**, select **Vibrant Visuals** or **Vanilla**. Choose **Manual cloc
 Open **Block lights** in **Look/HDR** to adjust torch, lantern, sea lantern, and other block light levels independently. **Full-detail distance** in **World** sets the radius in chunks before Stage switches to lower-detail meshes.
 
 Select **Look/HDR → Renderer → Ray tracing** on a GPU backend with hardware ray queries. Stage rasterizes the replay materials and traces nearby opaque terrain for additional sunlight shadows and contact shading. The preview and SDR/HDR exports use the same renderer choice and block light levels. **Raster** is the default and is used automatically on unsupported devices.
+
+**Shadow detail** in **World** sets the sharpness of sun shadows. Higher values need more GPU memory.
 
 Vibrant Visuals includes adjustable bloom, directional light streaks, lens flares, vignette, and chromatic fringing. Use **Visibility** to hide players, mobs, or items and vehicles. Both the look and visibility apply to the viewport and video exports.
 

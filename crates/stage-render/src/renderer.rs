@@ -16,7 +16,7 @@ use anyhow::{Context as _, Result};
 use glam::{Mat4, Quat, Vec3};
 use hashbrown::HashMap;
 use parking_lot::Mutex;
-use stage_types::{LookSettings, RenderMode, TonemapperKind};
+use stage_types::{CameraPose, LookSettings, RenderMode, TonemapperKind};
 use wgpu::util::DeviceExt;
 
 use crate::arena::ChunkGpuArena;
@@ -26,18 +26,23 @@ use crate::entities::{
 };
 use crate::ray_tracing::{self, RayScene};
 use crate::shaders::{
-    FrameUniforms, PostBlurUniforms, ShadowPassUniforms, entity_wgsl, gizmo_wgsl, post_wgsl,
-    ray_mask_wgsl, shadow_wgsl, sky_wgsl, terrain_wgsl,
+    FrameUniforms, PostBlurUniforms, ShadowPassUniforms, entity_shadow_wgsl, entity_wgsl,
+    gizmo_wgsl, post_wgsl, ray_mask_wgsl, shadow_wgsl, sky_wgsl, terrain_wgsl,
 };
 use crate::types::{
     AtlasUpload, ChunkMeshUpload, Frustum, GizmoVertex, MeshKind, PlayerSkinUpload,
     RenderFrameParams, RendererStats, TerrainVertex, compute_sun_direction, reversed_camera_projection,
 };
 
-const SHADOW_MAP_SIZE: u32 = 2048;
+const DEFAULT_SHADOW_MAP_SIZE: u32 = 2048;
 const SHADOW_EXTENTS: [f32; 3] = [56.0, 160.0, 360.0];
 const SHADOW_CASCADE_COUNT: usize = SHADOW_EXTENTS.len();
 const ATLAS_MIP_LEVELS: u32 = 5;
+/// Most samples per pixel that offscreen rendering accepts.
+pub const MAX_FRAME_SAMPLES: u32 = 64;
+const BLOOM_LEVELS: usize = 8;
+/// The coarsest bloom level is about this many pixels high at every output size.
+const BLOOM_COARSEST_HEIGHT: u32 = 16;
 
 struct ThreadWaker(std::thread::Thread);
 impl Wake for ThreadWaker {
@@ -181,15 +186,47 @@ struct RenderTargets {
     depth_view: wgpu::TextureView,
     scene_depth_bg: wgpu::BindGroup,
     ray_mask: Option<RayMaskTargets>,
-    _bloom_a_tex: wgpu::Texture,
-    bloom_a_view: wgpu::TextureView,
-    _bloom_b_tex: wgpu::Texture,
-    bloom_b_view: wgpu::TextureView,
-    bg_bloom_bright: wgpu::BindGroup,
-    bg_bloom_blur_h: wgpu::BindGroup,
-    bg_bloom_blur_v: wgpu::BindGroup,
+    /// Running sum of a multi-sample frame, created when first needed.
+    accumulation: Option<Accumulation>,
+    /// Finest level first.
+    bloom: Vec<BloomLevel>,
+    bg_scene: wgpu::BindGroup,
     bg_composite: wgpu::BindGroup,
     bg_fxaa: wgpu::BindGroup,
+}
+
+struct Accumulation {
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
+struct BloomLevel {
+    view: wgpu::TextureView,
+    /// Samples this level.
+    bind_group: wgpu::BindGroup,
+    height: u32,
+}
+
+/// Low-discrepancy sequence in `0..1`, starting at index 1.
+fn halton(mut index: u32, base: u32) -> f32 {
+    let (mut result, mut fraction) = (0.0, 1.0);
+    while index > 0 {
+        fraction /= base as f32;
+        result += fraction * (index % base) as f32;
+        index /= base;
+    }
+    result
+}
+
+/// One camera sample of a frame.
+struct SceneSample {
+    camera: CameraPose,
+    time_secs: f32,
+    /// Offset in pixels, from -0.5 to 0.5.
+    jitter: [f32; 2],
+    texture_footprint: f32,
+    /// The first sample also draws the shadows and builds per-frame geometry.
+    first: bool,
 }
 
 #[inline]
@@ -363,6 +400,7 @@ pub fn compute_world_snapped_cascade_vp(
     cam_pos: Vec3,
     sun_dir: Vec3,
     half_extent: f32,
+    map_size: u32,
 ) -> (Mat4, f32) {
     let dir = Vec3::new(sun_dir.x, sun_dir.y.max(0.06), sun_dir.z).normalize();
     // Transport the light's up vector continuously through high sun angles.
@@ -370,7 +408,7 @@ pub fn compute_world_snapped_cascade_vp(
     let light_basis = Mat4::look_to_rh(Vec3::ZERO, -dir, up);
     let ls_cam = light_basis.transform_point3(cam_pos);
 
-    let texel_world = (half_extent * 2.0) / SHADOW_MAP_SIZE as f32;
+    let texel_world = (half_extent * 2.0) / map_size as f32;
     let snapped_x = (ls_cam.x / texel_world).floor() * texel_world;
     let snapped_y = (ls_cam.y / texel_world).floor() * texel_world;
     let snapped_z = (ls_cam.z / 4.0).floor() * 4.0;
@@ -438,6 +476,110 @@ fn draw_solid_chunks(
     }
 }
 
+/// Draws one full-screen triangle. `blend` is the constant used by blending pipelines.
+fn fullscreen_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+    pipeline: &wgpu::RenderPipeline,
+    bind_group: &wgpu::BindGroup,
+    blend: f64,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind_group, &[]);
+    pass.set_blend_constant(wgpu::Color {
+        r: blend,
+        g: blend,
+        b: blend,
+        a: blend,
+    });
+    pass.draw(0..3, 0..1);
+}
+
+struct ShadowMap {
+    size: u32,
+    layer_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT],
+    array_view: wgpu::TextureView,
+}
+
+impl ShadowMap {
+    fn new(device: &wgpu::Device, size: u32) -> Self {
+        // One depth layer per shadow cascade
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("stage_csm_shadow_array"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: SHADOW_CASCADE_COUNT as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Self {
+            size,
+            array_view: texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("stage_csm_array_view"),
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                array_layer_count: Some(SHADOW_CASCADE_COUNT as u32),
+                ..Default::default()
+            }),
+            layer_views: std::array::from_fn(|layer| {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("stage_csm_layer"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            }),
+        }
+    }
+
+    fn frame_bind_group(
+        &self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniforms: &wgpu::Buffer,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("stage_frame_shadow_bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.array_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+}
+
 pub struct StageRenderer {
     sdr_surface_format: wgpu::TextureFormat,
     arena: ChunkGpuArena,
@@ -447,17 +589,14 @@ pub struct StageRenderer {
     shadow_pass_bufs: [wgpu::Buffer; SHADOW_CASCADE_COUNT],
     shadow_pass_bgs: [wgpu::BindGroup; SHADOW_CASCADE_COUNT],
     blur_bright_buf: wgpu::Buffer,
-    blur_h_buf: wgpu::Buffer,
-    blur_v_buf: wgpu::Buffer,
 
-    _shadow_tex: wgpu::Texture,
-    shadow_layer_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT],
-    shadow_array_view: wgpu::TextureView,
+    shadow_map: ShadowMap,
     shadow_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
     atlas_sampler: wgpu::Sampler,
     skin_sampler: wgpu::Sampler,
 
+    frame_shadow_bgl: wgpu::BindGroupLayout,
     frame_shadow_bg: wgpu::BindGroup,
     atlas_bgl: wgpu::BindGroupLayout,
     skin_bgl: wgpu::BindGroupLayout,
@@ -467,6 +606,7 @@ pub struct StageRenderer {
 
     shadow_opaque_pipeline: wgpu::RenderPipeline,
     shadow_cutout_pipeline: wgpu::RenderPipeline,
+    shadow_entity_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     raster_pipelines: ScenePipelines,
     ray_renderer: Option<RayRenderer>,
@@ -476,7 +616,10 @@ pub struct StageRenderer {
     gizmo_pipeline: wgpu::RenderPipeline,
 
     bloom_bright_pipeline: wgpu::RenderPipeline,
-    bloom_blur_pipeline: wgpu::RenderPipeline,
+    bloom_down_pipeline: wgpu::RenderPipeline,
+    bloom_up_pipeline: wgpu::RenderPipeline,
+    accumulate_pipeline: wgpu::RenderPipeline,
+    resolve_pipeline: wgpu::RenderPipeline,
     hdr_composite_pipeline: wgpu::RenderPipeline,
     sdr_tonemap_pipeline: wgpu::RenderPipeline,
     fxaa_viewport_pipeline: wgpu::RenderPipeline,
@@ -521,48 +664,7 @@ impl StageRenderer {
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let blur_h_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("stage_blur_h_u"),
-            contents: bytemuck::bytes_of(&PostBlurUniforms::default()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let blur_v_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("stage_blur_v_u"),
-            contents: bytemuck::bytes_of(&PostBlurUniforms::default()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        // One depth layer per shadow cascade
-        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("stage_csm_shadow_array"),
-            size: wgpu::Extent3d {
-                width: SHADOW_MAP_SIZE,
-                height: SHADOW_MAP_SIZE,
-                depth_or_array_layers: SHADOW_CASCADE_COUNT as u32,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let shadow_array_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("stage_csm_array_view"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            base_array_layer: 0,
-            array_layer_count: Some(SHADOW_CASCADE_COUNT as u32),
-            ..Default::default()
-        });
-        let shadow_layer_views = std::array::from_fn(|layer| {
-            shadow_tex.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("stage_csm_layer"),
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_array_layer: layer as u32,
-                array_layer_count: Some(1),
-                ..Default::default()
-            })
-        });
+        let shadow_map = ShadowMap::new(device, DEFAULT_SHADOW_MAP_SIZE);
 
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("stage_shadow_sampler"),
@@ -664,24 +766,12 @@ impl StageRenderer {
             })
         });
 
-        let frame_shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("stage_frame_shadow_bg"),
-            layout: &frame_shadow_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_array_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-            ],
-        });
+        let frame_shadow_bg = shadow_map.frame_bind_group(
+            device,
+            &frame_shadow_bgl,
+            &frame_uniform_buf,
+            &shadow_sampler,
+        );
 
         let atlas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("stage_atlas_bgl"),
@@ -868,6 +958,53 @@ impl StageRenderer {
                 fragment: Some(wgpu::FragmentState {
                     module: &shadow_mod,
                     entry_point: Some("fs_shadow_cutout"),
+                    targets: &[],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
+
+        let entity_shadow_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("stage_entity_shadow_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(entity_shadow_wgsl().into()),
+        });
+        let entity_shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("stage_entity_shadow_pl"),
+            bind_group_layouts: &[&shadow_pass_bgl, &skin_bgl],
+            push_constant_ranges: &[],
+        });
+        let shadow_entity_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("stage_shadow_entity"),
+                layout: Some(&entity_shadow_layout),
+                vertex: wgpu::VertexState {
+                    module: &entity_shadow_mod,
+                    entry_point: Some("vs_entity_shadow"),
+                    buffers: &[EntityVertex::buffer_layout()],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &entity_shadow_mod,
+                    entry_point: Some("fs_entity_shadow"),
                     targets: &[],
                     compilation_options: Default::default(),
                 }),
@@ -1275,7 +1412,10 @@ impl StageRenderer {
             push_constant_ranges: &[],
         });
 
-        let make_post = |label: &str, entry: &str, format: wgpu::TextureFormat| {
+        let make_blended_post = |label: &str,
+                                 entry: &str,
+                                 format: wgpu::TextureFormat,
+                                 blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&post_layout),
@@ -1290,7 +1430,7 @@ impl StageRenderer {
                     entry_point: Some(entry),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: None,
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: Default::default(),
@@ -1303,14 +1443,46 @@ impl StageRenderer {
             })
         };
 
+        let make_post = |label: &str, entry: &str, format: wgpu::TextureFormat| {
+            make_blended_post(label, entry, format, None)
+        };
+
         let bloom_bright_pipeline = make_post(
             "stage_bloom_bright",
             "fs_bloom_bright",
             wgpu::TextureFormat::Rgba16Float,
         );
-        let bloom_blur_pipeline = make_post(
-            "stage_bloom_blur",
-            "fs_bloom_blur",
+        let bloom_down_pipeline = make_post(
+            "stage_bloom_down",
+            "fs_bloom_down",
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let blend = |src_factor, dst_factor| {
+            let component = wgpu::BlendComponent {
+                src_factor,
+                dst_factor,
+                operation: wgpu::BlendOperation::Add,
+            };
+            Some(wgpu::BlendState {
+                color: component,
+                alpha: component,
+            })
+        };
+        let bloom_up_pipeline = make_blended_post(
+            "stage_bloom_up",
+            "fs_bloom_up",
+            wgpu::TextureFormat::Rgba16Float,
+            blend(wgpu::BlendFactor::Constant, wgpu::BlendFactor::OneMinusConstant),
+        );
+        let accumulate_pipeline = make_blended_post(
+            "stage_accumulate",
+            "fs_accumulate",
+            wgpu::TextureFormat::Rgba16Float,
+            blend(wgpu::BlendFactor::One, wgpu::BlendFactor::One),
+        );
+        let resolve_pipeline = make_post(
+            "stage_resolve_samples",
+            "fs_resolve",
             wgpu::TextureFormat::Rgba16Float,
         );
         let hdr_composite_pipeline = make_post(
@@ -1349,15 +1521,12 @@ impl StageRenderer {
             shadow_pass_bufs,
             shadow_pass_bgs,
             blur_bright_buf,
-            blur_h_buf,
-            blur_v_buf,
-            _shadow_tex: shadow_tex,
-            shadow_layer_views,
-            shadow_array_view,
+            shadow_map,
             shadow_sampler,
             linear_sampler,
             atlas_sampler,
             skin_sampler,
+            frame_shadow_bgl,
             frame_shadow_bg,
             atlas_bgl,
             skin_bgl,
@@ -1366,6 +1535,7 @@ impl StageRenderer {
             skin_gpu,
             shadow_opaque_pipeline,
             shadow_cutout_pipeline,
+            shadow_entity_pipeline,
             sky_pipeline,
             raster_pipelines,
             ray_renderer,
@@ -1374,7 +1544,10 @@ impl StageRenderer {
             scene_depth_bgl,
             gizmo_pipeline,
             bloom_bright_pipeline,
-            bloom_blur_pipeline,
+            bloom_down_pipeline,
+            bloom_up_pipeline,
+            accumulate_pipeline,
+            resolve_pipeline,
             hdr_composite_pipeline,
             sdr_tonemap_pipeline,
             fxaa_viewport_pipeline,
@@ -1734,6 +1907,24 @@ impl StageRenderer {
         self.arena.set_vram_budget_mb(mb);
     }
 
+    /// Sets the width of each shadow cascade in texels, clamped to what the GPU supports.
+    pub fn set_shadow_resolution(&mut self, device: &wgpu::Device, texels: u32) {
+        let limit = device.limits().max_texture_dimension_2d.min(8192);
+        let size = texels.clamp(1024.min(limit), limit);
+        if size == self.shadow_map.size {
+            return;
+        }
+        self.shadow_map = ShadowMap::new(device, size);
+        self.frame_shadow_bg = self.shadow_map.frame_bind_group(
+            device,
+            &self.frame_shadow_bgl,
+            &self.frame_uniform_buf,
+            &self.shadow_sampler,
+        );
+        // The ray-tracing bind group also refers to the shadow map.
+        self.targets = None;
+    }
+
     pub fn stats(&self) -> RendererStats {
         self.stats
     }
@@ -1835,7 +2026,7 @@ impl StageRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.shadow_array_view),
+                        resource: wgpu::BindingResource::TextureView(&self.shadow_map.array_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1849,23 +2040,6 @@ impl StageRenderer {
             });
             RayMaskTargets { view, frame }
         });
-
-        let bw = (w / 2).max(8);
-        let bh = (h / 2).max(8);
-        let (bloom_a_tex, bloom_a_view) = make_tex(
-            "stage_bloom_a",
-            bw,
-            bh,
-            wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::empty(),
-        );
-        let (bloom_b_tex, bloom_b_view) = make_tex(
-            "stage_bloom_b",
-            bw,
-            bh,
-            wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::empty(),
-        );
 
         let make_post_bg = |label: &str,
                             blur_buf: &wgpu::Buffer,
@@ -1899,29 +2073,40 @@ impl StageRenderer {
             })
         };
 
-        let bg_bloom_bright = make_post_bg(
-            "stage_bg_bloom_bright",
+        let bg_scene = make_post_bg(
+            "stage_bg_scene",
             &self.blur_bright_buf,
             &hdr_scene_view,
             &hdr_scene_view,
         );
-        let bg_bloom_blur_h = make_post_bg(
-            "stage_bg_bloom_h",
-            &self.blur_h_buf,
-            &bloom_a_view,
-            &bloom_a_view,
-        );
-        let bg_bloom_blur_v = make_post_bg(
-            "stage_bg_bloom_v",
-            &self.blur_v_buf,
-            &bloom_b_view,
-            &bloom_b_view,
-        );
+        let mut bloom = Vec::with_capacity(BLOOM_LEVELS);
+        let (mut level_w, mut level_h) = ((w / 2).max(8), (h / 2).max(8));
+        loop {
+            let (_, view) = make_tex(
+                "stage_bloom_level",
+                level_w,
+                level_h,
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::empty(),
+            );
+            let bind_group =
+                make_post_bg("stage_bg_bloom_level", &self.blur_bright_buf, &view, &view);
+            bloom.push(BloomLevel {
+                view,
+                bind_group,
+                height: level_h,
+            });
+            if bloom.len() >= BLOOM_LEVELS || level_h.min(level_w) / 2 < BLOOM_COARSEST_HEIGHT {
+                break;
+            }
+            level_w /= 2;
+            level_h /= 2;
+        }
         let bg_composite = make_post_bg(
             "stage_bg_composite",
             &self.blur_bright_buf,
             &hdr_scene_view,
-            &bloom_a_view,
+            &bloom[0].view,
         );
         let bg_fxaa = make_post_bg(
             "stage_bg_fxaa",
@@ -1945,13 +2130,9 @@ impl StageRenderer {
             depth_view,
             scene_depth_bg,
             ray_mask,
-            _bloom_a_tex: bloom_a_tex,
-            bloom_a_view,
-            _bloom_b_tex: bloom_b_tex,
-            bloom_b_view,
-            bg_bloom_bright,
-            bg_bloom_blur_h,
-            bg_bloom_blur_v,
+            accumulation: None,
+            bloom,
+            bg_scene,
             bg_composite,
             bg_fxaa,
         });
@@ -2003,9 +2184,9 @@ impl StageRenderer {
         )
     }
 
-    /// Encodes cascaded shadows, the HDR scene, bloom, and SDR tone mapping.
+    /// Encodes one frame for the viewport: shadows, the HDR scene, bloom, and SDR tone mapping.
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare_hdr_and_bloom(
+    pub fn prepare_viewport(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2014,12 +2195,162 @@ impl StageRenderer {
         height: u32,
         frame: &RenderFrameParams,
         fxaa_convert_to_linear: bool,
+    ) {
+        let sample = SceneSample {
+            camera: frame.camera,
+            time_secs: frame.time_secs,
+            jitter: [0.0; 2],
+            texture_footprint: 1.0,
+            first: true,
+        };
+        self.encode_scene(
+            device, queue, encoder, width, height, frame, &sample, fxaa_convert_to_linear, true,
+        );
+        self.encode_bloom(encoder, frame);
+        self.encode_sdr_tonemap(encoder);
+    }
+
+    /// Draws every sample of an offscreen frame and leaves the averaged scene in the HDR target.
+    fn render_samples(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        frame: &RenderFrameParams,
+    ) {
+        let count = frame.samples.clamp(1, MAX_FRAME_SAMPLES);
+        for index in 0..count {
+            let (camera, time_secs) = frame
+                .shutter
+                .get(index as usize * frame.shutter.len() / count as usize)
+                .copied()
+                .unwrap_or((frame.camera, frame.time_secs));
+            let sample = SceneSample {
+                camera,
+                time_secs,
+                jitter: if count == 1 {
+                    [0.0; 2]
+                } else {
+                    [halton(index + 1, 2) - 0.5, halton(index + 1, 3) - 0.5]
+                },
+                texture_footprint: (1.0 / (count as f32).sqrt()).max(0.3),
+                first: index == 0,
+            };
+            // Each sample needs its own uniforms, so each is submitted on its own.
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("stage_scene_sample_enc"),
+            });
+            self.encode_scene(
+                device, queue, &mut encoder, width, height, frame, &sample, false, false,
+            );
+            if count > 1 {
+                self.ensure_accumulation(device);
+                let targets = self.targets.as_ref().unwrap();
+                let accumulation = targets.accumulation.as_ref().unwrap();
+                let load = if index == 0 {
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                fullscreen_pass(
+                    &mut encoder,
+                    "stage_accumulate_pass",
+                    &accumulation.view,
+                    load,
+                    &self.accumulate_pipeline,
+                    &targets.bg_scene,
+                    0.0,
+                );
+                if index + 1 == count {
+                    fullscreen_pass(
+                        &mut encoder,
+                        "stage_resolve_pass",
+                        &targets.hdr_scene_view,
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        &self.resolve_pipeline,
+                        &accumulation.bind_group,
+                        0.0,
+                    );
+                }
+            }
+            queue.submit(Some(encoder.finish()));
+        }
+    }
+
+    fn ensure_accumulation(&mut self, device: &wgpu::Device) {
+        let Some(targets) = &mut self.targets else {
+            return;
+        };
+        if targets.accumulation.is_some() {
+            return;
+        }
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("stage_accumulation"),
+                size: wgpu::Extent3d {
+                    width: targets.width,
+                    height: targets.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("stage_bg_accumulation"),
+            layout: &self.post_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.frame_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.blur_bright_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+        targets.accumulation = Some(Accumulation { view, bind_group });
+    }
+
+    /// Encodes cascaded shadows and the HDR scene as seen by one sample.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        width: u32,
+        height: u32,
+        frame: &RenderFrameParams,
+        sample: &SceneSample,
+        fxaa_convert_to_linear: bool,
         interactive: bool,
     ) {
         self.ensure_targets(device, width, height);
-        self.ray_active = false;
-        self.ray_build_pending = false;
-        if let Some(renderer) = &mut self.ray_renderer {
+        if sample.first {
+            self.ray_active = false;
+            self.ray_build_pending = false;
+        }
+        if let Some(renderer) = self.ray_renderer.as_mut().filter(|_| sample.first) {
             if frame.look.renderer == RenderMode::RayTracing {
                 let scene = renderer.scene.get_or_insert_with(|| RayScene::new(device));
                 let (ready, pending) = scene.prepare(
@@ -2040,7 +2371,8 @@ impl StageRenderer {
         let h = self.targets.as_ref().unwrap().height;
 
         let aspect = w as f32 / h as f32;
-        let view = frame.camera.view_matrix();
+        let camera = &sample.camera;
+        let view = camera.view_matrix();
         let proj = if let Some(height) = frame.orthographic_height {
             let half_height = height * 0.5;
             let half_width = half_height * aspect;
@@ -2051,9 +2383,14 @@ impl StageRenderer {
             )
         } else {
             reversed_camera_projection(
-                frame.camera.fov_deg, aspect, frame.near_plane, frame.far_plane,
+                camera.fov_deg, aspect, frame.near_plane, frame.far_plane,
             )
         };
+        let proj = Mat4::from_translation(Vec3::new(
+            sample.jitter[0] * 2.0 / w as f32,
+            sample.jitter[1] * 2.0 / h as f32,
+            0.0,
+        )) * proj;
         let view_proj = proj * view;
         let inv_view_proj = view_proj.inverse();
         let frustum = Frustum::from_view_proj(view_proj);
@@ -2073,7 +2410,9 @@ impl StageRenderer {
         let (streak_y, streak_x) = lens.streak_angle_deg.to_radians().sin_cos();
 
         let cascades = SHADOW_EXTENTS.map(|extent| {
-            compute_world_snapped_cascade_vp(frame.camera.position, sun_dir, extent)
+            compute_world_snapped_cascade_vp(
+                frame.camera.position, sun_dir, extent, self.shadow_map.size,
+            )
         });
 
         let tm_id = match frame.look.tonemapper {
@@ -2088,10 +2427,10 @@ impl StageRenderer {
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
             shadow_vp: cascades.map(|(vp, _)| vp.to_cols_array_2d()),
             camera_pos_time: [
-                frame.camera.position.x,
-                frame.camera.position.y,
-                frame.camera.position.z,
-                frame.time_secs,
+                camera.position.x,
+                camera.position.y,
+                camera.position.z,
+                sample.time_secs,
             ],
             sun_dir_tod: [sun_dir.x, sun_dir.y, sun_dir.z, frame.look.time_of_day],
             sun_color_intensity: [sun_col[0], sun_col[1], sun_col[2], sun_int],
@@ -2121,11 +2460,11 @@ impl StageRenderer {
                 cascades[0].1,
                 cascades[1].1,
                 cascades[2].1,
-                1.0 / SHADOW_MAP_SIZE as f32,
+                1.0 / self.shadow_map.size as f32,
             ],
             viewport_depth: [1.0 / w as f32, 1.0 / h as f32, proj.z_axis.z, proj.w_axis.z],
             orthographic_view: if frame.orthographic_height.is_some() {
-                frame.camera.forward().extend(1.0).to_array()
+                camera.forward().extend(1.0).to_array()
             } else {
                 [0.0; 4]
             },
@@ -2133,158 +2472,27 @@ impl StageRenderer {
                 lens.streaks.clamp(0.0, 1.0), lens.flares.clamp(0.0, 1.0),
                 lens.vignette.clamp(0.0, 1.0), lens.chromatic_aberration.clamp(0.0, 1.0),
             ],
-            lens_style: [streak_x / aspect.max(0.05), streak_y, f32::from(vanilla), 0.0],
+            lens_style: [streak_x / aspect.max(0.05), streak_y, f32::from(vanilla), sample.texture_footprint],
             light_mix: std::array::from_fn(|row| {
-                std::array::from_fn(|col| frame.look.lights.strength[row * 4 + col].clamp(0.0, 2.0))
+                std::array::from_fn(|col| frame.look.lights.strength[row * 4 + col].clamp(0.0, 16.0))
             }),
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        for (i, (svp, _)) in cascades.iter().enumerate() {
-            let su = ShadowPassUniforms {
-                light_vp: svp.to_cols_array_2d(),
-                atlas_info: self.atlas_gpu.atlas_info,
-                atlas_grid: self.atlas_gpu.atlas_grid,
-            };
-            queue.write_buffer(&self.shadow_pass_bufs[i], 0, bytemuck::bytes_of(&su));
-        }
-
-        let bw = (w / 2).max(8) as f32;
-        let bh = (h / 2).max(8) as f32;
-        queue.write_buffer(
-            &self.blur_h_buf,
-            0,
-            bytemuck::bytes_of(&PostBlurUniforms {
-                params: [1.0 / bw, 0.0, 1.25, 0.65],
-            }),
-        );
-        queue.write_buffer(
-            &self.blur_v_buf,
-            0,
-            bytemuck::bytes_of(&PostBlurUniforms {
-                params: [0.0, 1.0 / bh, 1.25, 0.65],
-            }),
-        );
-
-        // Build per-frame dynamic 64x64 skinned entity buffers (reusing capacity-grown GPU buffers!)
-        if !frame.entities.is_empty() {
-            let (e_verts, e_indices) =
-                build_entity_geometry(&frame.entities, frame.time_secs, &self.skin_gpu.lookup);
-            if !e_verts.is_empty() && !e_indices.is_empty() {
-                let v_bytes = bytemuck::cast_slice(&e_verts);
-                let i_bytes = bytemuck::cast_slice(&e_indices);
-                let v_len = v_bytes.len() as u64;
-                let i_len = i_bytes.len() as u64;
-
-                if v_len > self.entity_vb_cap || self.entity_vb.is_none() {
-                    let cap = v_len.next_power_of_two().max(4096);
-                    self.entity_vb = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("stage_entity_vb"),
-                        size: cap,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }));
-                    self.entity_vb_cap = cap;
-                }
-                if i_len > self.entity_ib_cap || self.entity_ib.is_none() {
-                    let cap = i_len.next_power_of_two().max(2048);
-                    self.entity_ib = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("stage_entity_ib"),
-                        size: cap,
-                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }));
-                    self.entity_ib_cap = cap;
-                }
-                if let (Some(vb), Some(ib)) = (&self.entity_vb, &self.entity_ib) {
-                    queue.write_buffer(vb, 0, v_bytes);
-                    queue.write_buffer(ib, 0, i_bytes);
-                }
-                self.entity_index_count = e_indices.len() as u32;
-            } else {
-                self.entity_index_count = 0;
-            }
-        } else {
-            self.entity_index_count = 0;
-        }
-
-        if frame.show_gizmos && !frame.gizmos.is_empty() {
-            let g_bytes = bytemuck::cast_slice(&frame.gizmos);
-            let g_len = g_bytes.len() as u64;
-            if g_len > self.gizmo_vb_cap || self.gizmo_vb.is_none() {
-                let cap = g_len.next_power_of_two().max(2048);
-                self.gizmo_vb = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("stage_gizmo_vb"),
-                    size: cap,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-                self.gizmo_vb_cap = cap;
-            }
-            if let Some(vb) = &self.gizmo_vb {
-                queue.write_buffer(vb, 0, g_bytes);
-            }
-            self.gizmo_vert_count = frame.gizmos.len() as u32;
-        } else {
-            self.gizmo_vert_count = 0;
-        }
-
-        // ------------------------------------------------------------------
-        // PASS 1: Directional shadow cascades
-        // ------------------------------------------------------------------
-        for (cascade_idx, (light_vp, _)) in cascades.iter().enumerate() {
-            if vanilla || sun_dir.y <= -0.08 {
-                break;
-            }
-            self.arena
-                .collect_shadow_casters_into_scratch(&Frustum::from_view_proj(*light_vp));
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stage_csm_pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_layer_views[cascade_idx],
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-
-            rpass.set_bind_group(0, &self.shadow_pass_bgs[cascade_idx], &[]);
-            rpass.set_bind_group(1, &self.atlas_gpu.bind_group, &[]);
-
-            rpass.set_pipeline(&self.shadow_opaque_pipeline);
-            for &draw_ref in self.arena.shadow_draw_list() {
-                if let Some(chunk) = self.arena.get_entry(draw_ref)
-                    && let Some(op) = &chunk.opaque
-                {
-                    rpass.set_vertex_buffer(0, op.vertex_buffer.slice(..));
-                    rpass.set_index_buffer(op.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..op.index_count, 0, 0..1);
-                }
-            }
-
-            rpass.set_pipeline(&self.shadow_cutout_pipeline);
-            for &draw_ref in self.arena.shadow_draw_list() {
-                if let Some(chunk) = self.arena.get_entry(draw_ref)
-                    && let Some(cut) = &chunk.cutout
-                {
-                    rpass.set_vertex_buffer(0, cut.vertex_buffer.slice(..));
-                    rpass.set_index_buffer(cut.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..cut.index_count, 0, 0..1);
-                }
+        if sample.first {
+            self.prepare_frame_geometry(device, queue, frame, &cascades);
+            if !vanilla && sun_dir.y > -0.08 {
+                self.encode_shadows(encoder, &cascades);
             }
         }
 
         // ------------------------------------------------------------------
-        // PASS 2: HDR Scene Pass (Rgba16Float + Depth32Float)
+        // HDR Scene Pass (Rgba16Float + Depth32Float)
         // ------------------------------------------------------------------
         let targets = self.targets.as_ref().unwrap();
         let cull_summary = self.arena.cull_visible_into_scratch(
             &frustum,
-            frame.camera.position,
+            camera.position,
             frame.render_distance_chunks,
         );
 
@@ -2441,82 +2649,210 @@ impl StageRenderer {
         }
 
         self.stats = self.arena.stats(cull_summary);
+    }
 
-        // ------------------------------------------------------------------
-        // PASS 3: Bright-Pass + Separable Bloom + Intermediate SDR Tonemap (for FXAA)
-        // ------------------------------------------------------------------
-        let targets = self.targets.as_ref().unwrap();
-        if !vanilla && (frame.look.bloom_intensity > 0.0 || lens.streaks > 0.0 || lens.flares > 0.0) {
-            {
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("stage_bloom_bright_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.bloom_a_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                rpass.set_pipeline(&self.bloom_bright_pipeline);
-                rpass.set_bind_group(0, &targets.bg_bloom_bright, &[]);
-                rpass.draw(0..3, 0..1);
-            }
-            {
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("stage_bloom_blur_h"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.bloom_b_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                rpass.set_pipeline(&self.bloom_blur_pipeline);
-                rpass.set_bind_group(0, &targets.bg_bloom_blur_h, &[]);
-                rpass.draw(0..3, 0..1);
-            }
-            {
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("stage_bloom_blur_v"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.bloom_a_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                rpass.set_pipeline(&self.bloom_blur_pipeline);
-                rpass.set_bind_group(0, &targets.bg_bloom_blur_v, &[]);
-                rpass.draw(0..3, 0..1);
-            }
+    /// Uploads shadow matrices, entity models and gizmo lines, which all samples share.
+    fn prepare_frame_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &RenderFrameParams,
+        cascades: &[(Mat4, f32); SHADOW_CASCADE_COUNT],
+    ) {
+        for (i, (svp, _)) in cascades.iter().enumerate() {
+            let su = ShadowPassUniforms {
+                light_vp: svp.to_cols_array_2d(),
+                atlas_info: self.atlas_gpu.atlas_info,
+                atlas_grid: self.atlas_gpu.atlas_grid,
+            };
+            queue.write_buffer(&self.shadow_pass_bufs[i], 0, bytemuck::bytes_of(&su));
         }
-        // Pre-tonemap into `sdr_tonemapped_tex` (sRGB + luma in alpha) so FXAA 3.11 runs cleanly in paint()
-        {
+
+        // Build per-frame dynamic 64x64 skinned entity buffers (reusing capacity-grown GPU buffers!)
+        if !frame.entities.is_empty() {
+            let (e_verts, e_indices) =
+                build_entity_geometry(&frame.entities, frame.time_secs, &self.skin_gpu.lookup);
+            if !e_verts.is_empty() && !e_indices.is_empty() {
+                let v_bytes = bytemuck::cast_slice(&e_verts);
+                let i_bytes = bytemuck::cast_slice(&e_indices);
+                let v_len = v_bytes.len() as u64;
+                let i_len = i_bytes.len() as u64;
+
+                if v_len > self.entity_vb_cap || self.entity_vb.is_none() {
+                    let cap = v_len.next_power_of_two().max(4096);
+                    self.entity_vb = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("stage_entity_vb"),
+                        size: cap,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                    self.entity_vb_cap = cap;
+                }
+                if i_len > self.entity_ib_cap || self.entity_ib.is_none() {
+                    let cap = i_len.next_power_of_two().max(2048);
+                    self.entity_ib = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("stage_entity_ib"),
+                        size: cap,
+                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                    self.entity_ib_cap = cap;
+                }
+                if let (Some(vb), Some(ib)) = (&self.entity_vb, &self.entity_ib) {
+                    queue.write_buffer(vb, 0, v_bytes);
+                    queue.write_buffer(ib, 0, i_bytes);
+                }
+                self.entity_index_count = e_indices.len() as u32;
+            } else {
+                self.entity_index_count = 0;
+            }
+        } else {
+            self.entity_index_count = 0;
+        }
+
+        if frame.show_gizmos && !frame.gizmos.is_empty() {
+            let g_bytes = bytemuck::cast_slice(&frame.gizmos);
+            let g_len = g_bytes.len() as u64;
+            if g_len > self.gizmo_vb_cap || self.gizmo_vb.is_none() {
+                let cap = g_len.next_power_of_two().max(2048);
+                self.gizmo_vb = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("stage_gizmo_vb"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.gizmo_vb_cap = cap;
+            }
+            if let Some(vb) = &self.gizmo_vb {
+                queue.write_buffer(vb, 0, g_bytes);
+            }
+            self.gizmo_vert_count = frame.gizmos.len() as u32;
+        } else {
+            self.gizmo_vert_count = 0;
+        }
+    }
+
+    /// Draws terrain and entities into every shadow cascade.
+    fn encode_shadows(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        cascades: &[(Mat4, f32); SHADOW_CASCADE_COUNT],
+    ) {
+        for (cascade_idx, (light_vp, _)) in cascades.iter().enumerate() {
+            self.arena
+                .collect_shadow_casters_into_scratch(&Frustum::from_view_proj(*light_vp));
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stage_sdr_tonemap_pre_fxaa"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.sdr_tonemapped_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                label: Some("stage_csm_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_map.layer_views[cascade_idx],
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
-                    },
-                })],
+                    }),
+                    stencil_ops: None,
+                }),
                 ..Default::default()
             });
-            rpass.set_pipeline(&self.sdr_tonemap_pipeline);
-            rpass.set_bind_group(0, &targets.bg_composite, &[]);
-            rpass.draw(0..3, 0..1);
+
+            rpass.set_bind_group(0, &self.shadow_pass_bgs[cascade_idx], &[]);
+            rpass.set_bind_group(1, &self.atlas_gpu.bind_group, &[]);
+
+            rpass.set_pipeline(&self.shadow_opaque_pipeline);
+            for &draw_ref in self.arena.shadow_draw_list() {
+                if let Some(chunk) = self.arena.get_entry(draw_ref)
+                    && let Some(op) = &chunk.opaque
+                {
+                    rpass.set_vertex_buffer(0, op.vertex_buffer.slice(..));
+                    rpass.set_index_buffer(op.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..op.index_count, 0, 0..1);
+                }
+            }
+
+            rpass.set_pipeline(&self.shadow_cutout_pipeline);
+            for &draw_ref in self.arena.shadow_draw_list() {
+                if let Some(chunk) = self.arena.get_entry(draw_ref)
+                    && let Some(cut) = &chunk.cutout
+                {
+                    rpass.set_vertex_buffer(0, cut.vertex_buffer.slice(..));
+                    rpass.set_index_buffer(cut.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..cut.index_count, 0, 0..1);
+                }
+            }
+
+            if self.entity_index_count > 0
+                && let (Some(vb), Some(ib)) = (&self.entity_vb, &self.entity_ib)
+            {
+                rpass.set_pipeline(&self.shadow_entity_pipeline);
+                rpass.set_bind_group(1, &self.skin_gpu.bind_group, &[]);
+                rpass.set_vertex_buffer(0, vb.slice(..));
+                rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..self.entity_index_count, 0, 0..1);
+            }
         }
+    }
+
+    /// Spreads bright light over a pyramid of ever smaller images. Its reach is a fixed share of
+    /// the picture, so a preview and a 4K export glow alike.
+    fn encode_bloom(&self, encoder: &mut wgpu::CommandEncoder, frame: &RenderFrameParams) {
+        let lens = frame.look.lens;
+        if frame.look.style == stage_types::VisualStyle::Vanilla
+            || (frame.look.bloom_intensity <= 0.0 && lens.streaks <= 0.0 && lens.flares <= 0.0)
+        {
+            return;
+        }
+        let targets = self.targets.as_ref().unwrap();
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        fullscreen_pass(
+            encoder,
+            "stage_bloom_bright_pass",
+            &targets.bloom[0].view,
+            clear,
+            &self.bloom_bright_pipeline,
+            &targets.bg_scene,
+            0.0,
+        );
+        for pair in targets.bloom.windows(2) {
+            fullscreen_pass(
+                encoder,
+                "stage_bloom_down_pass",
+                &pair[1].view,
+                clear,
+                &self.bloom_down_pipeline,
+                &pair[0].bind_group,
+                0.0,
+            );
+        }
+        // A level's weight depends on its height alone, so another size changes only the finest.
+        let weight = |level: &BloomLevel| (level.height as f64).powf(-0.35);
+        let mut coarser = targets.bloom.last().map_or(0.0, weight);
+        for pair in targets.bloom.windows(2).rev() {
+            let total = coarser + weight(&pair[0]);
+            fullscreen_pass(
+                encoder,
+                "stage_bloom_up_pass",
+                &pair[0].view,
+                wgpu::LoadOp::Load,
+                &self.bloom_up_pipeline,
+                &pair[1].bind_group,
+                coarser / total,
+            );
+            coarser = total;
+        }
+    }
+
+    /// Tone maps into `sdr_tonemapped_tex` (sRGB + luma in alpha), the input of FXAA 3.11.
+    fn encode_sdr_tonemap(&self, encoder: &mut wgpu::CommandEncoder) {
+        let targets = self.targets.as_ref().unwrap();
+        fullscreen_pass(
+            encoder,
+            "stage_sdr_tonemap_pre_fxaa",
+            &targets.sdr_tonemapped_view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            &self.sdr_tonemap_pipeline,
+            &targets.bg_composite,
+            0.0,
+        );
     }
 
     /// Runs FXAA 3.11 directly into the active `egui_wgpu` `RenderPass`.
@@ -2538,38 +2874,21 @@ impl StageRenderer {
         height: u32,
         frame: &RenderFrameParams,
     ) -> &wgpu::Texture {
+        self.render_samples(device, queue, width, height, frame);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("stage_offscreen_hdr_enc"),
         });
-        self.prepare_hdr_and_bloom(
-            device,
-            queue,
-            &mut encoder,
-            width,
-            height,
-            frame,
-            false,
-            false,
-        );
-
+        self.encode_bloom(&mut encoder, frame);
         let targets = self.targets.as_ref().unwrap();
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stage_hdr_composite_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.hdr_composite_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            rpass.set_pipeline(&self.hdr_composite_pipeline);
-            rpass.set_bind_group(0, &targets.bg_composite, &[]);
-            rpass.draw(0..3, 0..1);
-        }
+        fullscreen_pass(
+            &mut encoder,
+            "stage_hdr_composite_pass",
+            &targets.hdr_composite_view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            &self.hdr_composite_pipeline,
+            &targets.bg_composite,
+            0.0,
+        );
 
         queue.submit(Some(encoder.finish()));
         &self.targets.as_ref().unwrap().hdr_composite_tex
@@ -2584,38 +2903,22 @@ impl StageRenderer {
         height: u32,
         frame: &RenderFrameParams,
     ) -> &wgpu::Texture {
+        self.render_samples(device, queue, width, height, frame);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("stage_offscreen_sdr_enc"),
         });
-        self.prepare_hdr_and_bloom(
-            device,
-            queue,
-            &mut encoder,
-            width,
-            height,
-            frame,
-            false,
-            false,
-        );
-
+        self.encode_bloom(&mut encoder, frame);
+        self.encode_sdr_tonemap(&mut encoder);
         let targets = self.targets.as_ref().unwrap();
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stage_sdr_fxaa_offscreen_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.sdr_offscreen_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            rpass.set_pipeline(&self.fxaa_offscreen_pipeline);
-            rpass.set_bind_group(0, &targets.bg_fxaa, &[]);
-            rpass.draw(0..3, 0..1);
-        }
+        fullscreen_pass(
+            &mut encoder,
+            "stage_sdr_fxaa_offscreen_pass",
+            &targets.sdr_offscreen_view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            &self.fxaa_offscreen_pipeline,
+            &targets.bg_fxaa,
+            0.0,
+        );
 
         queue.submit(Some(encoder.finish()));
         &self.targets.as_ref().unwrap().sdr_offscreen_tex
@@ -2651,16 +2954,7 @@ impl egui_wgpu::CallbackTrait for StageViewportCallback {
         // When writing into a hardware sRGB surface, FXAA converts its sRGB output to linear
         // so the swapchain hardware encodes exact sRGB without double-gamma!
         let fxaa_to_linear = renderer.sdr_surface_format.is_srgb();
-        renderer.prepare_hdr_and_bloom(
-            device,
-            queue,
-            egui_encoder,
-            w,
-            h,
-            frame,
-            fxaa_to_linear,
-            true,
-        );
+        renderer.prepare_viewport(device, queue, egui_encoder, w, h, frame, fxaa_to_linear);
         Vec::new()
     }
 
