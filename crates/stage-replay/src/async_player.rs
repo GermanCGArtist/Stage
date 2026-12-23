@@ -9,6 +9,7 @@
 //!   75% of the current segment (running on a dedicated `stage-replay-prefetch` thread so
 //!   prefetching never stalls an interactive seek).
 
+use std::any::Any;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -63,10 +64,25 @@ struct PrefetchMailbox {
     shutdown: bool,
 }
 
+enum StreamRx {
+    Raw(Receiver<AsyncReplayEvent>),
+    Prepared(Receiver<std::result::Result<Box<dyn Any + Send>, String>>),
+}
+
+impl StreamRx {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Raw(rx) => rx.is_empty(),
+            Self::Prepared(rx) => rx.is_empty(),
+        }
+    }
+}
+
 /// Asynchronous background streamer wrapping [`VirtualTimelinePlayer`].
 pub struct AsyncReplayStream {
     shared: Arc<SharedState>,
-    rx: Receiver<AsyncReplayEvent>,
+    rx: StreamRx,
     worker: Option<JoinHandle<()>>,
     prefetch_mailbox: Arc<(Mutex<PrefetchMailbox>, Condvar)>,
     prefetch_worker: Option<JoinHandle<()>>,
@@ -74,7 +90,45 @@ pub struct AsyncReplayStream {
 
 impl AsyncReplayStream {
     /// Spawn a background `stage-replay-stream` worker owning `player`.
-    pub fn spawn(mut player: VirtualTimelinePlayer) -> Self {
+    pub fn spawn(player: VirtualTimelinePlayer) -> Self {
+        let (tx, rx): (Sender<AsyncReplayEvent>, Receiver<AsyncReplayEvent>) = unbounded();
+        Self::spawn_inner(player, StreamRx::Raw(rx), move |res| match res {
+            Ok(delta) => {
+                let _ = tx.send(AsyncReplayEvent::Delta(Box::new(delta)));
+            }
+            Err(msg) => {
+                let _ = tx.send(AsyncReplayEvent::Error(msg));
+            }
+        })
+    }
+
+    /// Spawn a background `stage-replay-stream` worker that also runs `prepare` on each decoded
+    /// [`ReplayFrameDelta`] inside the worker thread before delivering the result via
+    /// [`Self::poll_prepared`].
+    ///
+    /// Downstream crates can use this to offload CPU-heavy chunk preparation/hashing off the UI
+    /// thread without introducing a dependency cycle from `stage-replay` to `stage-world`.
+    pub fn spawn_with_prepare<T, F>(player: VirtualTimelinePlayer, mut prepare: F) -> Self
+    where
+        T: Send + 'static,
+        F: FnMut(ReplayFrameDelta) -> T + Send + 'static,
+    {
+        let (tx, rx) = unbounded();
+        Self::spawn_inner(player, StreamRx::Prepared(rx), move |res| match res {
+            Ok(delta) => {
+                let prepared = prepare(delta);
+                let _ = tx.send(Ok(Box::new(prepared) as Box<dyn Any + Send>));
+            }
+            Err(msg) => {
+                let _ = tx.send(Err(msg));
+            }
+        })
+    }
+
+    fn spawn_inner<F>(mut player: VirtualTimelinePlayer, rx: StreamRx, mut on_event: F) -> Self
+    where
+        F: FnMut(std::result::Result<ReplayFrameDelta, String>) + Send + 'static,
+    {
         let total_ticks = player.total_ticks();
         let clip_count = player.clip_count();
         let active_protocol = player.active_protocol();
@@ -128,7 +182,6 @@ impl AsyncReplayStream {
             })
             .ok();
 
-        let (tx, rx): (Sender<AsyncReplayEvent>, Receiver<AsyncReplayEvent>) = unbounded();
         let worker_shared = Arc::clone(&shared);
         let worker_pf = Arc::clone(&prefetch_mailbox);
 
@@ -191,12 +244,12 @@ impl AsyncReplayStream {
                                     }
                                 }
 
-                                let _ = tx.send(AsyncReplayEvent::Delta(Box::new(delta)));
+                                on_event(Ok(delta));
                             }
                             Err(e) => {
                                 let msg = e.to_string();
                                 *worker_shared.last_error.write() = Some(msg.clone());
-                                let _ = tx.send(AsyncReplayEvent::Error(msg));
+                                on_event(Err(msg));
                             }
                         }
                     }
@@ -258,7 +311,25 @@ impl AsyncReplayStream {
     /// Non-blocking poll for the next completed replay delta or error.
     #[inline]
     pub fn poll_delta(&self) -> Option<AsyncReplayEvent> {
-        self.rx.try_recv().ok()
+        match &self.rx {
+            StreamRx::Raw(rx) => rx.try_recv().ok(),
+            StreamRx::Prepared(_) => None,
+        }
+    }
+
+    /// Non-blocking poll for the next prepared replay item emitted by [`Self::spawn_with_prepare`].
+    #[inline]
+    pub fn poll_prepared<T: 'static>(&self) -> Option<std::result::Result<T, String>> {
+        match &self.rx {
+            StreamRx::Prepared(rx) => rx.try_recv().ok().map(|res| {
+                res.map(|boxed| {
+                    *boxed
+                        .downcast::<T>()
+                        .expect("poll_prepared type must match spawn_with_prepare output type")
+                })
+            }),
+            StreamRx::Raw(_) => None,
+        }
     }
 
     /// Returns `true` until pending replay work and its results have both been drained.

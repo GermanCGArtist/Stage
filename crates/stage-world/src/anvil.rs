@@ -540,6 +540,20 @@ impl RegionFiles {
 
 type Properties = Vec<(String, String)>;
 
+#[derive(Hash)]
+struct BorrowedProps<'a>(&'a [(&'a str, &'a str)]);
+
+impl hashbrown::Equivalent<Properties> for BorrowedProps<'_> {
+    fn equivalent(&self, key: &Properties) -> bool {
+        self.0.len() == key.len()
+            && self
+                .0
+                .iter()
+                .zip(key.iter())
+                .all(|((ak, av), (bk, bv))| *ak == bk.as_str() && *av == bv.as_str())
+    }
+}
+
 pub(crate) struct StateIds {
     named: HashMap<String, (u32, HashMap<Properties, u32>)>,
     unknown: u32,
@@ -578,15 +592,18 @@ impl StateIds {
         let Some((fallback, variants)) = self.named.get(name) else {
             return Ok(self.unknown);
         };
-        let mut properties: Properties = state
+        let mut properties: Vec<(&str, &str)> = state
             .get("Properties")
             .and_then(Nbt::compound)
             .into_iter()
             .flatten()
-            .filter_map(|(key, value)| Some(((*key).to_owned(), value.string()?.to_owned())))
+            .filter_map(|(key, value)| Some((*key, value.string()?)))
             .collect();
         properties.sort_unstable();
-        Ok(variants.get(&properties).copied().unwrap_or(*fallback))
+        Ok(variants
+            .get(&BorrowedProps(&properties))
+            .copied()
+            .unwrap_or(*fallback))
     }
 }
 
@@ -735,25 +752,10 @@ fn decode_chunk(
         .or_else(|| level.get("Sections"))
         .and_then(Nbt::list)
         .context("Chunk has no sections")?;
-    let mut parsed = Vec::new();
+    let mut parsed = Vec::with_capacity(sections.len());
     let mut bounds = (i32::MAX, i32::MIN);
-    let highest = sections
-        .iter()
-        .filter(|section| {
-            let blocks = section.get("block_states").unwrap_or(section);
-            blocks
-                .get("palette")
-                .or_else(|| blocks.get("Palette"))
-                .and_then(Nbt::list)
-                .is_some_and(|palette| {
-                    palette
-                        .iter()
-                        .any(|entry| states.state_id(entry).is_ok_and(|id| id != 0))
-                })
-        })
-        .filter_map(|section| section.get("Y")?.int())
-        .max()
-        .unwrap_or(i32::MIN);
+    let mut section_palettes: Vec<(i32, &Nbt<'_>, Vec<u32>)> = Vec::with_capacity(sections.len());
+    let mut highest = i32::MIN;
     for section in sections {
         let Some(y) = section.get("Y").and_then(Nbt::int) else {
             continue;
@@ -775,6 +777,13 @@ fn decode_chunk(
                 .collect::<Result<Vec<_>>>()?,
             Some(_) | None => vec![0],
         };
+        if palette.iter().any(|&id| id != 0) && y > highest {
+            highest = y;
+        }
+        section_palettes.push((y, section, palette));
+    }
+    for (y, section, palette) in section_palettes {
+        let blocks = section.get("block_states").unwrap_or(section);
         ensure!(
             (1..=4096).contains(&palette.len()),
             "Invalid block palette size"

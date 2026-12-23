@@ -4,6 +4,7 @@ use std::thread;
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use glam::Vec3;
 use hashbrown::HashSet;
+use rayon::prelude::*;
 
 use crate::anvil::{ChunkKey, RegionFiles, SavedChunk, SavedWorld, StateIds, distance};
 use crate::store::WorldStore;
@@ -72,15 +73,23 @@ impl SavedTerrain {
             match thread::Builder::new()
                 .name("stage-world-reader".into())
                 .spawn(move || {
-                    let mut files = RegionFiles::default();
-                    for location in world
+                    let locations: Vec<_> = world
                         .nearby(center, radius)
                         .filter(|loc| !skip.contains(&loc.key))
-                    {
-                        if let Ok(chunk) = read(&world, &states, &mut files, location)
-                            && send.send(chunk).is_err()
-                        {
-                            break;
+                        .collect();
+                    // Decompress & decode Anvil chunks in parallel with per-thread RegionFiles caches.
+                    for batch in locations.chunks(VIEW_BATCH) {
+                        let decoded: Vec<SavedChunk> = batch
+                            .par_iter()
+                            .map_init(RegionFiles::default, |files, &location| {
+                                read(&world, &states, files, location).ok()
+                            })
+                            .flatten()
+                            .collect();
+                        for chunk in decoded {
+                            if send.send(chunk).is_err() {
+                                return;
+                            }
                         }
                     }
                 }) {

@@ -94,7 +94,7 @@ fn main() {
     run_nvcc(&nvcc, &pt_ptx_args);
     println!("cargo:rustc-env=STAGE_OPTIX_PT_PTX={}", pt_ptx_path.display());
 
-    // 2. Compile colorspace.cu -> object file linked into the bridge.
+    // 2. Compile colorspace.cu -> object file linked into the bridge (sm_86 SASS + compute_75 PTX fallback).
     let cs_obj = out_dir.join(if cfg!(windows) {
         "colorspace.obj"
     } else {
@@ -106,7 +106,8 @@ fn main() {
         "-O3".into(),
         "-std=c++17".into(),
         "--extended-lambda".into(),
-        "-arch=sm_86".into(), // RTX 3060 (Ampere)
+        "-gencode=arch=compute_75,code=compute_75".into(), // Turing+ PTX fallback
+        "-gencode=arch=compute_86,code=sm_86".into(),      // RTX 3060 (Ampere) native SASS
         format!("-I{}", cuda_include.display()),
         "native/colorspace.cu".into(),
         "-o".into(),
@@ -125,7 +126,8 @@ fn main() {
         "-c".into(),
         "-O3".into(),
         "-std=c++17".into(),
-        "-arch=sm_86".into(),
+        "-gencode=arch=compute_75,code=compute_75".into(), // Turing+ PTX fallback
+        "-gencode=arch=compute_86,code=sm_86".into(),      // RTX 3060 (Ampere) native SASS
         format!("-I{}", cuda_include.display()),
         "native/path_tracer_post.cu".into(),
         "-o".into(),
@@ -152,9 +154,14 @@ fn main() {
 
     let cuda_lib = cuda_path.join(if cfg!(windows) { "lib/x64" } else { "lib64" });
     println!("cargo:rustc-link-search=native={}", cuda_lib.display());
-    println!("cargo:rustc-link-lib=cudart");
+    println!("cargo:rustc-link-lib=static=cudart_static");
     println!("cargo:rustc-link-lib=cuda");
     if cfg!(windows) {
+        let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+        if is_msvc {
+            println!("cargo:rustc-link-lib=delayimp");
+            println!("cargo:rustc-link-arg=/DELAYLOAD:nvcuda.dll");
+        }
         println!("cargo:rustc-link-lib=advapi32");
         println!("cargo:rustc-link-lib=d3d12");
         println!("cargo:rustc-link-lib=dxgi");

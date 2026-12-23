@@ -48,6 +48,38 @@ pub fn to_nv_colorspace_params(
 }
 
 #[cfg(feature = "optix-cuda")]
+fn ensure_cuda_driver_present() -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        static NVCUDA_OK: OnceLock<bool> = OnceLock::new();
+        let ok = *NVCUDA_OK.get_or_init(|| {
+            unsafe extern "system" {
+                fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut core::ffi::c_void;
+                fn FreeLibrary(h_lib_module: *mut core::ffi::c_void) -> i32;
+            }
+            // "nvcuda.dll\0" in UTF-16
+            const NVCUDA_W: [u16; 11] = [
+                b'n' as u16, b'v' as u16, b'c' as u16, b'u' as u16, b'd' as u16,
+                b'a' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+            ];
+            let h = unsafe { LoadLibraryW(NVCUDA_W.as_ptr()) };
+            if h.is_null() {
+                false
+            } else {
+                unsafe { FreeLibrary(h) };
+                true
+            }
+        });
+        anyhow::ensure!(
+            ok,
+            "NVIDIA CUDA driver (nvcuda.dll) is not available on this system"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "optix-cuda")]
 fn err_str(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).into_owned()
@@ -65,6 +97,7 @@ unsafe impl Send for NvidiaContext {}
 #[cfg(feature = "optix-cuda")]
 impl NvidiaContext {
     pub fn new(adapter_luid: Option<[u8; 8]>) -> Result<Self> {
+        ensure_cuda_driver_present()?;
         let ptx = std::fs::read(env!("STAGE_OPTIX_PTX"))?;
         let mut err = [0u8; 512];
         let luid_ptr = adapter_luid.as_ref().map_or(std::ptr::null(), |l| l.as_ptr());
@@ -222,6 +255,7 @@ unsafe impl Send for OptixPathTracer {}
 #[cfg(feature = "optix-cuda")]
 impl OptixPathTracer {
     pub fn new() -> Result<Self> {
+        ensure_cuda_driver_present()?;
         let ptx = std::fs::read(env!("STAGE_OPTIX_PT_PTX"))?;
         let mut err = [0u8; 512];
         let ptr = unsafe {

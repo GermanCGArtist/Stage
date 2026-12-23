@@ -2,6 +2,7 @@
 //! `stage-world`, `stage-render`, and `stage-encode` into Stage's live 100+ FPS
 //! non-blocking studio viewport & deterministic video exporter.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,13 +26,13 @@ use stage_render::{
     build_demo_citadel_chunks,
 };
 use stage_replay::{
-    AsyncReplayEvent, AsyncReplayStream, EntityKind, EntitySnapshot, LocalPlayerPov,
+    AsyncReplayStream, EntityKind, EntitySnapshot, LocalPlayerPov, ReplayFrameDelta,
     VirtualTimelinePlayer,
 };
 use stage_types::{
     CameraPose, ClipSourceKind, SceneVisibility, StageProject, output_time_to_replay_tick,
 };
-use stage_world::{SavedWorld, WorldMeshManager, WorldMeshUpdates};
+use stage_world::{PreparedChunk, SavedWorld, WorldMeshManager, WorldMeshUpdates};
 use tracing::{info, warn};
 
 use crate::offscreen_scene::{FrameAdjustments, FrameSampling, OffscreenScene};
@@ -207,6 +208,124 @@ pub(crate) fn demo_entities(project: &StageProject, anim_secs: f32) -> Vec<Entit
     }]
 }
 
+type ChunkUploadKey = (i32, i32, MeshKind);
+
+struct PreparedReplayDelta {
+    delta: ReplayFrameDelta,
+    prepared: Vec<PreparedChunk>,
+}
+
+/// O(1)-indexed GPU upload queue keyed by `(cx, cz, kind)`.
+///
+/// Sorts keys farthest-first only when entries are added/removed or the camera crosses a chunk
+/// boundary, avoiding per-frame `hypot()` sorting and O(M*N) `Vec::retain` pruning.
+#[derive(Default)]
+struct PendingGpuUploads {
+    entries: HashMap<ChunkUploadKey, ChunkMeshUpload>,
+    order: Vec<ChunkUploadKey>,
+    last_sort_cam_chunk: Option<(i32, i32)>,
+    dirty: bool,
+}
+
+impl PendingGpuUploads {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.last_sort_cam_chunk = None;
+        self.dirty = false;
+    }
+
+    fn insert(&mut self, upload: ChunkMeshUpload) {
+        let key = (upload.cx, upload.cz, upload.kind);
+        if self.entries.insert(key, upload).is_none() {
+            self.order.push(key);
+            self.dirty = true;
+        }
+    }
+
+    fn remove(&mut self, key: &ChunkUploadKey) {
+        if self.entries.remove(key).is_some() {
+            // Stale keys in `order` are skipped lazily in `pop_nearest` and pruned on re-sort.
+            self.dirty = true;
+        }
+    }
+
+    fn ensure_sorted(&mut self, cam_chunk: (i32, i32)) {
+        if !self.dirty && self.last_sort_cam_chunk == Some(cam_chunk) {
+            return;
+        }
+        self.order.retain(|k| self.entries.contains_key(k));
+        let (cam_cx, cam_cz) = cam_chunk;
+        // Sort farthest-first so `pop()` yields the nearest chunk first.
+        self.order.sort_unstable_by(|a, b| {
+            let da_x = (a.0 - cam_cx) as i64;
+            let da_z = (a.1 - cam_cz) as i64;
+            let db_x = (b.0 - cam_cx) as i64;
+            let db_z = (b.1 - cam_cz) as i64;
+            let da_sq = da_x * da_x + da_z * da_z;
+            let db_sq = db_x * db_x + db_z * db_z;
+            db_sq.cmp(&da_sq)
+        });
+        self.last_sort_cam_chunk = Some(cam_chunk);
+        self.dirty = false;
+    }
+
+    fn pop_nearest(&mut self, cam_pos: Vec3) -> Option<ChunkMeshUpload> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let cam_chunk = (
+            (cam_pos.x / 16.0).floor() as i32,
+            (cam_pos.z / 16.0).floor() as i32,
+        );
+        self.ensure_sorted(cam_chunk);
+        while let Some(key) = self.order.pop() {
+            if let Some(upload) = self.entries.remove(&key) {
+                return Some(upload);
+            }
+        }
+        None
+    }
+}
+
+fn pending_encoder_capabilities() -> EncoderCapabilityReport {
+    EncoderCapabilityReport {
+        platform: std::env::consts::OS.to_string(),
+        gpu_name: None,
+        gpu_vram_mb: None,
+        has_nvidia_gpu: false,
+        has_nvenc_av1_hw: false,
+        ffmpeg_path: "probing...".to_string(),
+        ffmpeg_found: false,
+        ffmpeg_version: None,
+        ffmpeg_major: 0,
+        ffmpeg_minor: 0,
+        ffmpeg_gte_7: false,
+        available_encoders: Vec::new(),
+        codecs: Vec::new(),
+    }
+}
+
+fn spawn_encoder_probe(custom_ffmpeg_path: Option<String>) -> Receiver<EncoderCapabilityReport> {
+    let (tx, rx) = unbounded();
+    let thread_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("stage-encoder-probe".into())
+        .spawn(move || {
+            let report = crate::video_tools::probe(custom_ffmpeg_path.as_deref());
+            let _ = thread_tx.send(report);
+        });
+    if spawned.is_err() {
+        let _ = tx.send(pending_encoder_capabilities());
+    }
+    rx
+}
+
 pub struct ActiveExportJob {
     pub rx: Receiver<ExportProgress>,
     pub cancel: Arc<AtomicBool>,
@@ -218,11 +337,12 @@ pub struct SessionEngine {
     pub queue: wgpu::Queue,
     pub renderer: Arc<Mutex<StageRenderer>>,
     pub capabilities: EncoderCapabilityReport,
+    encoder_probe_rx: Option<Receiver<EncoderCapabilityReport>>,
 
     // Active real-replay async session state (None when in synthetic Demo Citadel mode)
     stream: Option<AsyncReplayStream>,
     world: Option<WorldMeshManager>,
-    pending_gpu_uploads: Vec<ChunkMeshUpload>,
+    pending_gpu_uploads: PendingGpuUploads,
     cached_assets: Option<(String, Arc<TextureAtlas>, Arc<BlockRegistryVisuals>)>,
     skin_bank: PlayerSkinBank,
     uploaded_skin_revision: u64,
@@ -248,9 +368,7 @@ impl SessionEngine {
         target_format: wgpu::TextureFormat,
         progress: &impl Fn(&'static str),
     ) -> Self {
-        let encoder_probe = std::thread::Builder::new()
-            .name("stage-encoder-probe".into())
-            .spawn(|| crate::video_tools::probe(None));
+        let encoder_probe_rx = Some(spawn_encoder_probe(None));
         let mut renderer = StageRenderer::new(&device, &queue, target_format);
         for chunk in build_demo_citadel_chunks() {
             renderer.upload_chunk(&device, chunk, Vec3::new(0.0, 90.0, 90.0));
@@ -261,24 +379,18 @@ impl SessionEngine {
         renderer.upload_player_skins(&device, &queue, &skin_uploads);
         let uploaded_skin_revision = skin_bank.revision();
 
-        progress("Checking video encoders");
-        let capabilities = match encoder_probe {
-            Ok(probe) => probe.join().expect("encoder probe stopped unexpectedly"),
-            Err(_) => crate::video_tools::probe(None),
-        };
-        info!(
-            "Stage encoder probe: gpu={:?}, ffmpeg={} ({:?})",
-            capabilities.gpu_name, capabilities.ffmpeg_path, capabilities.ffmpeg_version
-        );
+        progress("Finalizing viewport");
+        let capabilities = pending_encoder_capabilities();
 
         Self {
             device,
             queue,
             renderer: Arc::new(Mutex::new(renderer)),
             capabilities,
+            encoder_probe_rx,
             stream: None,
             world: None,
-            pending_gpu_uploads: Vec::new(),
+            pending_gpu_uploads: PendingGpuUploads::default(),
             cached_assets: None,
             skin_bank,
             uploaded_skin_revision,
@@ -324,7 +436,64 @@ impl SessionEngine {
         })
     }
 
+    /// Non-blocking poll for a completed background FFmpeg/encoder probe.
+    /// Returns `true` when new capability results were installed.
+    pub fn poll_encoder_probe(&mut self) -> bool {
+        let Some(rx) = &self.encoder_probe_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(report) => {
+                self.capabilities = report;
+                self.encoder_probe_rx = None;
+                info!(
+                    "Stage encoder probe: gpu={:?}, ffmpeg={} ({:?})",
+                    self.capabilities.gpu_name,
+                    self.capabilities.ffmpeg_path,
+                    self.capabilities.ffmpeg_version
+                );
+                true
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => false,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.encoder_probe_rx = None;
+                false
+            }
+        }
+    }
+
+    /// Returns `true` while a background FFmpeg/encoder probe is still running.
+    pub fn is_probing_encoders(&self) -> bool {
+        self.encoder_probe_rx.is_some()
+    }
+
+    /// Lazily polls any pending background encoder probe and returns the current report.
+    pub fn capabilities(&mut self) -> &EncoderCapabilityReport {
+        self.poll_encoder_probe();
+        &self.capabilities
+    }
+
+    /// Starts a non-blocking background re-probe of FFmpeg and hardware encoders.
+    pub fn reprobe_encoders_async(&mut self, custom_ffmpeg_path: Option<String>) {
+        self.encoder_probe_rx = Some(spawn_encoder_probe(custom_ffmpeg_path));
+    }
+
+    fn ensure_capabilities_ready(&mut self) {
+        if let Some(rx) = self.encoder_probe_rx.take()
+            && let Ok(report) = rx.recv()
+        {
+            self.capabilities = report;
+            info!(
+                "Stage encoder probe: gpu={:?}, ffmpeg={} ({:?})",
+                self.capabilities.gpu_name,
+                self.capabilities.ffmpeg_path,
+                self.capabilities.ffmpeg_version
+            );
+        }
+    }
+
     pub fn reprobe_encoders(&mut self, custom_ffmpeg_path: Option<&str>) {
+        self.encoder_probe_rx = None;
         self.capabilities = crate::video_tools::probe(custom_ffmpeg_path);
         info!(
             "Re-probed encoders: gpu={:?}, ffmpeg={} ({:?})",
@@ -702,8 +871,12 @@ impl SessionEngine {
             anchor.x, anchor.y, anchor.z
         );
 
-        // Move the initialized player onto the dedicated non-blocking background streamer!
-        self.stream = Some(AsyncReplayStream::spawn(player));
+        // Move the initialized player onto the dedicated non-blocking background streamer,
+        // running `PreparedChunk::prepare_all` inside the worker thread!
+        self.stream = Some(AsyncReplayStream::spawn_with_prepare(player, |mut delta| {
+            let prepared = PreparedChunk::prepare_all(std::mem::take(&mut delta.loaded_chunks));
+            PreparedReplayDelta { delta, prepared }
+        }));
         self.world = Some(world);
         Ok(summary)
     }
@@ -727,19 +900,10 @@ impl SessionEngine {
         if self.pending_gpu_uploads.is_empty() {
             return;
         }
-        let cam_cx = cam_pos.x / 16.0;
-        let cam_cz = cam_pos.z / 16.0;
-        // Sort farthest-first so `pop()` uploads nearest chunks first!
-        self.pending_gpu_uploads.sort_by(|a, b| {
-            let da = (a.cx as f32 - cam_cx).hypot(a.cz as f32 - cam_cz);
-            let db = (b.cx as f32 - cam_cx).hypot(b.cz as f32 - cam_cz);
-            db.total_cmp(&da)
-        });
-
         let start = Instant::now();
         let mut uploaded = 0usize;
         let mut r = self.renderer.lock();
-        while let Some(up) = self.pending_gpu_uploads.pop() {
+        while let Some(up) = self.pending_gpu_uploads.pop_nearest(cam_pos) {
             r.upload_chunk(&self.device, up, cam_pos);
             uploaded += 1;
             if uploaded >= 24 || start.elapsed().as_secs_f32() >= 0.0025 {
@@ -768,6 +932,9 @@ impl SessionEngine {
         self.last_frame_instant = now;
         let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
         self.smoothed_fps = self.smoothed_fps * 0.88 + inst_fps * 0.12;
+
+        // Lazily harvest completed background FFmpeg probe without blocking the UI thread.
+        self.poll_encoder_probe();
 
         // Sync world settings changes live
         let ws = &project.world;
@@ -810,20 +977,20 @@ impl SessionEngine {
                 self.last_requested_tick = Some(target_tick);
             }
 
-            while let Some(ev) = stream.poll_delta() {
+            while let Some(ev) = stream.poll_prepared::<PreparedReplayDelta>() {
                 match ev {
-                    AsyncReplayEvent::Delta(mut delta) => {
-                        world.take_frame_delta(&mut delta);
-                        self.live_entities = delta.entities;
-                        if delta.local_player.is_some() {
-                            self.live_local_player = delta.local_player;
+                    Ok(step) => {
+                        world.apply_prepared_delta(&step.delta, step.prepared);
+                        self.live_entities = step.delta.entities;
+                        if step.delta.local_player.is_some() {
+                            self.live_local_player = step.delta.local_player;
                         }
                         self.live_world_tod_hours =
-                            Some(mc_ticks_to_hours(delta.time_of_day_ticks));
-                        self.live_rain_level = delta.rain_level;
+                            Some(mc_ticks_to_hours(step.delta.time_of_day_ticks));
+                        self.live_rain_level = step.delta.rain_level;
                         skins_may_have_changed = true;
                     }
-                    AsyncReplayEvent::Error(err) => {
+                    Err(err) => {
                         warn!("Async replay stream error: {err}");
                     }
                 }
@@ -836,17 +1003,12 @@ impl SessionEngine {
                     let mut r = self.renderer.lock();
                     for (cx, cz, kind) in updates.removals {
                         let kind = convert_mesh_kind(kind);
-                        self.pending_gpu_uploads
-                            .retain(|entry| (entry.cx, entry.cz, entry.kind) != (cx, cz, kind));
+                        self.pending_gpu_uploads.remove(&(cx, cz, kind));
                         r.remove_chunk_kind(cx, cz, kind);
                     }
                 }
                 for up in updates.uploads {
-                    let upload = convert_chunk_upload(up);
-                    self.pending_gpu_uploads.retain(|entry| {
-                        (entry.cx, entry.cz, entry.kind) != (upload.cx, upload.cz, upload.kind)
-                    });
-                    self.pending_gpu_uploads.push(upload);
+                    self.pending_gpu_uploads.insert(convert_chunk_upload(up));
                 }
             }
             polled_world_stats = Some(world.stats());
@@ -941,6 +1103,7 @@ impl SessionEngine {
         project: &StageProject,
         custom_ffmpeg_path: Option<String>,
     ) -> Result<()> {
+        self.ensure_capabilities_ready();
         let project_clone = project.clone();
         let caps_clone = self.capabilities.clone();
         let cached_assets = self
@@ -1111,5 +1274,46 @@ fn recenter_cameras_around(project: &mut StageProject, anchor: Vec3) {
                 easing: stage_types::EasingKind::EaseInOut,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_upload(cx: i32, cz: i32, kind: MeshKind, marker: f32) -> ChunkMeshUpload {
+        ChunkMeshUpload {
+            cx,
+            cz,
+            kind,
+            aabb_min: [marker, 0.0, 0.0],
+            aabb_max: [marker, 1.0, 1.0],
+            opaque: MeshBufferData::default(),
+            cutout: MeshBufferData::default(),
+            translucent: MeshBufferData::default(),
+        }
+    }
+
+    #[test]
+    fn pending_gpu_uploads_pops_nearest_replaces_and_removes() {
+        let mut q = PendingGpuUploads::default();
+        assert!(q.is_empty());
+
+        q.insert(dummy_upload(10, 0, MeshKind::Full, 1.0));
+        q.insert(dummy_upload(1, 0, MeshKind::Full, 2.0));
+        q.insert(dummy_upload(5, 0, MeshKind::Lod(1), 3.0));
+        // Replace existing entry in place without duplicating it.
+        q.insert(dummy_upload(1, 0, MeshKind::Full, 20.0));
+        // Remove the middle entry.
+        q.remove(&(5, 0, MeshKind::Lod(1)));
+
+        let first = q.pop_nearest(Vec3::ZERO).expect("nearest chunk");
+        assert_eq!((first.cx, first.cz, first.kind), (1, 0, MeshKind::Full));
+        assert_eq!(first.aabb_min[0], 20.0);
+
+        let second = q.pop_nearest(Vec3::ZERO).expect("remaining chunk");
+        assert_eq!((second.cx, second.cz, second.kind), (10, 0, MeshKind::Full));
+        assert!(q.is_empty());
+        assert!(q.pop_nearest(Vec3::ZERO).is_none());
     }
 }

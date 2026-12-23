@@ -170,9 +170,11 @@ struct AtlasGpuResources {
 }
 
 struct SkinBankGpuResources {
-    _skin_array_tex: wgpu::Texture,
+    skin_array_tex: wgpu::Texture,
+    capacity: u32,
     bind_group: wgpu::BindGroup,
     lookup: HashMap<String, u32>,
+    next_layer: u32,
 }
 
 struct RenderTargets {
@@ -233,14 +235,22 @@ struct SceneSample {
     first: bool,
 }
 
+/// Returns a cached 256-entry sRGB u8 -> linear f32 lookup table (avoids per-texel `powf(2.4)`).
 #[inline]
-fn srgb_u8_to_linear(v: u8) -> f32 {
-    let s = v as f32 / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0_f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let s = i as f32 / 255.0;
+            *slot = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        t
+    })
 }
 
 #[inline]
@@ -255,15 +265,15 @@ fn linear_to_srgb_u8(l: f32) -> u8 {
 }
 
 /// Generates a bleed-free per-tile mipmap chain (`mip 0..mip_count`) for an atlas image.
-/// Each tile is downsampled strictly inside its own `[0..tile_size)` rect (using linear-light
-/// alpha-weighted box filtering for sRGB albedo, or linear averaging for normal/specular maps)
-/// before reconstructing exact wgpu mip dimensions with edge-clamped tile padding.
+/// Uses a 256-entry sRGB LUT and Rayon parallelism across tiles and mip reconstruction rows.
 pub fn generate_per_tile_atlas_mips(
     atlas: &AtlasUpload,
     src_rgba: &[u8],
     is_srgb: bool,
     mip_count: u32,
 ) -> Vec<(u32, u32, Vec<u8>)> {
+    use rayon::prelude::*;
+
     let w0 = atlas.width.max(1);
     let h0 = atlas.height.max(1);
     let ts = atlas.tile_size.max(1) as usize;
@@ -278,11 +288,15 @@ pub fn generate_per_tile_atlas_mips(
         return out;
     }
 
-    // Build clean per-tile mip pyramids strictly within each tile's inner texels
+    let srgb_lut = srgb_to_linear_lut();
+
+    // Build clean per-tile mip pyramids in parallel strictly within each tile's inner texels.
     let tile_count = cols * rows;
-    let mut tile_mips: Vec<Vec<(usize, Vec<[f32; 4]>)>> = Vec::with_capacity(tile_count);
-    for tr in 0..rows {
-        for tc in 0..cols {
+    let tile_mips: Vec<Vec<(usize, Vec<[f32; 4]>)>> = (0..tile_count)
+        .into_par_iter()
+        .map(|tile_idx| {
+            let tr = tile_idx / cols;
+            let tc = tile_idx % cols;
             let mut base = vec![[0.0_f32; 4]; ts * ts];
             for ly in 0..ts {
                 let gy = (tr * stride + pad + ly).min(h0 as usize - 1);
@@ -295,9 +309,9 @@ pub fn generate_per_tile_atlas_mips(
                     let a = src_rgba.get(idx + 3).copied().unwrap_or(255) as f32 / 255.0;
                     base[ly * ts + lx] = if is_srgb {
                         [
-                            srgb_u8_to_linear(r),
-                            srgb_u8_to_linear(g),
-                            srgb_u8_to_linear(b),
+                            srgb_lut[r as usize],
+                            srgb_lut[g as usize],
+                            srgb_lut[b as usize],
                             a,
                         ]
                     } else {
@@ -349,47 +363,49 @@ pub fn generate_per_tile_atlas_mips(
                 }
                 chain.push((next_s, next));
             }
-            tile_mips.push(chain);
-        }
-    }
+            chain
+        })
+        .collect();
 
-    // Reconstruct each mip level at exact wgpu (w0 >> m, h0 >> m) with zero cross-tile bleed
+    // Reconstruct each mip level at exact wgpu (w0 >> m, h0 >> m) in parallel by rows.
     for m in 1..mip_count {
         let mw = (w0 >> m).max(1);
         let mh = (h0 >> m).max(1);
         let mut buf = vec![255u8; (mw * mh * 4) as usize];
+        let row_bytes = (mw * 4) as usize;
+        buf.par_chunks_mut(row_bytes)
+            .enumerate()
+            .for_each(|(gy, row)| {
+                let ay = ((gy as f32 + 0.5) / mh as f32) * h0 as f32;
+                let tr = ((ay / stride as f32).floor() as usize).min(rows - 1);
+                let local_y_px = (ay - (tr * stride + pad) as f32).clamp(0.0, (ts - 1) as f32);
+                let v_norm = local_y_px / ts as f32;
 
-        for gy in 0..mh {
-            let ay = ((gy as f32 + 0.5) / mh as f32) * h0 as f32;
-            let tr = ((ay / stride as f32).floor() as usize).min(rows - 1);
-            let local_y_px = (ay - (tr * stride + pad) as f32).clamp(0.0, (ts - 1) as f32);
-            let v_norm = local_y_px / ts as f32;
+                for gx in 0..mw as usize {
+                    let ax = ((gx as f32 + 0.5) / mw as f32) * w0 as f32;
+                    let tc = ((ax / stride as f32).floor() as usize).min(cols - 1);
+                    let local_x_px = (ax - (tc * stride + pad) as f32).clamp(0.0, (ts - 1) as f32);
+                    let u_norm = local_x_px / ts as f32;
 
-            for gx in 0..mw {
-                let ax = ((gx as f32 + 0.5) / mw as f32) * w0 as f32;
-                let tc = ((ax / stride as f32).floor() as usize).min(cols - 1);
-                let local_x_px = (ax - (tc * stride + pad) as f32).clamp(0.0, (ts - 1) as f32);
-                let u_norm = local_x_px / ts as f32;
+                    let (ms, mip_pixels) = &tile_mips[tr * cols + tc][m as usize];
+                    let tx = ((u_norm * *ms as f32).floor() as usize).min(ms - 1);
+                    let ty = ((v_norm * *ms as f32).floor() as usize).min(ms - 1);
+                    let p = mip_pixels[ty * ms + tx];
 
-                let (ms, mip_pixels) = &tile_mips[tr * cols + tc][m as usize];
-                let tx = ((u_norm * *ms as f32).floor() as usize).min(ms - 1);
-                let ty = ((v_norm * *ms as f32).floor() as usize).min(ms - 1);
-                let p = mip_pixels[ty * ms + tx];
-
-                let dst = ((gy * mw + gx) * 4) as usize;
-                if is_srgb {
-                    buf[dst] = linear_to_srgb_u8(p[0]);
-                    buf[dst + 1] = linear_to_srgb_u8(p[1]);
-                    buf[dst + 2] = linear_to_srgb_u8(p[2]);
-                    buf[dst + 3] = (p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
-                } else {
-                    buf[dst] = (p[0] * 255.0).round().clamp(0.0, 255.0) as u8;
-                    buf[dst + 1] = (p[1] * 255.0).round().clamp(0.0, 255.0) as u8;
-                    buf[dst + 2] = (p[2] * 255.0).round().clamp(0.0, 255.0) as u8;
-                    buf[dst + 3] = (p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let dst = gx * 4;
+                    if is_srgb {
+                        row[dst] = linear_to_srgb_u8(p[0]);
+                        row[dst + 1] = linear_to_srgb_u8(p[1]);
+                        row[dst + 2] = linear_to_srgb_u8(p[2]);
+                        row[dst + 3] = (p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    } else {
+                        row[dst] = (p[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+                        row[dst + 1] = (p[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+                        row[dst + 2] = (p[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+                        row[dst + 3] = (p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
                 }
-            }
-        }
+            });
         out.push((mw, mh, buf));
     }
 
@@ -448,6 +464,8 @@ struct RayRenderer {
     trace: wgpu::ComputePipeline,
     trace_layout: wgpu::BindGroupLayout,
     scene: Option<RayScene>,
+    /// Cached `stage_trace_lighting_bg` keyed by `(width, height)`. Cleared on resize or TLAS change.
+    cached_trace_bg: Option<(u32, u32, wgpu::BindGroup)>,
 }
 
 struct RayMaskTargets {
@@ -461,6 +479,7 @@ fn draw_solid_chunks(
     cutout: bool,
     max_distance_squared: f32,
 ) {
+    let mut bound_page: Option<u32> = None;
     for &(distance_squared, draw_ref) in arena.opaque_draw_list() {
         if distance_squared > max_distance_squared {
             break;
@@ -473,9 +492,19 @@ fn draw_solid_chunks(
             }
         });
         if let Some(mesh) = mesh {
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            let need_bind = mesh.page_id == crate::arena::STANDALONE_PAGE_ID
+                || bound_page != Some(mesh.page_id);
+            if need_bind {
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                bound_page = (mesh.page_id != crate::arena::STANDALONE_PAGE_ID)
+                    .then_some(mesh.page_id);
+            }
+            pass.draw_indexed(
+                mesh.first_index..mesh.first_index + mesh.index_count,
+                mesh.first_vertex as i32,
+                0..1,
+            );
         }
     }
 }
@@ -1374,6 +1403,7 @@ impl StageRenderer {
                 trace,
                 trace_layout,
                 scene: None,
+                cached_trace_bg: None,
             };
             if let Some(error) = block_on(device.pop_error_scope()) {
                 tracing::warn!(%error, "Hardware ray tracing pipeline unavailable");
@@ -1788,13 +1818,15 @@ impl StageRenderer {
             }
         }
 
-        let layer_count = layers.len() as u32;
+        let next_layer = layers.len() as u32;
+        // Pre-allocate headroom in the skin array texture so new player skins upload incrementally.
+        let capacity = next_layer.max(64).next_power_of_two();
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("stage_player_skins_array"),
             size: wgpu::Extent3d {
                 width: 64,
                 height: 64,
-                depth_or_array_layers: layer_count.max(2),
+                depth_or_array_layers: capacity,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1834,7 +1866,7 @@ impl StageRenderer {
             label: Some("stage_player_skins_view"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             base_array_layer: 0,
-            array_layer_count: Some(layer_count.max(2)),
+            array_layer_count: Some(capacity),
             ..Default::default()
         });
 
@@ -1854,9 +1886,11 @@ impl StageRenderer {
         });
 
         SkinBankGpuResources {
-            _skin_array_tex: tex,
+            skin_array_tex: tex,
+            capacity,
             bind_group,
             lookup,
+            next_layer,
         }
     }
 
@@ -1878,14 +1912,67 @@ impl StageRenderer {
     }
 
     /// Uploads 64x64 player skin textures (`"steve"`, `"alex"`, and any custom player skin hashes).
+    /// Incrementally writes new/updated skins into the pre-allocated array texture without
+    /// rebuilding the entire texture array until capacity is exceeded.
     pub fn upload_player_skins(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         skins: &[PlayerSkinUpload],
     ) {
-        self.skin_gpu =
-            Self::build_skin_bank_gpu(device, queue, &self.skin_bgl, &self.skin_sampler, skins);
+        const SKIN_BYTES: usize = 64 * 64 * 4;
+        let new_count = skins
+            .iter()
+            .filter(|s| s.rgba.len() == SKIN_BYTES)
+            .filter(|s| {
+                let k = s.key.to_ascii_lowercase();
+                !self.skin_gpu.lookup.contains_key(&k)
+            })
+            .count() as u32;
+
+        if self.skin_gpu.next_layer + new_count > self.skin_gpu.capacity {
+            self.skin_gpu =
+                Self::build_skin_bank_gpu(device, queue, &self.skin_bgl, &self.skin_sampler, skins);
+            return;
+        }
+
+        for s in skins {
+            if s.rgba.len() != SKIN_BYTES {
+                continue;
+            }
+            let k = s.key.to_ascii_lowercase();
+            let layer_idx = if let Some(&existing) = self.skin_gpu.lookup.get(&k) {
+                existing
+            } else {
+                let idx = self.skin_gpu.next_layer;
+                self.skin_gpu.next_layer += 1;
+                self.skin_gpu.lookup.insert(k, idx);
+                idx
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.skin_gpu.skin_array_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer_idx,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &s.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(64 * 4),
+                    rows_per_image: Some(64),
+                },
+                wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     pub fn upload_chunk(&mut self, device: &wgpu::Device, upload: ChunkMeshUpload, cam_pos: Vec3) {
@@ -1922,6 +2009,7 @@ impl StageRenderer {
         self.arena.clear();
         if let Some(renderer) = &mut self.ray_renderer {
             renderer.scene = None;
+            renderer.cached_trace_bg = None;
         }
         if let Some(pt) = &mut self.path_tracer {
             pt.clear_chunks();
@@ -2642,8 +2730,12 @@ impl StageRenderer {
                 );
                 self.ray_build_pending = pending;
                 self.ray_active = ready;
+                if pending || !ready {
+                    renderer.cached_trace_bg = None;
+                }
             } else {
                 renderer.scene = None;
+                renderer.cached_trace_bg = None;
             }
         }
         let w = self.targets.as_ref().unwrap().width;
@@ -2776,9 +2868,19 @@ impl StageRenderer {
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
+        let rt_covers_shadows = self.ray_active
+            && self
+                .ray_renderer
+                .as_ref()
+                .is_some_and(|r| r.scene.is_some())
+            && self
+                .targets
+                .as_ref()
+                .is_some_and(|t| t.ray_mask.is_some());
+
         if sample.first {
             self.prepare_frame_geometry(device, queue, frame, &cascades);
-            if !vanilla && sun_dir.y > -0.08 {
+            if !vanilla && sun_dir.y > -0.08 && !rt_covers_shadows {
                 self.encode_shadows(encoder, &cascades);
             }
         }
@@ -2794,7 +2896,7 @@ impl StageRenderer {
         );
 
         let (pipelines, scene_bg) = if self.ray_active
-            && let Some(renderer) = &self.ray_renderer
+            && let Some(renderer) = &mut self.ray_renderer
             && let Some(scene) = &renderer.scene
             && let Some(mask) = &targets.ray_mask
         {
@@ -2821,34 +2923,43 @@ impl StageRenderer {
                 pass.set_pipeline(&renderer.depth_cutout);
                 draw_solid_chunks(&mut pass, &self.arena, true, receiver_distance_squared);
             }
-            let trace_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("stage_trace_lighting_bg"),
-                layout: &renderer.trace_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.frame_uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&targets.depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: scene.binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&mask.view),
-                    },
-                ],
-            });
+            let trace_bg = if let Some((cw, ch, ref bg)) = renderer.cached_trace_bg
+                && cw == w
+                && ch == h
+            {
+                bg
+            } else {
+                let new_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("stage_trace_lighting_bg"),
+                    layout: &renderer.trace_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.frame_uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&targets.depth_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: scene.binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&mask.view),
+                        },
+                    ],
+                });
+                renderer.cached_trace_bg = Some((w, h, new_bg));
+                &renderer.cached_trace_bg.as_ref().unwrap().2
+            };
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("stage_trace_lighting"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&renderer.trace);
-            pass.set_bind_group(0, &trace_bg, &[]);
+            pass.set_bind_group(0, trace_bg, &[]);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             (&renderer.pipelines, &mask.frame)
         } else {
@@ -2925,13 +3036,27 @@ impl StageRenderer {
             rpass.set_bind_group(0, scene_bg, &[]);
             rpass.set_bind_group(1, &self.atlas_gpu.bind_group, &[]);
             rpass.set_bind_group(2, &targets.scene_depth_bg, &[]);
+            let mut bound_page: Option<u32> = None;
             for &(_, draw_ref) in self.arena.translucent_draw_list() {
                 if let Some(chunk) = self.arena.get_entry(draw_ref)
                     && let Some(tr) = &chunk.translucent
                 {
-                    rpass.set_vertex_buffer(0, tr.vertex_buffer.slice(..));
-                    rpass.set_index_buffer(tr.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..tr.index_count, 0, 0..1);
+                    let need_bind = tr.page_id == crate::arena::STANDALONE_PAGE_ID
+                        || bound_page != Some(tr.page_id);
+                    if need_bind {
+                        rpass.set_vertex_buffer(0, tr.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(
+                            tr.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        bound_page = (tr.page_id != crate::arena::STANDALONE_PAGE_ID)
+                            .then_some(tr.page_id);
+                    }
+                    rpass.draw_indexed(
+                        tr.first_index..tr.first_index + tr.index_count,
+                        tr.first_vertex as i32,
+                        0..1,
+                    );
                 }
             }
 
@@ -2956,6 +3081,7 @@ impl StageRenderer {
         frame: &RenderFrameParams,
         cascades: &[(Mat4, f32); SHADOW_CASCADE_COUNT],
     ) {
+        self.arena.flush_pending_writes(queue);
         for (i, (svp, _)) in cascades.iter().enumerate() {
             let su = ShadowPassUniforms {
                 light_vp: svp.to_cols_array_2d(),
@@ -3056,24 +3182,52 @@ impl StageRenderer {
             rpass.set_bind_group(1, &self.atlas_gpu.bind_group, &[]);
 
             rpass.set_pipeline(&self.shadow_opaque_pipeline);
+            let mut bound_page: Option<u32> = None;
             for &draw_ref in self.arena.shadow_draw_list() {
                 if let Some(chunk) = self.arena.get_entry(draw_ref)
                     && let Some(op) = &chunk.opaque
                 {
-                    rpass.set_vertex_buffer(0, op.vertex_buffer.slice(..));
-                    rpass.set_index_buffer(op.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..op.index_count, 0, 0..1);
+                    let need_bind = op.page_id == crate::arena::STANDALONE_PAGE_ID
+                        || bound_page != Some(op.page_id);
+                    if need_bind {
+                        rpass.set_vertex_buffer(0, op.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(
+                            op.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        bound_page = (op.page_id != crate::arena::STANDALONE_PAGE_ID)
+                            .then_some(op.page_id);
+                    }
+                    rpass.draw_indexed(
+                        op.first_index..op.first_index + op.index_count,
+                        op.first_vertex as i32,
+                        0..1,
+                    );
                 }
             }
 
             rpass.set_pipeline(&self.shadow_cutout_pipeline);
+            let mut bound_cut_page: Option<u32> = None;
             for &draw_ref in self.arena.shadow_draw_list() {
                 if let Some(chunk) = self.arena.get_entry(draw_ref)
                     && let Some(cut) = &chunk.cutout
                 {
-                    rpass.set_vertex_buffer(0, cut.vertex_buffer.slice(..));
-                    rpass.set_index_buffer(cut.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..cut.index_count, 0, 0..1);
+                    let need_bind = cut.page_id == crate::arena::STANDALONE_PAGE_ID
+                        || bound_cut_page != Some(cut.page_id);
+                    if need_bind {
+                        rpass.set_vertex_buffer(0, cut.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(
+                            cut.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        bound_cut_page = (cut.page_id != crate::arena::STANDALONE_PAGE_ID)
+                            .then_some(cut.page_id);
+                    }
+                    rpass.draw_indexed(
+                        cut.first_index..cut.first_index + cut.index_count,
+                        cut.first_vertex as i32,
+                        0..1,
+                    );
                 }
             }
 

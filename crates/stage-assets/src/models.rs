@@ -451,6 +451,9 @@ pub fn build_assets(
     let mut block_names = vec![String::new(); table_len];
     let mut baked_quads: Vec<BakedQuad> = Vec::with_capacity(table_len * 2);
 
+    // Pre-warm blockstate JSON cache in parallel using Rayon.
+    baker.prewarm_blockstates(entries);
+
     for entry in entries {
         let idx = entry.state_id as usize;
         block_names[idx] = entry.block_name.clone();
@@ -608,6 +611,33 @@ impl<'a> ModelBaker<'a> {
             atlas,
             blockstate_cache: HashMap::new(),
             model_cache: HashMap::new(),
+        }
+    }
+
+    fn prewarm_blockstates(&mut self, entries: &[BlockStateEntry]) {
+        use rayon::prelude::*;
+        let mut unique_names: Vec<&str> = Vec::new();
+        let mut seen = hashbrown::HashSet::new();
+        for entry in entries {
+            let name = entry.block_name.as_str();
+            if seen.insert(name) && !self.blockstate_cache.contains_key(name) {
+                unique_names.push(name);
+            }
+        }
+        let packs = self.packs;
+        let parsed: Vec<(String, Option<BlockstateJson>)> = unique_names
+            .par_iter()
+            .map(|&name| {
+                let rel = blockstate_id_to_asset_path(name);
+                let json = packs
+                    .read_text(&rel)
+                    .and_then(|txt| serde_json::from_str::<BlockstateJson>(&txt).ok());
+                (name.to_string(), json)
+            })
+            .collect();
+        self.blockstate_cache.reserve(parsed.len());
+        for (name, json) in parsed {
+            self.blockstate_cache.insert(name, json);
         }
     }
 

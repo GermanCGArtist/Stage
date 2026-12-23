@@ -99,6 +99,7 @@ pub struct GpuReadbackRing {
     next_slot: usize,
 
     bgl: wgpu::BindGroupLayout,
+    cached_bg: Option<(wgpu::Texture, wgpu::BindGroup)>,
     pipeline_rgba8: wgpu::ComputePipeline,
     pipeline_nv12: wgpu::ComputePipeline,
     pipeline_yuv420p10: wgpu::ComputePipeline,
@@ -232,6 +233,7 @@ impl GpuReadbackRing {
             in_flight: [false, false],
             next_slot: 0,
             bgl,
+            cached_bg: None,
             pipeline_rgba8: make_cp("stage_cs_rgba8", "cs_hdr_to_rgba8"),
             pipeline_nv12: make_cp("stage_cs_nv12", "cs_hdr_to_nv12"),
             pipeline_yuv420p10: make_cp("stage_cs_yuv420p10", "cs_hdr_to_yuv420p10"),
@@ -284,25 +286,33 @@ impl GpuReadbackRing {
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
 
-        let view = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("stage_encode_cs_bg"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.gpu_out_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let bg = if let Some((ref cached_tex, ref bg)) = self.cached_bg
+            && cached_tex == hdr_texture
+        {
+            bg
+        } else {
+            let view = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let new_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("stage_encode_cs_bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.gpu_out_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.cached_bg = Some((hdr_texture.clone(), new_bg));
+            &self.cached_bg.as_ref().unwrap().1
+        };
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("stage_encode_cs_enc"),
@@ -312,7 +322,7 @@ impl GpuReadbackRing {
                 label: Some("stage_encode_colorspace_pass"),
                 timestamp_writes: None,
             });
-            cpass.set_bind_group(0, &bg, &[]);
+            cpass.set_bind_group(0, bg, &[]);
             match self.format {
                 PixelOutputFormat::Rgba8Sdr => {
                     cpass.set_pipeline(&self.pipeline_rgba8);

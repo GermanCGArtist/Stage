@@ -860,6 +860,130 @@ pub fn term_toggle(
     resp
 }
 
+/// Terminal menu button matching `term_button_compact` height (21px) and zero-radius style.
+pub fn term_menu_button<R>(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    tone: ButtonTone,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let solid_fg = palette.on_solid();
+    let (fill, hover_fill, stroke, hover_stroke, fg, hover_fg) = match tone {
+        ButtonTone::Cta => (
+            palette.cta_bg,
+            lerp_color(palette.cta_bg, palette.bg, 0.14),
+            palette.cta_bg,
+            palette.cta_bg,
+            palette.cta_fg,
+            palette.cta_fg,
+        ),
+        ButtonTone::Secondary => (
+            palette.raised,
+            palette.hover,
+            palette.border_hi,
+            palette.ink_dim,
+            palette.ink,
+            palette.ink,
+        ),
+        ButtonTone::Subtle => (
+            Color32::TRANSPARENT,
+            palette.surface,
+            palette.border,
+            palette.border_hi,
+            palette.ink_dim,
+            palette.ink,
+        ),
+        ButtonTone::Focus => (
+            palette.focus_bg,
+            palette.focus,
+            palette.focus,
+            palette.focus,
+            palette.focus,
+            palette.on_focus,
+        ),
+        ButtonTone::Mr => (
+            palette.mr_bg,
+            palette.mr,
+            palette.mr,
+            palette.mr,
+            palette.mr,
+            solid_fg,
+        ),
+        ButtonTone::Cf => (
+            palette.cf_bg,
+            palette.cf,
+            palette.cf,
+            palette.cf,
+            palette.cf,
+            solid_fg,
+        ),
+        ButtonTone::Meta => (
+            palette.meta_bg,
+            palette.meta,
+            palette.meta,
+            palette.meta,
+            palette.meta,
+            solid_fg,
+        ),
+        ButtonTone::Bot => (
+            palette.bot_bg,
+            palette.bot,
+            palette.bot,
+            palette.bot,
+            palette.bot,
+            solid_fg,
+        ),
+        ButtonTone::Player => (
+            palette.player_bg,
+            palette.player,
+            palette.player,
+            palette.player,
+            palette.player,
+            solid_fg,
+        ),
+        ButtonTone::Warn => (
+            palette.warn_bg,
+            palette.warn,
+            palette.warn,
+            palette.warn,
+            palette.warn,
+            solid_fg,
+        ),
+        ButtonTone::Danger => (
+            palette.danger_bg,
+            palette.danger,
+            palette.danger,
+            palette.danger,
+            palette.danger,
+            solid_fg,
+        ),
+    };
+
+    ui.scope(|ui| {
+        let s = ui.style_mut();
+        s.spacing.interact_size.y = 21.0;
+        s.spacing.button_padding = Vec2::new(6.0, 2.0);
+        s.visuals.widgets.inactive.bg_fill = fill;
+        s.visuals.widgets.inactive.weak_bg_fill = fill;
+        s.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, stroke);
+        s.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, fg);
+        s.visuals.widgets.hovered.bg_fill = hover_fill;
+        s.visuals.widgets.hovered.weak_bg_fill = hover_fill;
+        s.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, hover_stroke);
+        s.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, hover_fg);
+        s.visuals.widgets.open.bg_fill = hover_fill;
+        s.visuals.widgets.open.weak_bg_fill = hover_fill;
+        s.visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, palette.focus);
+        s.visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, hover_fg);
+        ui.menu_button(
+            egui::RichText::new(label).monospace().size(10.5),
+            add_contents,
+        )
+    })
+    .inner
+}
+
 /// Discrete segmented pixel meter bar (used for VRAM/RAM and export render progress).
 pub fn paint_pixel_meter_in_rect(
     painter: &egui::Painter,
@@ -869,8 +993,9 @@ pub fn paint_pixel_meter_in_rect(
     fill_col: Color32,
     empty_col: Color32,
 ) {
-    let segs = segments.max(1);
     let gap = 2.0_f32;
+    let max_segs = ((rect.width() + gap) / (2.0 + gap)).floor().max(1.0) as usize;
+    let segs = segments.max(1).min(max_segs);
     let seg_w = ((rect.width() - gap * (segs as f32 - 1.0)) / segs as f32).max(2.0);
     let filled = ((frac.clamp(0.0, 1.0) * segs as f32).round() as usize).min(segs);
     for i in 0..segs {

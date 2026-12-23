@@ -31,6 +31,9 @@ impl InspectorTab {
 pub enum InspectorAction {
     JumpToPlayer,
     FrameWorld,
+    OpenWorld,
+    AttachWorld,
+    RemoveWorld,
 }
 
 pub fn show_inspector(
@@ -73,7 +76,7 @@ pub fn show_inspector(
                 ui.add_space(6.0);
             }
             if matches!(*tab, InspectorTab::All | InspectorTab::World) {
-                ui_world_section(ui, palette, project);
+                ui_world_section(ui, palette, project, &mut actions);
                 ui.add_space(4.0);
             }
         });
@@ -119,7 +122,7 @@ fn ui_camera_section(
 
         // Track name & Interpolation selector
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut track.name).desired_width(135.0))
+            ui.add(egui::TextEdit::singleline(&mut track.name).desired_width(110.0))
                 .on_hover_text("Camera name");
             ui.checkbox(&mut track.locked, "Lock");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -134,8 +137,8 @@ fn ui_camera_section(
         ui.add_space(3.0);
 
         ui.add_enabled_ui(!track.locked, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 for mode in CameraInterpolation::ALL {
                     let tone = if track.interpolation == mode {
                         ButtonTone::Focus
@@ -157,14 +160,14 @@ fn ui_camera_section(
 
             ui.add_space(4.0);
             // Keyframe selector strip
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 ui.label(
                     RichText::new("KF:")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
                 );
-                ui.spacing_mut().item_spacing.x = 3.0;
                 for i in 0..track.keyframes.len() {
                     let tone = if *selected_keyframe_idx == i {
                         ButtonTone::Player
@@ -251,7 +254,7 @@ fn ui_camera_section(
                 "ROLL",
                 &mut kf.roll_deg,
                 -180.0..=180.0,
-                " deg",
+                "°",
             );
 
             // Lens / FOV / DOF
@@ -461,7 +464,7 @@ fn ui_look_hdr_section(
                     "SUN EL",
                     &mut project.look.sun_elevation_deg,
                     -80.0..=89.0,
-                    " deg",
+                    "°",
                 );
                 prop_slider(
                     ui,
@@ -469,7 +472,7 @@ fn ui_look_hdr_section(
                     "SUN AZ",
                     &mut project.look.sun_azimuth_deg,
                     0.0..=360.0,
-                    " deg",
+                    "°",
                 );
             }
         }
@@ -628,7 +631,7 @@ fn ui_look_hdr_section(
                     "ANGLE",
                     &mut lens.streak_angle_deg,
                     0.0..=180.0,
-                    " deg",
+                    "°",
                 );
             }
             prop_slider(ui, palette, "FLARES", &mut lens.flares, 0.0..=1.0, "");
@@ -645,45 +648,105 @@ fn ui_look_hdr_section(
     });
 }
 
-fn ui_world_section(ui: &mut egui::Ui, palette: &Palette, project: &mut StageProject) {
+fn ui_world_section(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    actions: &mut Vec<InspectorAction>,
+) {
     theme::section_header(ui, "WORLD & STREAMING PERF", palette.mr);
     ui.add_space(3.0);
 
     theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
         ui.set_width(ui.available_width());
 
-        ui.horizontal(|ui| {
-            ui.label("Render distance");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut project.world.render_distance_chunks)
-                        .range(1..=u32::MAX)
-                        .suffix(" ch"),
+        // Saved Minecraft world status & management
+        ui.label(
+            RichText::new("SAVED TERRAIN")
+                .monospace()
+                .size(10.0)
+                .color(palette.ink_muted),
+        );
+        if let Some(ref world_path) = project.saved_world {
+            let name = world_path
+                .file_name()
+                .unwrap_or(world_path.as_os_str())
+                .to_string_lossy();
+            ui.add(
+                egui::Label::new(
+                    RichText::new(name.as_ref())
+                        .monospace()
+                        .size(10.5)
+                        .strong()
+                        .color(palette.mr),
                 )
-                .changed()
+                .truncate(),
+            )
+            .on_hover_text(world_path.display().to_string());
+        } else {
+            ui.label(
+                RichText::new("None attached")
+                    .monospace()
+                    .size(10.0)
+                    .color(palette.ink_muted),
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            if theme::term_button_compact(ui, palette, "OPEN WORLD", ButtonTone::Secondary).clicked()
             {
-                project.world.near_detail_chunks = project
-                    .world
-                    .near_detail_chunks
-                    .min(project.world.render_distance_chunks);
+                actions.push(InspectorAction::OpenWorld);
+            }
+            if !project.is_demo_project()
+                && theme::term_button_compact(ui, palette, "ATTACH", ButtonTone::Mr).clicked()
+            {
+                actions.push(InspectorAction::AttachWorld);
+            }
+            if project.saved_world.is_some()
+                && theme::term_button_compact(ui, palette, "REMOVE", ButtonTone::Danger).clicked()
+            {
+                actions.push(InspectorAction::RemoveWorld);
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Full-detail distance");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut project.world.near_detail_chunks)
-                        .range(1..=u32::MAX)
-                        .suffix(" ch"),
-                )
-                .changed()
-            {
-                project.world.render_distance_chunks = project
-                    .world
-                    .render_distance_chunks
-                    .max(project.world.near_detail_chunks);
-            }
-        });
+        ui.add_space(4.0);
+        theme::term_divider(ui, palette);
+
+        egui::Grid::new("world_distance_grid")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Render distance");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut project.world.render_distance_chunks)
+                            .range(1..=u32::MAX)
+                            .suffix(" ch"),
+                    )
+                    .changed()
+                {
+                    project.world.near_detail_chunks = project
+                        .world
+                        .near_detail_chunks
+                        .min(project.world.render_distance_chunks);
+                }
+                ui.end_row();
+
+                ui.label("Full-detail distance");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut project.world.near_detail_chunks)
+                            .range(1..=u32::MAX)
+                            .suffix(" ch"),
+                    )
+                    .changed()
+                {
+                    project.world.render_distance_chunks = project
+                        .world
+                        .render_distance_chunks
+                        .max(project.world.near_detail_chunks);
+                }
+                ui.end_row();
+            });
         ui.add_space(3.0);
         theme::term_toggle(
             ui,
@@ -747,18 +810,25 @@ fn prop_slider(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.allocate_ui(Vec2::new(50.0, 18.0), |ui| {
-            ui.label(
-                RichText::new(label)
-                    .monospace()
-                    .size(10.0)
-                    .color(palette.ink_muted),
-            );
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(60.0, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .monospace()
+                            .size(10.0)
+                            .color(palette.ink_muted),
+                    )
+                    .truncate(),
+                );
+            },
+        );
         let avail = ui
             .available_width()
             .min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
-        let slider_w = (avail - 68.0).clamp(40.0, 160.0);
+        let slider_w = (avail - 84.0).clamp(36.0, 160.0);
         ui.spacing_mut().slider_width = slider_w;
         let resp = ui.add(
             egui::Slider::new(val, range)
@@ -782,18 +852,25 @@ fn prop_slider_u32(
     suffix: &str,
 ) {
     ui.horizontal(|ui| {
-        ui.allocate_ui(Vec2::new(50.0, 18.0), |ui| {
-            ui.label(
-                RichText::new(label)
-                    .monospace()
-                    .size(10.0)
-                    .color(palette.ink_muted),
-            );
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(60.0, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .monospace()
+                            .size(10.0)
+                            .color(palette.ink_muted),
+                    )
+                    .truncate(),
+                );
+            },
+        );
         let avail = ui
             .available_width()
             .min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
-        let slider_w = (avail - 68.0).clamp(40.0, 160.0);
+        let slider_w = (avail - 84.0).clamp(36.0, 160.0);
         ui.spacing_mut().slider_width = slider_w;
         ui.add(
             egui::Slider::new(val, range)

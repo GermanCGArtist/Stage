@@ -125,13 +125,14 @@ fn ui_clips_tab(
         };
         let border = if selected { slot_fg } else { palette.border };
 
-        let resp = theme::term_box(ui, bg, border, Margin::same(7), |ui| {
+        let mut card_clicked = false;
+        theme::term_box(ui, bg, border, Margin::same(7), |ui| {
             ui.set_width(ui.available_width());
-            // Top line: color accent bar + clip name + enable toggle
+            // Top line: color accent bar + clip name (clickable header)
             ui.horizontal(|ui| {
                 let (bar_r, _) = ui.allocate_exact_size(Vec2::new(4.0, 14.0), Sense::hover());
                 ui.painter().rect_filled(bar_r, CornerRadius::ZERO, slot_fg);
-                ui.add(
+                let title_resp = ui.add(
                     egui::Label::new(
                         RichText::new(&clip.name)
                             .monospace()
@@ -143,8 +144,12 @@ fn ui_clips_tab(
                                 palette.ink_muted
                             }),
                     )
-                    .truncate(),
+                    .truncate()
+                    .sense(Sense::click()),
                 );
+                if title_resp.clicked() {
+                    card_clicked = true;
+                }
             });
             ui.add_space(3.0);
 
@@ -207,11 +212,9 @@ fn ui_clips_tab(
                     }
                 });
             });
-        })
-        .response
-        .interact(Sense::click());
+        });
 
-        if resp.clicked() {
+        if card_clicked {
             *selected_clip_idx = idx;
             actions.push(LeftRailAction::SelectClip(idx));
         }
@@ -313,18 +316,10 @@ fn ui_cameras_tab(
         };
         let border = if selected { fg } else { palette.border };
 
-        let resp = theme::term_box(ui, bg, border, Margin::same(7), |ui| {
+        let mut card_clicked = false;
+        theme::term_box(ui, bg, border, Margin::same(7), |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (dot_r, _) = ui.allocate_exact_size(Vec2::new(6.0, 12.0), Sense::hover());
-                ui.painter().rect_filled(dot_r, CornerRadius::ZERO, fg);
-                ui.label(
-                    RichText::new(&track.name)
-                        .monospace()
-                        .size(11.0)
-                        .strong()
-                        .color(palette.ink),
-                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let vis_lbl = if track.visible { "VIS" } else { "HID" };
                     let vis_tone = if track.visible {
@@ -335,6 +330,25 @@ fn ui_cameras_tab(
                     if theme::term_button_compact(ui, palette, vis_lbl, vis_tone).clicked() {
                         track.visible = !track.visible;
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(Vec2::new(6.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(dot_r, CornerRadius::ZERO, fg);
+                        let title_resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(&track.name)
+                                    .monospace()
+                                    .size(11.0)
+                                    .strong()
+                                    .color(palette.ink),
+                            )
+                            .truncate()
+                            .sense(Sense::click()),
+                        );
+                        if title_resp.clicked() {
+                            card_clicked = true;
+                        }
+                    });
                 });
             });
             ui.add_space(3.0);
@@ -347,11 +361,9 @@ fn ui_cameras_tab(
                         .color(palette.ink_dim),
                 );
             });
-        })
-        .response
-        .interact(Sense::click());
+        });
 
-        if resp.clicked() {
+        if card_clicked {
             *selected_camera_idx = idx;
             actions.push(LeftRailAction::SelectCamera(idx));
         }
@@ -371,12 +383,6 @@ fn ui_cameras_tab(
             |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&cut.label)
-                            .monospace()
-                            .size(10.5)
-                            .color(palette.ink),
-                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{:.0}s–{:.0}s", cut.start_secs, cut.end_secs))
@@ -384,6 +390,17 @@ fn ui_cameras_tab(
                                 .size(10.0)
                                 .color(palette.ink_muted),
                         );
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&cut.label)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(palette.ink),
+                                )
+                                .truncate(),
+                            );
+                        });
                     });
                 });
             },
@@ -572,7 +589,7 @@ fn ui_looks_tab(
         let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
         if ui.is_rect_visible(rect) {
-            let p = ui.painter();
+            let p = ui.painter().with_clip_rect(rect);
             let border = if selected {
                 palette.focus
             } else if resp.hovered() {

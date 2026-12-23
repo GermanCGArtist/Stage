@@ -91,6 +91,29 @@ pub fn normalize_output_path(raw_path: &str, codec: VideoCodec) -> String {
     trimmed.to_string()
 }
 
+/// Selects the optimal raw pixel format produced by the GPU colorspace compute shader.
+/// Hardware NVENC / VideoToolbox HDR exports emit `P010Le` directly to avoid an FFmpeg CPU swscale repack.
+pub fn select_input_pixel_format(
+    codec: VideoCodec,
+    hdr_mode: HdrMode,
+    backend: ResolvedBackend,
+) -> PixelOutputFormat {
+    match (codec, hdr_mode, backend) {
+        // Both ProRes tiers are 10-bit+ with more colour resolution than 4:2:0.
+        (VideoCodec::ProRes422 | VideoCodec::ProRes4444, _, _) => PixelOutputFormat::Rgba64Le,
+        // NVENC & VideoToolbox consume P010LE natively for HDR10/HLG — skip CPU swscale repack.
+        (
+            _,
+            HdrMode::Hdr10Pq | HdrMode::Hlg,
+            ResolvedBackend::Nvenc | ResolvedBackend::VideoToolbox,
+        ) => PixelOutputFormat::P010Le,
+        // Software x265/SVT-AV1/aom consume planar yuv420p10le natively.
+        (_, HdrMode::Hdr10Pq | HdrMode::Hlg, _) => PixelOutputFormat::Yuv420P10Le,
+        // GPU outputs NV12 directly (1.5 B/px vs 4 B/px RGBA) and skips FFmpeg CPU swscale.
+        (_, HdrMode::SdrRec709, _) => PixelOutputFormat::Nv12,
+    }
+}
+
 /// Builds the complete FFmpeg invocation for NVENC, VideoToolbox, or software fallback
 /// with full SDR Rec.709 / HDR10 PQ (ST.2084) / HLG (Rec.2100) color metadata and ProRes `.mov` enforcement.
 pub fn build_ffmpeg_command(
@@ -100,13 +123,7 @@ pub fn build_ffmpeg_command(
     let s = &cfg.settings;
     let selected = select_encoder(s.codec, s.backend, s.hdr_mode, report)?;
 
-    let input_pixel_format = match (s.codec, s.hdr_mode) {
-        // Both are 10-bit with more colour resolution than 4:2:0.
-        (VideoCodec::ProRes422 | VideoCodec::ProRes4444, _) => PixelOutputFormat::Rgba64Le,
-        (_, HdrMode::Hdr10Pq | HdrMode::Hlg) => PixelOutputFormat::Yuv420P10Le,
-        // GPU outputs NV12 directly (1.5 B/px vs 4 B/px RGBA) and skips FFmpeg CPU swscale.
-        (_, HdrMode::SdrRec709) => PixelOutputFormat::Nv12,
-    };
+    let input_pixel_format = select_input_pixel_format(s.codec, s.hdr_mode, selected.backend);
 
     let (raw_w, raw_h) = s.dimensions();
     let (width, height) = align_dimensions(raw_w, raw_h, input_pixel_format);
@@ -135,7 +152,7 @@ pub fn build_ffmpeg_command(
     ];
     if !matches!(
         input_pixel_format,
-        PixelOutputFormat::Yuv420P10Le | PixelOutputFormat::Nv12
+        PixelOutputFormat::Yuv420P10Le | PixelOutputFormat::P010Le | PixelOutputFormat::Nv12
     ) {
         // FFmpeg converts RGB with the BT.601 matrix unless told otherwise, whatever the tags say.
         let matrix = if s.hdr_mode == HdrMode::SdrRec709 {
@@ -634,13 +651,125 @@ impl FfmpegSession {
     }
 }
 
+struct WriterFrame {
+    bytes: Vec<u8>,
+    frame_idx: u64,
+    want_preview: bool,
+}
+
+struct AsyncFfmpegWriter {
+    tx: Option<crossbeam_channel::Sender<WriterFrame>>,
+    recycle_rx: crossbeam_channel::Receiver<Vec<u8>>,
+    handle: Option<JoinHandle<Result<()>>>,
+}
+
+impl AsyncFfmpegWriter {
+    fn spawn(
+        mut session: FfmpegSession,
+        width: u32,
+        height: u32,
+        fmt: PixelOutputFormat,
+        total_frames: u64,
+        encoder_name: String,
+        backend: ResolvedBackend,
+        started_at: Instant,
+        progress_tx: Option<Sender<ExportProgress>>,
+    ) -> Self {
+        let frame_bytes = fmt.frame_byte_len(width, height);
+        let (tx, rx) = crossbeam_channel::bounded::<WriterFrame>(2);
+        let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<Vec<u8>>(3);
+        // Pre-allocate 2 reusable frame buffers to eliminate per-frame allocations.
+        for _ in 0..2 {
+            let _ = recycle_tx.try_send(Vec::with_capacity(frame_bytes));
+        }
+
+        let handle = thread::Builder::new()
+            .name("stage-ffmpeg-writer".into())
+            .spawn(move || {
+                let mut write_err: Option<anyhow::Error> = None;
+                while let Ok(frame) = rx.recv() {
+                    if write_err.is_none()
+                        && let Err(e) = session.write_frame(&frame.bytes)
+                    {
+                        write_err = Some(e);
+                    }
+                    let preview = if frame.want_preview && progress_tx.is_some() {
+                        Some(build_preview_thumbnail(&frame.bytes, width, height, fmt))
+                    } else {
+                        None
+                    };
+                    let _ = recycle_tx.try_send(frame.bytes);
+                    if let Some(ref ptx) = progress_tx {
+                        let elapsed = started_at.elapsed().as_secs_f32().max(0.001);
+                        let fps = frame.frame_idx as f32 / elapsed;
+                        let rem = total_frames.saturating_sub(frame.frame_idx);
+                        let eta_secs = if fps > 0.05 { rem as f32 / fps } else { 0.0 };
+                        let _ = ptx.try_send(ExportProgress {
+                            frame: frame.frame_idx,
+                            total_frames,
+                            fps,
+                            eta_secs,
+                            encoder_name: encoder_name.clone(),
+                            backend,
+                            status: ExportStatus::Encoding,
+                            preview_rgba: preview,
+                        });
+                    }
+                }
+                if let Some(e) = write_err {
+                    session.abort();
+                    return Err(e);
+                }
+                session.finish()
+            })
+            .expect("failed to spawn stage-ffmpeg-writer thread");
+
+        Self {
+            tx: Some(tx),
+            recycle_rx,
+            handle: Some(handle),
+        }
+    }
+
+    fn take_buffer(&self, expected_len: usize) -> Vec<u8> {
+        self.recycle_rx
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(expected_len))
+    }
+
+    fn send(&self, frame: WriterFrame) -> Result<()> {
+        let Some(tx) = &self.tx else {
+            bail!("FFmpeg writer thread already closed");
+        };
+        tx.send(frame)
+            .map_err(|_| anyhow::anyhow!("FFmpeg writer thread exited unexpectedly"))
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            return h
+                .join()
+                .map_err(|_| anyhow::anyhow!("FFmpeg writer thread panicked"))?;
+        }
+        Ok(())
+    }
+
+    fn abort(mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// High-level pipelined GPU-to-FFmpeg exporter combining `GpuReadbackRing` (double-buffered),
-/// `FfmpegSession`, live `crossbeam_channel` progress updates with `320x180` preview thumbnails,
-/// and `AtomicBool` cancellation.
+/// dedicated bounded `AsyncFfmpegWriter` thread (stdin writes + preview thumbnails),
+/// live `crossbeam_channel` progress updates, and `AtomicBool` cancellation.
 pub struct VideoExporter {
     spec: FfmpegCommandSpec,
     ring: GpuReadbackRing,
-    session: Option<FfmpegSession>,
+    writer: Option<AsyncFfmpegWriter>,
     conv_params: ConversionParams,
     total_frames: u64,
     frames_written: u64,
@@ -662,6 +791,19 @@ impl VideoExporter {
         let spec = build_ffmpeg_command(cfg, report)?;
         let ring = GpuReadbackRing::new(device, spec.width, spec.height, spec.input_pixel_format)?;
         let session = FfmpegSession::spawn(&spec)?;
+        let started_at = Instant::now();
+        let total_frames = cfg.total_frames.max(1);
+        let writer = AsyncFfmpegWriter::spawn(
+            session,
+            spec.width,
+            spec.height,
+            spec.input_pixel_format,
+            total_frames,
+            spec.selected_encoder.ffmpeg_encoder.clone(),
+            spec.selected_encoder.backend,
+            started_at,
+            progress_tx.clone(),
+        );
 
         let exporter = Self {
             conv_params: ConversionParams {
@@ -674,11 +816,11 @@ impl VideoExporter {
             },
             spec,
             ring,
-            session: Some(session),
-            total_frames: cfg.total_frames.max(1),
+            writer: Some(writer),
+            total_frames,
             frames_written: 0,
             pending_slot: None,
-            started_at: Instant::now(),
+            started_at,
             last_preview_at: None,
             progress_tx,
             cancel,
@@ -732,7 +874,7 @@ impl VideoExporter {
     }
 
     /// Submits one rendered linear `Rgba16Float` HDR texture to the double-buffered GPU compute
-    /// conversion + staging ring and pipes the previous completed frame to FFmpeg.
+    /// conversion + staging ring and hands the previous completed frame to the bounded writer thread.
     pub fn submit_hdr_frame(
         &mut self,
         device: &wgpu::Device,
@@ -740,8 +882,8 @@ impl VideoExporter {
         hdr_texture: &wgpu::Texture,
     ) -> Result<()> {
         if self.is_cancelled() {
-            if let Some(sess) = self.session.take() {
-                sess.abort();
+            if let Some(writer) = self.writer.take() {
+                writer.abort();
             }
             self.emit_progress(ExportStatus::Cancelled, None);
             bail!("Export cancelled by user");
@@ -753,26 +895,24 @@ impl VideoExporter {
 
         if let Some(prev_slot) = self.pending_slot.replace(new_slot) {
             let want_preview = self.should_emit_preview();
-            let session = &mut self.session;
-            let width = self.spec.width;
-            let height = self.spec.height;
-            let fmt = self.spec.input_pixel_format;
-            let mut preview = None;
-            let mut write_res = Ok(());
-            self.ring.read_slot_with(device, prev_slot, |view| {
-                if let Some(sess) = session.as_mut() {
-                    write_res = sess.write_frame(view);
-                }
-                if want_preview {
-                    preview = Some(build_preview_thumbnail(view, width, height, fmt));
-                }
-            })?;
-            write_res?;
+            let frame_bytes = self.ring.frame_bytes();
+            let mut buf = self
+                .writer
+                .as_ref()
+                .map(|w| w.take_buffer(frame_bytes))
+                .unwrap_or_else(|| Vec::with_capacity(frame_bytes));
+            self.ring.read_slot_into(device, prev_slot, &mut buf)?;
             self.frames_written += 1;
-            if preview.is_some() {
+            if want_preview {
                 self.last_preview_at = Some(Instant::now());
             }
-            self.emit_progress(ExportStatus::Encoding, preview);
+            if let Some(writer) = self.writer.as_ref() {
+                writer.send(WriterFrame {
+                    bytes: buf,
+                    frame_idx: self.frames_written,
+                    want_preview,
+                })?;
+            }
         }
 
         Ok(())
@@ -781,36 +921,34 @@ impl VideoExporter {
     /// Drains the last in-flight GPU frame, flushes FFmpeg, and finalizes the output file.
     pub fn finish(mut self, device: &wgpu::Device) -> Result<()> {
         if self.is_cancelled() {
-            if let Some(sess) = self.session.take() {
-                sess.abort();
+            if let Some(writer) = self.writer.take() {
+                writer.abort();
             }
             self.emit_progress(ExportStatus::Cancelled, None);
             bail!("Export cancelled by user");
         }
 
-        let mut last_preview = None;
         if let Some(last_slot) = self.pending_slot.take() {
-            let session = &mut self.session;
-            let width = self.spec.width;
-            let height = self.spec.height;
-            let fmt = self.spec.input_pixel_format;
-            let want_preview = self.progress_tx.is_some();
-            let mut write_res = Ok(());
-            self.ring.read_slot_with(device, last_slot, |view| {
-                if let Some(sess) = session.as_mut() {
-                    write_res = sess.write_frame(view);
-                }
-                if want_preview {
-                    last_preview = Some(build_preview_thumbnail(view, width, height, fmt));
-                }
-            })?;
-            write_res?;
+            let frame_bytes = self.ring.frame_bytes();
+            let mut buf = self
+                .writer
+                .as_ref()
+                .map(|w| w.take_buffer(frame_bytes))
+                .unwrap_or_else(|| Vec::with_capacity(frame_bytes));
+            self.ring.read_slot_into(device, last_slot, &mut buf)?;
             self.frames_written += 1;
+            if let Some(writer) = self.writer.as_ref() {
+                writer.send(WriterFrame {
+                    bytes: buf,
+                    frame_idx: self.frames_written,
+                    want_preview: self.progress_tx.is_some(),
+                })?;
+            }
         }
 
-        self.emit_progress(ExportStatus::Finalizing, last_preview);
-        if let Some(sess) = self.session.take()
-            && let Err(err) = sess.finish()
+        self.emit_progress(ExportStatus::Finalizing, None);
+        if let Some(writer) = self.writer.take()
+            && let Err(err) = writer.finish()
         {
             self.emit_progress(ExportStatus::Failed(err.to_string()), None);
             return Err(err);

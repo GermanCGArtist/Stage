@@ -17,6 +17,7 @@ egui-wgpu.workspace = true
 glam.workspace = true
 hashbrown.workspace = true
 parking_lot.workspace = true
+rayon.workspace = true
 stage-types = { path = "../stage-types" }
 thiserror.workspace = true
 tracing.workspace = true
