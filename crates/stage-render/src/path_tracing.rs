@@ -22,6 +22,8 @@ pub struct PathTracerConfig {
     pub reset_history: bool,
     /// Monotonic frame index used to seed deterministic RNG.
     pub frame_index: u32,
+    /// Accumulate raw linear beauty samples into GPU FP32 `d_accum` buffer.
+    pub accumulate: bool,
 }
 
 impl Default for PathTracerConfig {
@@ -34,6 +36,7 @@ impl Default for PathTracerConfig {
             upscale_2x: false,
             reset_history: false,
             frame_index: 0,
+            accumulate: false,
         }
     }
 }
@@ -90,6 +93,8 @@ pub trait PathTracerBackend: Send {
     fn upsert_chunk(&mut self, upload: &ChunkMeshUpload) -> Result<()>;
 
     fn remove_chunk(&mut self, cx: i32, cz: i32);
+
+    fn clear_chunks(&mut self);
 
     /// Renders a frame into `out_rgba16f` (`out_width * out_height * 4` IEEE 754 f16 bits).
     fn render_frame(

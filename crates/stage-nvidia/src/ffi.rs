@@ -221,6 +221,8 @@ unsafe extern "C" {
 
     pub fn nv_pt_remove_chunk(ctx: *mut StageNvPtContext, cx: i32, cz: i32);
 
+    pub fn nv_pt_clear_chunks(ctx: *mut StageNvPtContext);
+
     pub fn nv_pt_build_ias(
         ctx: *mut StageNvPtContext,
         err_buf: *mut u8,
@@ -277,6 +279,7 @@ pub struct StageNvPtConfig {
     pub upscale_2x: u32,
     pub reset_history: u32,
     pub frame_index: u32,
+    pub accumulate: u32,
 }
 
 #[repr(C)]

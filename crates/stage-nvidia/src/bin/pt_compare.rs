@@ -278,6 +278,7 @@ fn main() -> Result<()> {
                     upscale_2x,
                     reset_history: true,
                     frame_index: 0,
+                    accumulate: false,
                 };
                 // Warmup + history reset for clean timing
                 let warm = make_frame(0, frames, &look);

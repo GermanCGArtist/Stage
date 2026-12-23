@@ -17,6 +17,14 @@
 
 #include "path_tracer.h"
 
+extern "C" cudaError_t launch_accum_blend(
+    const float4* src_beauty,
+    float4* accum,
+    uint32_t prev_samples,
+    uint32_t added_samples,
+    uint32_t pixel_count,
+    cudaStream_t stream);
+
 extern "C" cudaError_t launch_float4_to_half4(
     const float4* src,
     uint16_t* dst_rgba16f,
@@ -143,6 +151,8 @@ struct StageNvPtContext {
     uint32_t out_w = 0;
     uint32_t out_h = 0;
     CUdeviceptr d_beauty = 0;
+    CUdeviceptr d_accum = 0;
+    uint32_t accum_samples = 0;
     CUdeviceptr d_albedo = 0;
     CUdeviceptr d_normal = 0;
     CUdeviceptr d_flow = 0;
@@ -186,6 +196,8 @@ struct StageNvPtContext {
 
     void free_targets() {
         if (d_beauty) { cudaFree((void*)d_beauty); d_beauty = 0; }
+        if (d_accum)  { cudaFree((void*)d_accum);  d_accum = 0; }
+        accum_samples = 0;
         if (d_albedo) { cudaFree((void*)d_albedo); d_albedo = 0; }
         if (d_normal) { cudaFree((void*)d_normal); d_normal = 0; }
         if (d_flow)   { cudaFree((void*)d_flow);   d_flow = 0; }
@@ -235,15 +247,22 @@ static int32_t build_layer_gas(
     input.triangleArray.numSbtRecords = 1;
 
     OptixAccelBuildOptions opts{};
-    opts.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+    opts.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
     opts.operation = OPTIX_BUILD_OPERATION_BUILD;
 
     OptixAccelBufferSizes sizes{};
     CHECK_OPTIX(optixAccelComputeMemoryUsage(ctx->optix_ctx, &opts, &input, 1, &sizes));
 
     CUdeviceptr d_tmp = 0;
+    CUdeviceptr d_uncompacted = 0;
+    CUdeviceptr d_compacted_size = 0;
     CHECK_CUDA(cudaMalloc((void**)&d_tmp, sizes.tempSizeInBytes));
-    CHECK_CUDA(cudaMalloc((void**)&out.d_gas, sizes.outputSizeInBytes));
+    CHECK_CUDA(cudaMalloc((void**)&d_uncompacted, sizes.outputSizeInBytes));
+    CHECK_CUDA(cudaMalloc((void**)&d_compacted_size, sizeof(uint64_t)));
+
+    OptixAccelEmitDesc emit{};
+    emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
+    emit.result = d_compacted_size;
 
     OptixResult res = optixAccelBuild(
         ctx->optix_ctx,
@@ -253,16 +272,50 @@ static int32_t build_layer_gas(
         1,
         d_tmp,
         sizes.tempSizeInBytes,
-        out.d_gas,
+        d_uncompacted,
         sizes.outputSizeInBytes,
         &out.handle,
-        nullptr,
-        0);
+        &emit,
+        1);
     cudaFree((void*)d_tmp);
     if (res != OPTIX_SUCCESS) {
+        cudaFree((void*)d_uncompacted);
+        cudaFree((void*)d_compacted_size);
         out.free_all();
         write_err(err_buf, err_cap, std::string("optixAccelBuild(GAS): ") + optixGetErrorString(res));
         return -1;
+    }
+
+    uint64_t compacted_size = 0;
+    cudaError_t cpy_err = cudaMemcpyAsync(&compacted_size, (void*)d_compacted_size, sizeof(uint64_t), cudaMemcpyDeviceToHost, ctx->stream);
+    cudaStreamSynchronize(ctx->stream);
+    cudaFree((void*)d_compacted_size);
+
+    if (cpy_err == cudaSuccess && compacted_size > 0 && compacted_size < sizes.outputSizeInBytes) {
+        CUdeviceptr d_compacted = 0;
+        if (cudaMalloc((void**)&d_compacted, compacted_size) == cudaSuccess) {
+            OptixTraversableHandle compacted_handle = 0;
+            OptixResult cres = optixAccelCompact(
+                ctx->optix_ctx,
+                ctx->stream,
+                out.handle,
+                d_compacted,
+                compacted_size,
+                &compacted_handle);
+            if (cres == OPTIX_SUCCESS) {
+                cudaStreamSynchronize(ctx->stream);
+                cudaFree((void*)d_uncompacted);
+                out.d_gas = d_compacted;
+                out.handle = compacted_handle;
+            } else {
+                cudaFree((void*)d_compacted);
+                out.d_gas = d_uncompacted;
+            }
+        } else {
+            out.d_gas = d_uncompacted;
+        }
+    } else {
+        out.d_gas = d_uncompacted;
     }
     out.vertex_count = vcount;
     out.index_count = icount;
@@ -285,6 +338,8 @@ static int32_t ensure_targets_and_denoiser(
         const size_t rpix = (size_t)rw * rh;
         const size_t opix = (size_t)ow * oh;
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_beauty, rpix * sizeof(float4)));
+        CHECK_CUDA(cudaMalloc((void**)&ctx->d_accum,  rpix * sizeof(float4)));
+        ctx->accum_samples = 0;
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_albedo, rpix * sizeof(float4)));
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_normal, rpix * sizeof(float4)));
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_flow,   rpix * sizeof(float2)));
@@ -673,7 +728,23 @@ extern "C" void nv_pt_remove_chunk(StageNvPtContext* ctx, int32_t cx, int32_t cz
         ctx->chunks.erase(it);
         ctx->ias_dirty = true;
         ctx->emissives_dirty = true;
+        ctx->accum_samples = 0;
     }
+}
+
+extern "C" void nv_pt_clear_chunks(StageNvPtContext* ctx) {
+    if (!ctx) return;
+    if (ctx->stream) cudaStreamSynchronize(ctx->stream);
+    for (auto& kv : ctx->chunks) kv.second.free_all();
+    ctx->chunks.clear();
+    if (ctx->d_ias) { cudaFree((void*)ctx->d_ias); ctx->d_ias = 0; }
+    ctx->ias_handle = 0;
+    ctx->ias_dirty = false;
+    if (ctx->d_emissives) { cudaFree((void*)ctx->d_emissives); ctx->d_emissives = 0; }
+    ctx->emissive_count = 0;
+    ctx->emissives_dirty = false;
+    ctx->has_prev_frame = false;
+    ctx->accum_samples = 0;
 }
 
 extern "C" int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t err_cap) {
@@ -863,10 +934,30 @@ extern "C" int32_t nv_pt_render(
         1));
     CHECK_CUDA(cudaEventRecord(ctx->ev_after_trace, ctx->stream));
 
-    const float4* final_hdr = reinterpret_cast<const float4*>(ctx->d_beauty);
+    if (cfg->reset_history) {
+        ctx->accum_samples = 0;
+    }
+
+    const uint32_t render_pixels = ctx->render_w * ctx->render_h;
+    CUdeviceptr d_beauty_or_accum = ctx->d_beauty;
+    if (cfg->accumulate && ctx->d_accum) {
+        CHECK_CUDA(launch_accum_blend(
+            reinterpret_cast<const float4*>(ctx->d_beauty),
+            reinterpret_cast<float4*>(ctx->d_accum),
+            ctx->accum_samples,
+            lp.spp,
+            render_pixels,
+            ctx->stream));
+        ctx->accum_samples += lp.spp;
+        d_beauty_or_accum = ctx->d_accum;
+    } else {
+        ctx->accum_samples = 0;
+    }
+
+    const float4* final_hdr = reinterpret_cast<const float4*>(d_beauty_or_accum);
     if (cfg->denoise && ctx->denoiser) {
         OptixImage2D in_beauty{};
-        in_beauty.data = ctx->d_beauty;
+        in_beauty.data = d_beauty_or_accum;
         in_beauty.width = ctx->render_w;
         in_beauty.height = ctx->render_h;
         in_beauty.rowStrideInBytes = ctx->render_w * sizeof(float4);

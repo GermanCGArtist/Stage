@@ -17,6 +17,8 @@ pub(crate) struct SavedTerrain {
     search: Option<Search>,
     pending: Option<Receiver<SavedChunk>>,
     dirty: bool,
+    last_error: Option<String>,
+    failed_chunks: usize,
 }
 
 impl SavedTerrain {
@@ -27,6 +29,8 @@ impl SavedTerrain {
             search: None,
             pending: None,
             dirty: true,
+            last_error: None,
+            failed_chunks: 0,
         }
     }
 
@@ -38,6 +42,12 @@ impl SavedTerrain {
     }
     pub fn spawn(&self) -> Vec3 {
         self.world.spawn
+    }
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+    pub fn failed_chunks(&self) -> usize {
+        self.failed_chunks
     }
 
     pub fn poll(&mut self, store: &mut WorldStore, center: ChunkKey, radius: u32) -> bool {
@@ -122,6 +132,8 @@ impl SavedTerrain {
         if !self.dirty && self.search == Some((center, radius)) {
             return false;
         }
+        self.last_error = None;
+        self.failed_chunks = 0;
         store.trim_saved(center, radius);
         let mut files = RegionFiles::default();
         let mut loaded = 0;
@@ -139,11 +151,22 @@ impl SavedTerrain {
                 continue;
             }
             attempts -= 1;
-            if let Ok(chunk) = read(&self.world, &self.states, &mut files, location) {
-                if !store.insert_saved(chunk, center) {
-                    break;
+            match read(&self.world, &self.states, &mut files, location) {
+                Ok(chunk) => {
+                    if !store.insert_saved(chunk, center) {
+                        break;
+                    }
+                    loaded += 1;
                 }
-                loaded += 1;
+                Err(err) => {
+                    self.failed_chunks += 1;
+                    if self.last_error.is_none() {
+                        self.last_error = Some(format!(
+                            "chunk ({}, {}): {err:#}",
+                            location.key.0, location.key.1
+                        ));
+                    }
+                }
             }
         }
         if limit == usize::MAX {

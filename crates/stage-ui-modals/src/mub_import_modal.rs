@@ -30,6 +30,7 @@ pub enum MubImportAction {
     ImportSession(MubSessionSummary),
     BrowseZipFile,
     BrowseSessionDir,
+    BrowseWorldDir,
 }
 
 pub fn show_mub_import_modal(
@@ -141,6 +142,16 @@ pub fn show_mub_import_modal(
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::term_button_compact(
+                            ui,
+                            palette,
+                            "OPEN WORLD FOLDER...",
+                            ButtonTone::Secondary,
+                        )
+                        .clicked()
+                        {
+                            action = Some(MubImportAction::BrowseWorldDir);
+                        }
                         if theme::term_button_compact(
                             ui,
                             palette,

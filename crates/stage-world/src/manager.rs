@@ -259,6 +259,16 @@ impl WorldMeshManager {
         self.saved_terrain.as_ref().map(SavedTerrain::spawn)
     }
 
+    pub fn saved_last_error(&self) -> Option<&str> {
+        self.saved_terrain.as_ref().and_then(SavedTerrain::last_error)
+    }
+
+    pub fn saved_failed_chunks(&self) -> usize {
+        self.saved_terrain
+            .as_ref()
+            .map_or(0, SavedTerrain::failed_chunks)
+    }
+
     pub fn load_saved_world_sync(
         &mut self,
         camera: Vec3,

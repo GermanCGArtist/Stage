@@ -410,6 +410,10 @@ impl StageApp {
     }
 
     fn open_session_dir(&mut self, dir: &Path) {
+        if looks_like_world_dir(dir) {
+            self.open_world_folder(dir.to_path_buf(), false);
+            return;
+        }
         let mut zips: Vec<PathBuf> = std::fs::read_dir(dir)
             .ok()
             .into_iter()
@@ -1501,6 +1505,10 @@ impl eframe::App for StageApp {
                         self.open_session_dir(&dir);
                     }
                 }
+                MubImportAction::BrowseWorldDir => {
+                    self.show_mub_modal = false;
+                    self.browse_world_folder(false);
+                }
             }
         }
 
@@ -1618,4 +1626,66 @@ fn main() -> eframe::Result<()> {
         tracing::error!(%error, "Stage could not open the studio");
     }
     result
+}
+
+fn dir_has_mca(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.file_name().to_str().is_some_and(|n| {
+                n.starts_with("r.") && n.ends_with(".mca")
+            })
+        })
+}
+
+fn looks_like_world_dir_direct(dir: &Path) -> bool {
+    dir.join("level.dat").is_file()
+        || dir.join("region").is_dir()
+        || dir
+            .join("dimensions")
+            .join("minecraft")
+            .join("overworld")
+            .join("region")
+            .is_dir()
+        || dir.join("DIM-1").join("region").is_dir()
+        || dir.join("DIM1").join("region").is_dir()
+        || dir_has_mca(dir)
+}
+
+fn looks_like_world_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if looks_like_world_dir_direct(dir) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let children: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+        })
+        .collect();
+    if children.iter().any(|c| looks_like_world_dir_direct(c)) {
+        return true;
+    }
+    children.iter().any(|c| {
+        std::fs::read_dir(c)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .any(|sub| sub.is_dir() && looks_like_world_dir_direct(&sub))
+    })
 }

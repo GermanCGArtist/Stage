@@ -42,15 +42,54 @@ pub fn default_version_search_roots() -> Vec<(String, PathBuf)> {
             ));
         }
         if let Ok(app_data) = std::env::var("APPDATA") {
+            let app_data = PathBuf::from(&app_data);
             roots.push((
                 "Official Minecraft".to_string(),
-                PathBuf::from(&app_data).join(".minecraft").join("versions"),
+                app_data.join(".minecraft").join("versions"),
             ));
             roots.push((
                 "Modrinth".to_string(),
-                PathBuf::from(&app_data)
+                app_data
                     .join("ModrinthApp")
                     .join("meta")
+                    .join("versions"),
+            ));
+            roots.push((
+                "PrismLauncher".to_string(),
+                app_data
+                    .join("PrismLauncher")
+                    .join("libraries")
+                    .join("com")
+                    .join("mojang")
+                    .join("minecraft"),
+            ));
+            roots.push((
+                "MultiMC".to_string(),
+                app_data
+                    .join("MultiMC")
+                    .join("libraries")
+                    .join("com")
+                    .join("mojang")
+                    .join("minecraft"),
+            ));
+            roots.push((
+                "ATLauncher".to_string(),
+                app_data
+                    .join("ATLauncher")
+                    .join("libraries")
+                    .join("com")
+                    .join("mojang")
+                    .join("minecraft"),
+            ));
+        }
+        if let Ok(user_profile) = std::env::var("USERPROFILE") {
+            let user_profile = PathBuf::from(&user_profile);
+            roots.push((
+                "CurseForge".to_string(),
+                user_profile
+                    .join("curseforge")
+                    .join("minecraft")
+                    .join("Install")
                     .join("versions"),
             ));
         }
@@ -59,7 +98,8 @@ pub fn default_version_search_roots() -> Vec<(String, PathBuf)> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            let app_support = PathBuf::from(&home)
+            let home = PathBuf::from(&home);
+            let app_support = home
                 .join("Library")
                 .join("Application Support");
             roots.push((
@@ -79,6 +119,40 @@ pub fn default_version_search_roots() -> Vec<(String, PathBuf)> {
                 app_support
                     .join("ModrinthApp")
                     .join("meta")
+                    .join("versions"),
+            ));
+            roots.push((
+                "PrismLauncher".to_string(),
+                app_support
+                    .join("PrismLauncher")
+                    .join("libraries")
+                    .join("com")
+                    .join("mojang")
+                    .join("minecraft"),
+            ));
+            roots.push((
+                "MultiMC".to_string(),
+                app_support
+                    .join("MultiMC")
+                    .join("libraries")
+                    .join("com")
+                    .join("mojang")
+                    .join("minecraft"),
+            ));
+            roots.push((
+                "ATLauncher".to_string(),
+                app_support
+                    .join("ATLauncher")
+                    .join("libraries")
+                    .join("com")
+                    .join("mojang")
+                    .join("minecraft"),
+            ));
+            roots.push((
+                "CurseForge".to_string(),
+                home.join("curseforge")
+                    .join("minecraft")
+                    .join("Install")
                     .join("versions"),
             ));
         }
@@ -107,6 +181,55 @@ pub fn default_version_search_roots() -> Vec<(String, PathBuf)> {
                     .join("share")
                     .join("ModrinthApp")
                     .join("meta")
+                    .join("versions"),
+            ));
+            roots.push((
+                "PrismLauncher".to_string(),
+                home.join(".local")
+                    .join("share")
+                    .join("PrismLauncher")
+                    .join("libraries")
+                    .join("com")
+                    .join("mojang")
+                    .join("minecraft"),
+            ));
+            roots.push((
+                "PrismLauncher (Flatpak)".to_string(),
+                home.join(".var")
+                    .join("app")
+                    .join("org.prismlauncher.PrismLauncher")
+                    .join("data")
+                    .join("PrismLauncher")
+                    .join("libraries")
+                    .join("com")
+                    .join("mojang")
+                    .join("minecraft"),
+            ));
+            roots.push((
+                "MultiMC".to_string(),
+                home.join(".local")
+                    .join("share")
+                    .join("multimc")
+                    .join("libraries")
+                    .join("com")
+                    .join("mojang")
+                    .join("minecraft"),
+            ));
+            roots.push((
+                "ATLauncher".to_string(),
+                home.join(".local")
+                    .join("share")
+                    .join("ATLauncher")
+                    .join("libraries")
+                    .join("com")
+                    .join("mojang")
+                    .join("minecraft"),
+            ));
+            roots.push((
+                "CurseForge".to_string(),
+                home.join("curseforge")
+                    .join("minecraft")
+                    .join("Install")
                     .join("versions"),
             ));
         }

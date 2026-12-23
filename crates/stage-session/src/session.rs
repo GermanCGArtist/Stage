@@ -413,7 +413,7 @@ impl SessionEngine {
             );
         }
         if let Some(w) = &self.world
-            && let Some(c) = w.saved_spawn().or_else(|| w.store().world_center())
+            && let Some(c) = w.store().world_center().or_else(|| w.saved_spawn())
         {
             return c;
         }
@@ -526,16 +526,37 @@ impl SessionEngine {
         if !has_replay {
             let saved_world = if let Some(saved) = saved {
                 let version = saved.version.clone();
-                let anchor = saved.spawn;
+                let mut anchor = saved.spawn;
                 let extra_packs = enabled_extra_pack_paths(project);
                 let (_, visuals) = self.ensure_assets_loaded(&version, &extra_packs, false)?;
                 let mut world = WorldMeshManager::new(visuals, project.world.clone());
                 world.attach_saved_world(saved, &version);
                 project.mc_version = version;
+                world.load_saved_world_sync(anchor, 12, || false);
+                if world.store().chunk_count() == 0 {
+                    if let Some(err) = world.saved_last_error() {
+                        anyhow::bail!(
+                            "Loaded 0 chunks from Minecraft world ({} unreadable; first error: {err})",
+                            world.saved_failed_chunks()
+                        );
+                    }
+                    anyhow::bail!(
+                        "Loaded 0 chunks from Minecraft world near ({:.0}, {:.0}, {:.0})",
+                        anchor.x,
+                        anchor.y,
+                        anchor.z
+                    );
+                }
+                if let Some((bmin, bmax)) = world.store().world_bounds() {
+                    anchor = Vec3::new(
+                        (bmin[0] + bmax[0]) as f32 * 0.5,
+                        bmin[1] as f32 * 0.25 + bmax[1] as f32 * 0.75,
+                        (bmin[2] + bmax[2]) as f32 * 0.5,
+                    );
+                }
                 if initialize_cameras {
                     recenter_cameras_around(project, anchor);
                 }
-                world.load_saved_world_sync(anchor, 12, || false);
                 Some((world, anchor))
             } else {
                 None
@@ -1052,12 +1073,24 @@ pub(crate) fn mc_ticks_to_hours(time_of_day_ticks: i64) -> f32 {
 fn recenter_cameras_around(project: &mut StageProject, anchor: Vec3) {
     let target = anchor + Vec3::new(0.0, 12.0, 0.0);
     let dur = project.timeline.target_duration_secs;
-    if let Some(track) = project.camera_tracks.first_mut() {
-        let offsets = [
+    let track_offsets: &[&[Vec3]] = &[
+        &[
             Vec3::new(-44.0, 38.0, 52.0),
             Vec3::new(6.0, 48.0, 62.0),
             Vec3::new(54.0, 42.0, 38.0),
-        ];
+        ],
+        &[
+            Vec3::new(-28.0, 18.0, 34.0),
+            Vec3::new(24.0, 22.0, 30.0),
+        ],
+        &[
+            Vec3::new(18.0, 14.0, -22.0),
+            Vec3::new(-14.0, 16.0, -18.0),
+        ],
+    ];
+    for (track_idx, track) in project.camera_tracks.iter_mut().enumerate() {
+        let offsets = track_offsets[track_idx.min(track_offsets.len() - 1)];
+        let denom = (offsets.len().saturating_sub(1)).max(1) as f64;
         track.keyframes.clear();
         for (i, off) in offsets.iter().enumerate() {
             let pos = anchor + *off;
@@ -1065,14 +1098,14 @@ fn recenter_cameras_around(project: &mut StageProject, anchor: Vec3) {
             let yaw_deg = dir.x.atan2(-dir.z).to_degrees();
             let pitch_deg = dir.y.clamp(-0.99, 0.99).asin().to_degrees();
             track.keyframes.push(stage_types::CameraKeyframe {
-                id: format!("kf_{}", 101 + i),
-                time_secs: dur * (i as f64 / 2.0),
+                id: format!("kf_{}", 101 + track_idx * 10 + i),
+                time_secs: dur * (i as f64 / denom),
                 position: pos,
                 yaw_deg,
                 pitch_deg,
                 roll_deg: 0.0,
-                fov_deg: 68.0,
-                focal_length_mm: 35.0,
+                fov_deg: if track_idx == 2 { 50.0 } else { 68.0 },
+                focal_length_mm: if track_idx == 2 { 50.0 } else { 35.0 },
                 focus_distance: (target - pos).length(),
                 aperture_fstop: 3.5,
                 easing: stage_types::EasingKind::EaseInOut,

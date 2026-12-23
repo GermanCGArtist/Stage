@@ -314,6 +314,10 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
         unsafe { ffi::nv_pt_remove_chunk(self.ptr, cx, cz) };
     }
 
+    fn clear_chunks(&mut self) {
+        unsafe { ffi::nv_pt_clear_chunks(self.ptr) };
+    }
+
     fn render_frame(
         &mut self,
         out_width: u32,
@@ -350,6 +354,7 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
             upscale_2x: u32::from(config.upscale_2x),
             reset_history: u32::from(config.reset_history),
             frame_index: config.frame_index,
+            accumulate: u32::from(config.accumulate),
         };
         let mut st = ffi::StageNvPtStats::default();
         let mut err = [0u8; 512];

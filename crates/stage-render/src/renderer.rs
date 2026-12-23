@@ -620,11 +620,11 @@ pub struct StageRenderer {
     pt_prev_view_proj: Option<Mat4>,
     pt_frame_index: u32,
     pt_upload_buf: Vec<u16>,
-    pt_accum_buf: Vec<f32>,
     pt_accum_frames: u32,
     pt_accum_samples: u32,
     pt_target_samples: u32,
     pt_accum_key: u64,
+    pt_accum_size: (u32, u32),
     pt_scene_rev: u64,
     scene_depth_bgl: wgpu::BindGroupLayout,
     gizmo_pipeline: wgpu::RenderPipeline,
@@ -1557,11 +1557,11 @@ impl StageRenderer {
             pt_prev_view_proj: None,
             pt_frame_index: 0,
             pt_upload_buf: Vec::new(),
-            pt_accum_buf: Vec::new(),
             pt_accum_frames: 0,
             pt_accum_samples: 0,
             pt_target_samples: 64,
             pt_accum_key: 0,
+            pt_accum_size: (0, 0),
             pt_scene_rev: 0,
             scene_depth_bgl,
             gizmo_pipeline,
@@ -1909,6 +1909,12 @@ impl StageRenderer {
 
     /// Removes only the specified mesh tier (`Full` or `Lod`) at `(cx, cz)`.
     pub fn remove_chunk_kind(&mut self, cx: i32, cz: i32, kind: MeshKind) {
+        if matches!(kind, MeshKind::Full)
+            && let Some(pt) = &mut self.path_tracer
+        {
+            pt.remove_chunk(cx, cz);
+            self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
+        }
         self.arena.remove_chunk_kind(cx, cz, kind);
     }
 
@@ -1917,6 +1923,15 @@ impl StageRenderer {
         if let Some(renderer) = &mut self.ray_renderer {
             renderer.scene = None;
         }
+        if let Some(pt) = &mut self.path_tracer {
+            pt.clear_chunks();
+        }
+        self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
+        self.pt_prev_view_proj = None;
+        self.pt_accum_frames = 0;
+        self.pt_accum_samples = 0;
+        self.pt_accum_key = 0;
+        self.pt_accum_size = (0, 0);
     }
 
     pub fn supports_ray_tracing(&self) -> bool {
@@ -2358,6 +2373,8 @@ impl StageRenderer {
             ] {
                 mix(&mut key, v.to_bits() as u64);
             }
+            mix(&mut key, u64::from(w));
+            mix(&mut key, u64::from(h));
             mix(&mut key, u64::from(frame.look.custom_sun));
             mix(&mut key, u64::from(pt_cfg.denoiser));
             mix(&mut key, u64::from(pt_cfg.upscale_2x));
@@ -2366,75 +2383,60 @@ impl StageRenderer {
             mix(&mut key, u64::from(spp_per_pass));
             mix(&mut key, u64::from(max_samples));
 
-            let moved = key != self.pt_accum_key || self.pt_accum_buf.len() != needed;
+            let moved = key != self.pt_accum_key || self.pt_accum_size != (w, h);
             if moved {
                 self.pt_accum_key = key;
+                self.pt_accum_size = (w, h);
                 self.pt_accum_frames = 0;
                 self.pt_accum_samples = 0;
-                self.pt_accum_buf.resize(needed, 0.0);
             }
 
             let converged = !moved && self.pt_accum_samples >= max_samples;
+            if converged {
+                // Skip GPU trace, D2H readback, and H2D texture re-upload; `_hdr_scene_tex` already holds the converged frame.
+                self.encode_bloom(encoder, frame);
+                self.encode_sdr_tonemap(encoder);
+                return;
+            }
 
             let mut buf = std::mem::take(&mut self.pt_upload_buf);
             buf.resize(needed, 0);
-            let ok = if converged {
-                for (dst, &src) in buf.iter_mut().zip(self.pt_accum_buf.iter()) {
-                    *dst = f32_to_f16_bits(src);
-                }
-                true
+            let progressive = !moved && self.pt_accum_frames >= 1;
+            let can_upscale = pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
+            let use_denoise = if progressive {
+                pt_cfg.denoise_still && pt_cfg.denoiser
             } else {
-                let progressive = !moved && self.pt_accum_frames >= 1;
-                let can_upscale = pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
-                let use_denoise = if progressive {
-                    pt_cfg.denoise_still && pt_cfg.denoiser
-                } else {
-                    pt_cfg.denoiser
-                };
-                let mut cfg = PathTracerConfig {
-                    spp: if progressive { spp_per_pass } else { 1 },
-                    max_bounces,
-                    denoise: use_denoise,
-                    temporal: !progressive && use_denoise,
-                    upscale_2x: !progressive && use_denoise && can_upscale,
-                    reset_history: moved,
-                    frame_index: self.pt_frame_index,
-                };
-                let added_samples = cfg.spp;
-                match self.render_path_traced_rgba16f(w, h, frame, &mut cfg, &mut buf) {
-                    Ok(_) => {
-                        if progressive {
-                            let prev_spp = self.pt_accum_samples.saturating_sub(1);
-                            if prev_spp == 0 {
-                                for (acc, &raw) in self.pt_accum_buf.iter_mut().zip(buf.iter()) {
-                                    *acc = f16_bits_to_f32(raw);
-                                }
-                                self.pt_accum_samples = added_samples;
-                            } else {
-                                let new_total = prev_spp + added_samples;
-                                let w_prev = prev_spp as f32 / new_total as f32;
-                                let w_new = added_samples as f32 / new_total as f32;
-                                for (acc, &raw) in self.pt_accum_buf.iter_mut().zip(buf.iter()) {
-                                    *acc = *acc * w_prev + f16_bits_to_f32(raw) * w_new;
-                                }
-                                self.pt_accum_samples = new_total;
-                            }
-                            for (dst, &src) in buf.iter_mut().zip(self.pt_accum_buf.iter()) {
-                                *dst = f32_to_f16_bits(src);
-                            }
+                pt_cfg.denoiser
+            };
+            let mut cfg = PathTracerConfig {
+                spp: if progressive { spp_per_pass } else { 1 },
+                max_bounces,
+                denoise: use_denoise,
+                temporal: !progressive && use_denoise,
+                upscale_2x: !progressive && use_denoise && can_upscale,
+                reset_history: moved,
+                frame_index: self.pt_frame_index,
+                accumulate: progressive,
+            };
+            let added_samples = cfg.spp;
+            let ok = match self.render_path_traced_rgba16f(w, h, frame, &mut cfg, &mut buf) {
+                Ok(_) => {
+                    if progressive {
+                        let prev_spp = self.pt_accum_samples.saturating_sub(1);
+                        self.pt_accum_samples = if self.pt_accum_frames <= 1 || prev_spp == 0 {
+                            added_samples
                         } else {
-                            for (acc, &raw) in self.pt_accum_buf.iter_mut().zip(buf.iter()) {
-                                *acc = f16_bits_to_f32(raw);
-                            }
-                            self.pt_accum_samples = added_samples;
-                        }
-                        self.pt_accum_frames = self.pt_accum_frames.saturating_add(1);
-                        true
+                            self.pt_accum_samples + added_samples
+                        };
+                    } else {
+                        self.pt_accum_samples = added_samples;
                     }
-                    Err(err) => {
-                        tracing::warn!("Viewport path trace failed: {err:#}");
-                        false
-                    }
+                    self.pt_accum_frames = self.pt_accum_frames.saturating_add(1);
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!("Viewport path trace failed: {err:#}");
+                    false
                 }
             };
             if ok {
@@ -3293,46 +3295,4 @@ fn viewport_callback(
             frame,
         },
     )
-}
-
-#[inline]
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) & 1) as u32;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let mant = (bits & 0x3ff) as u32;
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign << 31);
-        }
-        let mut m = mant;
-        let mut e = -14i32;
-        while (m & 0x400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x3ff;
-        return f32::from_bits((sign << 31) | (((e + 127) as u32) << 23) | (m << 13));
-    } else if exp == 31 {
-        return f32::from_bits((sign << 31) | (0xff << 23) | (mant << 13));
-    }
-    f32::from_bits((sign << 31) | ((exp + 112) << 23) | (mant << 13))
-}
-
-#[inline]
-fn f32_to_f16_bits(val: f32) -> u16 {
-    if !val.is_finite() {
-        return 0;
-    }
-    let v = val.clamp(0.0, 65000.0);
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let mant = bits & 0x7fffff;
-    if exp <= 0 {
-        return sign;
-    }
-    if exp >= 31 {
-        return sign | 0x7bff;
-    }
-    sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
 }

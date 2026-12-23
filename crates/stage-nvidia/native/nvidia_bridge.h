@@ -198,6 +198,7 @@ typedef struct StageNvPtConfig {
     uint32_t upscale_2x;
     uint32_t reset_history;
     uint32_t frame_index;
+    uint32_t accumulate;
 } StageNvPtConfig;
 
 typedef struct StageNvPtStats {
@@ -242,6 +243,8 @@ int32_t nv_pt_upsert_chunk(
     size_t err_cap);
 
 void nv_pt_remove_chunk(StageNvPtContext* ctx, int32_t cx, int32_t cz);
+
+void nv_pt_clear_chunks(StageNvPtContext* ctx);
 
 int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t err_cap);
 

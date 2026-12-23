@@ -75,6 +75,56 @@ __device__ __forceinline__ float srgb_to_linear_c(float c) {
     return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
 }
 
+// Wachter & Binder (Ray Tracing Gems Ch. 6) integer-ULP ray origin offset.
+// Avoids both cave/cliff acne at large Minecraft coordinates and light leaks at small coords.
+__device__ __forceinline__ float3 offset_ray(float3 p, float3 n) {
+    constexpr float origin = 1.0f / 32.0f;
+    constexpr float float_scale = 1.0f / 65536.0f;
+    constexpr float int_scale = 256.0f;
+    int3 of_i = make_int3(
+        static_cast<int>(int_scale * n.x),
+        static_cast<int>(int_scale * n.y),
+        static_cast<int>(int_scale * n.z));
+    float3 p_i = make_float3(
+        __int_as_float(__float_as_int(p.x) + ((p.x < 0.0f) ? -of_i.x : of_i.x)),
+        __int_as_float(__float_as_int(p.y) + ((p.y < 0.0f) ? -of_i.y : of_i.y)),
+        __int_as_float(__float_as_int(p.z) + ((p.z < 0.0f) ? -of_i.z : of_i.z)));
+    return make_float3(
+        (fabsf(p.x) < origin) ? (p.x + float_scale * n.x) : p_i.x,
+        (fabsf(p.y) < origin) ? (p.y + float_scale * n.y) : p_i.y,
+        (fabsf(p.z) < origin) ? (p.z + float_scale * n.z) : p_i.z);
+}
+
+// Multi-octave animated procedural water ripples matching Stage's look shader wave directions.
+__device__ __forceinline__ float3 perturb_water_normal(float3 pos, float3 base_n, float time_secs) {
+    float t = time_secs;
+    float2 wp = make_float2(pos.x, pos.z);
+    if (fabsf(base_n.y) > 0.5f) {
+        // 4 directional wave octaves (Gerstner-style analytical slopes)
+        float p0 = wp.x * 1.05f + wp.y * 0.42f + t * 1.60f;
+        float p1 = wp.x * -0.58f + wp.y * 1.48f - t * 1.30f;
+        float p2 = wp.x * 2.70f + wp.y * -2.05f + t * 2.25f;
+        float p3 = wp.x * 4.50f + wp.y * 5.20f - t * 2.80f;
+
+        float d0 = cosf(p0) * 0.038f;
+        float d1 = cosf(p1) * 0.025f;
+        float d2 = cosf(p2) * 0.012f;
+        float d3 = cosf(p3) * 0.006f;
+
+        float sx = d0 * 1.05f + d1 * -0.58f + d2 * 2.70f + d3 * 4.50f;
+        float sz = d0 * 0.42f + d1 * 1.48f + d2 * -2.05f + d3 * 5.20f;
+        float sign_y = (base_n.y >= 0.0f) ? 1.0f : -1.0f;
+        return normalize3(f3(-sx * sign_y, base_n.y, -sz * sign_y));
+    } else {
+        // Vertical flowing water side face
+        float p0 = pos.y * 3.2f + (pos.x + pos.z) * 1.4f + t * 2.4f;
+        float p1 = pos.y * 6.5f - (pos.x - pos.z) * 2.3f + t * 3.6f;
+        float ripple = cosf(p0) * 0.04f + cosf(p1) * 0.02f;
+        float3 side_t = normalize3(cross3(f3(0.0f, 1.0f, 0.0f), base_n));
+        return normalize3(base_n + f3(0.0f, ripple, 0.0f) + side_t * (ripple * 0.5f));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PCG RNG
 // ---------------------------------------------------------------------------
@@ -203,6 +253,7 @@ struct RadiancePayload {
     float t;
     float3 pos;
     float3 normal;
+    float3 geo_normal;
     float3 albedo;
     float3 emission;
     float alpha;
@@ -228,8 +279,8 @@ __device__ __forceinline__ float3 trace_shadow_transmittance(float3 origin, floa
         pt_params.scene,
         origin,
         dir,
-        0.015f,
-        tmax,
+        1e-4f,
+        fmaxf(tmax, 1e-3f),
         0.0f,
         OptixVisibilityMask(0xff),
         OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT,
@@ -282,6 +333,8 @@ extern "C" __global__ void __raygen__pathtrace() {
         float3 throughput = f3(1.0f, 1.0f, 1.0f);
         float3 sample_rad = f3(0.0f, 0.0f, 0.0f);
         bool specular_bounce = true;
+        bool in_water = false;
+        bool in_ice = false;
 
         for (uint32_t bounce = 0; bounce < max_bounces; ++bounce) {
             RadiancePayload pay{};
@@ -293,7 +346,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                 pt_params.scene,
                 ray_orig,
                 ray_dir,
-                0.01f,
+                (bounce == 0) ? 1e-3f : 1e-4f,
                 1000.0f,
                 0.0f,
                 OptixVisibilityMask(0xff),
@@ -302,6 +355,16 @@ extern "C" __global__ void __raygen__pathtrace() {
                 2, // stride
                 0, // radiance miss index
                 p0, p1);
+
+            // Apply Beer-Lambert absorption for rays traveling through water or ice/glass.
+            if (pay.hit && (in_water || in_ice)) {
+                float dist = fmaxf(pay.t, 0.0f);
+                float3 sigma_a = in_water ? f3(0.42f, 0.14f, 0.08f) : f3(0.18f, 0.07f, 0.04f);
+                throughput = throughput * f3(
+                    expf(-sigma_a.x * dist),
+                    expf(-sigma_a.y * dist),
+                    expf(-sigma_a.z * dist));
+            }
 
             if (!pay.hit) {
                 float3 sky = eval_sky(ray_dir, specular_bounce || bounce == 0);
@@ -326,9 +389,15 @@ extern "C" __global__ void __raygen__pathtrace() {
                 break;
             }
 
+            // Geometric normal oriented against incoming ray for robust Wachter & Binder offsetting.
+            float3 geo_n = (dot3(ray_dir, pay.geo_normal) < 0.0f) ? pay.geo_normal : -pay.geo_normal;
             float3 hit_n = pay.normal;
             bool front_face = dot3(ray_dir, hit_n) < 0.0f;
             float3 n = front_face ? hit_n : -hit_n;
+            // Ensure shading normal agrees with geometric hemisphere to prevent black grazing hits.
+            if (dot3(n, geo_n) < 0.05f) {
+                n = geo_n;
+            }
 
             if (bounce == 0 && s == 0) {
                 got_primary_hit = true;
@@ -353,8 +422,16 @@ extern "C" __global__ void __raygen__pathtrace() {
             const bool is_glass = (pay.flags & PT_MAT_GLASS) != 0u;
 
             if (is_water || is_glass) {
+                if (is_water) {
+                    n = perturb_water_normal(pay.pos, n, pt_params.time_secs);
+                    // Keep perturbed normal in the same hemisphere as the incoming ray to avoid grazing TIR traps.
+                    if (dot3(n, -ray_dir) < 0.04f) {
+                        n = normalize3(lerp3(n, geo_n, 0.5f));
+                    }
+                }
+                const bool entering = is_water ? !in_water : !in_ice;
                 float ior = is_water ? 1.333f : 1.50f;
-                float eta = front_face ? (1.0f / ior) : ior;
+                float eta = entering ? (1.0f / ior) : ior;
                 float cosi = clampf(-dot3(ray_dir, n), 0.0f, 1.0f);
                 float r0 = (1.0f - ior) / (1.0f + ior);
                 r0 = r0 * r0;
@@ -363,17 +440,17 @@ extern "C" __global__ void __raygen__pathtrace() {
                     fresnel = clampf(fresnel * fmaxf(pt_params.water_reflection, 0.2f) + 0.04f, 0.04f, 0.96f);
                 }
 
-                float3 tint = is_water
-                    ? lerp3(f3(0.18f, 0.52f, 0.68f), pay.albedo, 0.35f)
+                float3 surface_tint = is_water
+                    ? lerp3(f3(0.82f, 0.94f, 0.98f), pay.albedo, 0.15f)
                     : lerp3(f3(0.92f, 0.96f, 0.98f), pay.albedo, clampf(pay.alpha, 0.15f, 0.85f));
 
                 // Direct sun glint on water/glass
                 float3 sun_dir = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
-                if (front_face && sun_dir.y > -0.04f && dot3(n, sun_dir) > 0.0f) {
+                if (entering && sun_dir.y > -0.04f && dot3(n, sun_dir) > 0.0f) {
                     float3 hvec = normalize3(sun_dir - ray_dir);
                     float spec = powf(fmaxf(dot3(n, hvec), 0.0f), is_water ? 96.0f : 128.0f);
                     if (spec > 1e-4f) {
-                        float3 sun_tr = trace_shadow_transmittance(pay.pos + n * 0.02f, sun_dir, 400.0f);
+                        float3 sun_tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), sun_dir, 400.0f);
                         float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
                         sample_rad = sample_rad + throughput * sun_col * sun_tr * (spec * pt_params.sun_intensity * 1.6f);
                     }
@@ -383,11 +460,19 @@ extern "C" __global__ void __raygen__pathtrace() {
                 bool can_refract = refract3(ray_dir, n, eta, refr_dir);
                 if (!can_refract || randf(rng) < fresnel) {
                     ray_dir = normalize3(reflect3(ray_dir, n));
-                    ray_orig = pay.pos + n * 0.02f;
+                    if (dot3(ray_dir, geo_n) <= 0.0f) {
+                        ray_dir = normalize3(reflect3(ray_dir, geo_n));
+                    }
+                    ray_orig = offset_ray(pay.pos, geo_n);
                 } else {
                     ray_dir = normalize3(refr_dir);
-                    ray_orig = pay.pos - n * 0.02f;
-                    throughput = throughput * tint;
+                    ray_orig = offset_ray(pay.pos, -geo_n);
+                    if (is_water) {
+                        in_water = !in_water;
+                    } else {
+                        in_ice = !in_ice;
+                    }
+                    throughput = throughput * surface_tint;
                 }
                 specular_bounce = true;
                 continue;
@@ -405,7 +490,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                 float3 s_jitter = normalize3(sun_dir + st * (sr * cosf(sp)) + sb * (sr * sinf(sp)));
                 float ndl = dot3(n, s_jitter);
                 if (ndl > 0.0f) {
-                    float3 tr = trace_shadow_transmittance(pay.pos + n * 0.025f, s_jitter, 450.0f);
+                    float3 tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, 450.0f);
                     float rain_att = 1.0f - 0.72f * clampf(pt_params.weather_rain, 0.0f, 1.0f);
                     float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
                     sample_rad = sample_rad + throughput * albedo * PT_INV_PI * sun_col * tr * (ndl * pt_params.sun_intensity * 3.1f * rain_att);
@@ -434,7 +519,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                     float ndl = dot3(n, ldir);
                     float lnd = fabsf(dot3(ln, ldir));
                     if (ndl > 0.01f && lnd > 0.01f) {
-                        float3 tr = trace_shadow_transmittance(pay.pos + n * 0.025f, ldir, dist - 0.05f);
+                        float3 tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), ldir, dist - 0.05f);
                         if (dot3(tr, tr) > 1e-5f) {
                             float pdf_inv = tri.area * float(pt_params.emissive_count);
                             float3 em = f3(tri.emission[0], tri.emission[1], tri.emission[2]);
@@ -459,11 +544,14 @@ extern "C" __global__ void __raygen__pathtrace() {
 
             // Subtle leaf/foliage subsurface transmission
             if ((pay.flags & PT_MAT_FOLIAGE) != 0u && randf(rng) < 0.28f) {
-                ray_orig = pay.pos - n * 0.02f;
+                ray_orig = offset_ray(pay.pos, -geo_n);
                 ray_dir = sample_cosine_hemisphere(-n, randf(rng), randf(rng));
             } else {
-                ray_orig = pay.pos + n * 0.025f;
+                ray_orig = offset_ray(pay.pos, geo_n);
                 ray_dir = sample_cosine_hemisphere(n, randf(rng), randf(rng));
+                if (dot3(ray_dir, geo_n) <= 0.0f) {
+                    ray_dir = normalize3(reflect3(ray_dir, geo_n));
+                }
             }
         }
 
@@ -518,11 +606,16 @@ extern "C" __global__ void __closesthit__terrain() {
     float emissive = float((te >> 24) & 255u) / 255.0f;
 
     uint32_t flags = (v0.normal_ao_light >> 24) & 255u;
-    float4 tex = sample_atlas(u, v, tile_id);
+    float4 tex = ((flags & PT_MAT_LOD) != 0u)
+        ? make_float4(1.0f, 1.0f, 1.0f, 1.0f)
+        : sample_atlas(u, v, tile_id);
 
-    float3 geo_n = normalize3(cross3(p1 - p0, p2 - p0));
+    float3 raw_geo = cross3(p1 - p0, p2 - p0);
     float3 vert_n = decode_vertex_normal(v0.normal_ao_light);
-    float3 normal = (dot3(vert_n, vert_n) > 0.1f && (flags & PT_MAT_FOLIAGE) == 0u) ? vert_n : geo_n;
+    float3 geo_n = (dot3(raw_geo, raw_geo) > 1e-12f) ? normalize3(raw_geo) : vert_n;
+    float3 normal = (dot3(vert_n, vert_n) > 0.1f && (flags & PT_MAT_FOLIAGE) == 0u && (flags & PT_MAT_LOD) == 0u)
+        ? vert_n
+        : geo_n;
 
     RadiancePayload* pay = reinterpret_cast<RadiancePayload*>(
         unpack_ptr(optixGetPayload_0(), optixGetPayload_1()));
@@ -530,6 +623,7 @@ extern "C" __global__ void __closesthit__terrain() {
     pay->t = optixGetRayTmax();
     pay->pos = pos;
     pay->normal = normal;
+    pay->geo_normal = geo_n;
     pay->albedo = f3(tex.x, tex.y, tex.z) * tint;
     pay->alpha = tex.w;
     pay->flags = flags;
