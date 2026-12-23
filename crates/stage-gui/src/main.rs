@@ -1044,12 +1044,26 @@ impl eframe::App for StageApp {
                         ctx.request_repaint();
                     }
                     if self.project.look.renderer == stage_types::RenderMode::PathTracing
-                        && self
+                        && let Some((cur, total)) = self
                             .session
                             .as_ref()
-                            .is_some_and(|s| s.renderer.lock().pt_is_converging())
+                            .and_then(|s| s.renderer.lock().pt_progress())
                     {
-                        ctx.request_repaint();
+                        let pct = (cur as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                        let label = if cur >= total {
+                            format!("PT {cur}/{total} · Done")
+                        } else {
+                            format!("PT Sample {cur}/{total} · {:.0}%", pct * 100.0)
+                        };
+                        theme::term_badge(
+                            ui,
+                            &label,
+                            if cur >= total { palette.mr } else { palette.focus },
+                            if cur >= total { palette.mr_bg } else { palette.focus_bg },
+                        );
+                        if cur < total {
+                            ctx.request_repaint();
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

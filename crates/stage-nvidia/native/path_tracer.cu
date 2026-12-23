@@ -121,8 +121,9 @@ __device__ __forceinline__ float4 sample_atlas(float u, float v, float tile_id_f
     float fv = v - floorf(v);
     if (fu < 0.0f) fu += 1.0f;
     if (fv < 0.0f) fv += 1.0f;
-    float px = float(tx) * pt_params.tile_stride + clampf(fu, 0.0f, 0.9999f) * pt_params.tile_size;
-    float py = float(ty) * pt_params.tile_stride + clampf(fv, 0.0f, 0.9999f) * pt_params.tile_size;
+    float pad = 0.5f * (pt_params.tile_stride - pt_params.tile_size);
+    float px = float(tx) * pt_params.tile_stride + pad + clampf(fu, 0.0f, 0.9999f) * pt_params.tile_size;
+    float py = float(ty) * pt_params.tile_stride + pad + clampf(fv, 0.0f, 0.9999f) * pt_params.tile_size;
     int ix = min(max(int(px), 0), (int)pt_params.atlas_width - 1);
     int iy = min(max(int(py), 0), (int)pt_params.atlas_height - 1);
     uchar4 c = pt_params.atlas_rgba[iy * (int)pt_params.atlas_width + ix];

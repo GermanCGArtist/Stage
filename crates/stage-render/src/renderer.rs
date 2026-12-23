@@ -622,6 +622,8 @@ pub struct StageRenderer {
     pt_upload_buf: Vec<u16>,
     pt_accum_buf: Vec<f32>,
     pt_accum_frames: u32,
+    pt_accum_samples: u32,
+    pt_target_samples: u32,
     pt_accum_key: u64,
     pt_scene_rev: u64,
     scene_depth_bgl: wgpu::BindGroupLayout,
@@ -1557,6 +1559,8 @@ impl StageRenderer {
             pt_upload_buf: Vec::new(),
             pt_accum_buf: Vec::new(),
             pt_accum_frames: 0,
+            pt_accum_samples: 0,
+            pt_target_samples: 64,
             pt_accum_key: 0,
             pt_scene_rev: 0,
             scene_depth_bgl,
@@ -1932,7 +1936,18 @@ impl StageRenderer {
 
     /// Returns `true` while the viewport path tracer is progressively refining a still frame.
     pub fn pt_is_converging(&self) -> bool {
-        self.path_tracer.is_some() && self.pt_accum_frames > 0 && self.pt_accum_frames < 64
+        self.path_tracer.is_some()
+            && self.pt_accum_frames > 0
+            && self.pt_accum_frames < self.pt_target_samples.max(1)
+    }
+
+    /// Returns `(current_samples, target_samples)` for the Blender-style sample progress HUD.
+    pub fn pt_progress(&self) -> Option<(u32, u32)> {
+        if self.path_tracer.is_some() && self.pt_target_samples > 0 {
+            Some((self.pt_accum_samples.min(self.pt_target_samples), self.pt_target_samples))
+        } else {
+            None
+        }
     }
 
     /// Renders a frame using the attached path tracer backend into `out_rgba16f`
@@ -2313,7 +2328,14 @@ impl StageRenderer {
             let h = self.targets.as_ref().unwrap().height;
             let needed = (w as usize) * (h as usize) * 4;
 
-            // Compute a lightweight state key to detect camera / sun / scene changes.
+            // Compute a lightweight state key to detect camera / sun / scene / Cycles knob changes.
+            let pt_cfg = frame.look.path_tracer;
+            let sun_dir = compute_sun_direction(&frame.look);
+            let max_samples = pt_cfg.max_samples.clamp(4, 512);
+            let spp_per_pass = pt_cfg.spp_per_pass.clamp(1, 16);
+            let max_bounces = pt_cfg.max_bounces.clamp(1, 8);
+            self.pt_target_samples = max_samples;
+
             let mut key = self.pt_scene_rev;
             let mix = |k: &mut u64, bits: u64| {
                 *k = k.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(bits);
@@ -2330,64 +2352,81 @@ impl StageRenderer {
                 frame.look.time_of_day,
                 frame.look.weather_rain,
                 frame.look.exposure_ev,
+                sun_dir.x,
+                sun_dir.y,
+                sun_dir.z,
             ] {
                 mix(&mut key, v.to_bits() as u64);
             }
+            mix(&mut key, u64::from(frame.look.custom_sun));
+            mix(&mut key, u64::from(pt_cfg.denoiser));
+            mix(&mut key, u64::from(pt_cfg.upscale_2x));
+            mix(&mut key, u64::from(pt_cfg.denoise_still));
+            mix(&mut key, u64::from(max_bounces));
+            mix(&mut key, u64::from(spp_per_pass));
+            mix(&mut key, u64::from(max_samples));
 
             let moved = key != self.pt_accum_key || self.pt_accum_buf.len() != needed;
             if moved {
                 self.pt_accum_key = key;
                 self.pt_accum_frames = 0;
+                self.pt_accum_samples = 0;
                 self.pt_accum_buf.resize(needed, 0.0);
             }
 
-            const MAX_ACCUM_FRAMES: u32 = 64;
-            let converged = !moved && self.pt_accum_frames >= MAX_ACCUM_FRAMES;
+            let converged = !moved && self.pt_accum_samples >= max_samples;
 
             let mut buf = std::mem::take(&mut self.pt_upload_buf);
             buf.resize(needed, 0);
             let ok = if converged {
-                // Already fully converged — just re-upload the cached accumulated HDR frame.
                 for (dst, &src) in buf.iter_mut().zip(self.pt_accum_buf.iter()) {
                     *dst = f32_to_f16_bits(src);
                 }
                 true
             } else {
                 let progressive = !moved && self.pt_accum_frames >= 1;
+                let can_upscale = pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
+                let use_denoise = if progressive {
+                    pt_cfg.denoise_still && pt_cfg.denoiser
+                } else {
+                    pt_cfg.denoiser
+                };
                 let mut cfg = PathTracerConfig {
-                    // Interactive moving frame: 1 spp + 2x AI upscale for snappy flying.
-                    // Still progressive frames: native res 2 spp without denoiser smearing.
-                    spp: if progressive { 2 } else { 1 },
-                    max_bounces: 4,
-                    denoise: !progressive,
-                    temporal: !progressive,
-                    upscale_2x: !progressive && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0,
+                    spp: if progressive { spp_per_pass } else { 1 },
+                    max_bounces,
+                    denoise: use_denoise,
+                    temporal: !progressive && use_denoise,
+                    upscale_2x: !progressive && use_denoise && can_upscale,
                     reset_history: moved,
                     frame_index: self.pt_frame_index,
                 };
+                let added_samples = cfg.spp;
                 match self.render_path_traced_rgba16f(w, h, frame, &mut cfg, &mut buf) {
                     Ok(_) => {
                         if progressive {
-                            let n = self.pt_accum_frames;
-                            let inv = 1.0 / (n + 1) as f32;
-                            if n == 1 {
+                            let prev_spp = self.pt_accum_samples.saturating_sub(1);
+                            if prev_spp == 0 {
                                 for (acc, &raw) in self.pt_accum_buf.iter_mut().zip(buf.iter()) {
                                     *acc = f16_bits_to_f32(raw);
                                 }
+                                self.pt_accum_samples = added_samples;
                             } else {
-                                let nf = n as f32;
+                                let new_total = prev_spp + added_samples;
+                                let w_prev = prev_spp as f32 / new_total as f32;
+                                let w_new = added_samples as f32 / new_total as f32;
                                 for (acc, &raw) in self.pt_accum_buf.iter_mut().zip(buf.iter()) {
-                                    *acc = (*acc * nf + f16_bits_to_f32(raw)) * inv;
+                                    *acc = *acc * w_prev + f16_bits_to_f32(raw) * w_new;
                                 }
+                                self.pt_accum_samples = new_total;
                             }
                             for (dst, &src) in buf.iter_mut().zip(self.pt_accum_buf.iter()) {
                                 *dst = f32_to_f16_bits(src);
                             }
                         } else {
-                            // Store the initial denoised interactive frame as baseline
                             for (acc, &raw) in self.pt_accum_buf.iter_mut().zip(buf.iter()) {
                                 *acc = f16_bits_to_f32(raw);
                             }
+                            self.pt_accum_samples = added_samples;
                         }
                         self.pt_accum_frames = self.pt_accum_frames.saturating_add(1);
                         true

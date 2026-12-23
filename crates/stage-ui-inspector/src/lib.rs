@@ -347,6 +347,24 @@ fn ui_look_hdr_section(
                     .color(palette.ink_muted),
             );
         }
+        if project.look.renderer == RenderMode::PathTracing {
+            egui::CollapsingHeader::new("Path tracer (Cycles)")
+                .default_open(true)
+                .show(ui, |ui| {
+                    let pt = &mut project.look.path_tracer;
+                    ui.checkbox(&mut pt.denoiser, "AI Denoiser (OptiX)")
+                        .on_hover_text("Enable OptiX 9.1 Tensor Core denoising while moving");
+                    ui.add_enabled_ui(pt.denoiser, |ui| {
+                        ui.checkbox(&mut pt.upscale_2x, "2x AI Upscale (moving)")
+                            .on_hover_text("Trace at half resolution and upscale 2x while flying");
+                        ui.checkbox(&mut pt.denoise_still, "Denoise while refining")
+                            .on_hover_text("Keep the AI denoiser active on progressive still frames");
+                    });
+                    prop_slider_u32(ui, palette, "BOUNCE", &mut pt.max_bounces, 1..=8, "");
+                    prop_slider_u32(ui, palette, "SPP/PASS", &mut pt.spp_per_pass, 1..=16, "");
+                    prop_slider_u32(ui, palette, "SAMPLES", &mut pt.max_samples, 8..=256, "");
+                });
+        }
         let mut clock = project.look.clock_source();
         egui::ComboBox::from_id_salt("clock_source")
             .selected_text(match clock {

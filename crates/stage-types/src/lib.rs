@@ -1270,6 +1270,8 @@ pub struct LookSettings {
     #[serde(default)]
     pub renderer: RenderMode,
     #[serde(default)]
+    pub path_tracer: PathTracerSettings,
+    #[serde(default)]
     pub lights: SceneLightMix,
     #[serde(default)]
     pub style: VisualStyle,
@@ -1308,6 +1310,37 @@ pub enum RenderMode {
     PathTracing,
 }
 
+/// Cycles-style controls for the OptiX/CUDA path tracer viewport & export.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PathTracerSettings {
+    /// Enable OptiX AI denoising during interactive movement (and on single-pass frames).
+    pub denoiser: bool,
+    /// Trace at half resolution and 2× AI-upscale while moving the camera.
+    pub upscale_2x: bool,
+    /// Maximum ray bounce depth (1..=8).
+    pub max_bounces: u32,
+    /// Samples per progressive accumulation pass (1..=16).
+    pub spp_per_pass: u32,
+    /// Total target samples when the camera is stationary (like Blender Cycles).
+    pub max_samples: u32,
+    /// Also keep the AI denoiser active on the final converged frame.
+    pub denoise_still: bool,
+}
+
+impl Default for PathTracerSettings {
+    fn default() -> Self {
+        Self {
+            denoiser: true,
+            upscale_2x: true,
+            max_bounces: 4,
+            spp_per_pass: 2,
+            max_samples: 64,
+            denoise_still: false,
+        }
+    }
+}
+
 impl LookSettings {
     pub fn clock_source(&self) -> ClockSource {
         self.clock.unwrap_or(if self.override_time_of_day {
@@ -1323,6 +1356,7 @@ impl LookSettings {
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
                 renderer: RenderMode::default(),
+            path_tracer: PathTracerSettings::default(),
                 clock: None,
                 custom_sun: false,
                 lens: LensEffects::default(),
@@ -1350,6 +1384,7 @@ impl LookSettings {
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
                 renderer: RenderMode::default(),
+            path_tracer: PathTracerSettings::default(),
                 clock: None,
                 custom_sun: false,
                 lens: LensEffects::default(),
@@ -1377,6 +1412,7 @@ impl LookSettings {
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
                 renderer: RenderMode::default(),
+            path_tracer: PathTracerSettings::default(),
                 clock: None,
                 custom_sun: false,
                 lens: LensEffects::default(),
@@ -1402,6 +1438,7 @@ impl LookSettings {
             },
             LookPresetKind::MoodyOvercast => Self {
                 renderer: RenderMode::default(),
+            path_tracer: PathTracerSettings::default(),
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
                 clock: None,
@@ -1429,6 +1466,7 @@ impl LookSettings {
             },
             LookPresetKind::NeonNight | LookPresetKind::Custom => Self {
                 renderer: RenderMode::default(),
+            path_tracer: PathTracerSettings::default(),
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
                 clock: None,
