@@ -1055,7 +1055,7 @@ extern "C" int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t 
     if (ctx->ent_gas_handle && ctx->ent_icount >= 3) {
         OptixInstance inst{};
         std::memcpy(inst.transform, identity, sizeof(identity));
-        inst.instanceId = 0x80000000u;
+        inst.instanceId = sbt_offset / 2;
         inst.sbtOffset = sbt_offset;
         inst.visibilityMask = 0xff;
         inst.flags = OPTIX_INSTANCE_FLAG_NONE;

@@ -490,3 +490,179 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
         })
     }
 }
+
+#[cfg(all(test, feature = "optix-cuda"))]
+mod pt_tests {
+    use super::*;
+    use stage_render::{AtlasUpload, ChunkMeshUpload, MeshKind, PathTracerBackend, PathTracerConfig, TerrainVertex};
+    use std::time::Instant;
+
+    #[test]
+    fn pt_renders_1255_chunks_with_emissives_and_progressive_transition() {
+        let mut pt = OptixPathTracer::new().expect("OptixPathTracer::new");
+        let atlas = AtlasUpload::default_procedural();
+        pt.upload_atlas(&atlas).expect("upload_atlas");
+
+        // Build 1255 chunks arranged in a 35x36 grid, each with opaque + emissive geometry.
+        let t_up = Instant::now();
+        let mut count = 0;
+        for cz in -17..19 {
+            for cx in -17..18 {
+                if count >= 1255 {
+                    break;
+                }
+                let ox = (cx * 16) as f32;
+                let oz = (cz * 16) as f32;
+                let verts = vec![
+                    TerrainVertex { pos: [ox, 64.0, oz], normal_ao_light: 0, uv_tile: [0.0, 0.0, 1.0], tint_emissive: 0x00FF_FFFF },
+                    TerrainVertex { pos: [ox + 16.0, 64.0, oz], normal_ao_light: 0, uv_tile: [1.0, 0.0, 1.0], tint_emissive: 0x00FF_FFFF },
+                    TerrainVertex { pos: [ox + 16.0, 64.0, oz + 16.0], normal_ao_light: 0, uv_tile: [1.0, 1.0, 1.0], tint_emissive: 0x00FF_FFFF },
+                    TerrainVertex { pos: [ox, 64.0, oz + 16.0], normal_ao_light: 0, uv_tile: [0.0, 1.0, 1.0], tint_emissive: 0x00FF_FFFF },
+                    // Emissive quad
+                    TerrainVertex { pos: [ox + 4.0, 66.0, oz + 4.0], normal_ao_light: 0, uv_tile: [0.0, 0.0, 2.0], tint_emissive: 0xFFFF_AA44 },
+                    TerrainVertex { pos: [ox + 5.0, 66.0, oz + 4.0], normal_ao_light: 0, uv_tile: [1.0, 0.0, 2.0], tint_emissive: 0xFFFF_AA44 },
+                    TerrainVertex { pos: [ox + 5.0, 66.0, oz + 5.0], normal_ao_light: 0, uv_tile: [1.0, 1.0, 2.0], tint_emissive: 0xFFFF_AA44 },
+                    TerrainVertex { pos: [ox + 4.0, 66.0, oz + 5.0], normal_ao_light: 0, uv_tile: [0.0, 1.0, 2.0], tint_emissive: 0xFFFF_AA44 },
+                ];
+                let inds = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+                pt.upsert_chunk(&ChunkMeshUpload {
+                    cx,
+                    cz,
+                    kind: MeshKind::Full,
+                    aabb_min: [ox, 64.0, oz],
+                    aabb_max: [ox + 16.0, 66.0, oz + 16.0],
+                    opaque: stage_render::MeshBufferData { vertices: verts, indices: inds },
+                    cutout: Default::default(),
+                    translucent: Default::default(),
+                })
+                .expect("upsert_chunk");
+                count += 1;
+            }
+        }
+        eprintln!("upsert 1255 chunks: {:?}", t_up.elapsed());
+
+        // Also upload dynamic entity/particle geometry (simulating stage.exe default ParticleSettings).
+        let particles = stage_render::particles::build_particle_mesh(
+            [0.0, 88.0, 48.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            1.0,
+            &stage_types::WeatherSettings::default(),
+            &stage_types::WindSettings::default(),
+            &stage_types::ParticleSettings::default(),
+        );
+        eprintln!("particle mesh: {} quads ({} verts, {} inds)", particles.particle_count, particles.vertices.len(), particles.indices.len());
+        pt.upload_entities(&stage_render::path_tracing::EntityUpload {
+            vertices: &particles.vertices,
+            indices: &particles.indices,
+            skin_atlas_rgba: None,
+            skin_count: 0,
+        })
+        .expect("upload_entities");
+
+        let t_ias = Instant::now();
+        pt.build_ias().expect("build_ias");
+        eprintln!("build_ias 1255 chunks + entities: {:?}", t_ias.elapsed());
+
+        let w = 1280u32;
+        let h = 720u32;
+        let mut out = vec![0u16; (w * h * 4) as usize];
+        let proj = glam::Mat4::perspective_infinite_reverse_rh(60f32.to_radians(), w as f32 / h as f32, 0.2);
+        let view = glam::Mat4::look_at_rh(glam::Vec3::new(0.0, 88.0, 48.0), glam::Vec3::new(0.0, 64.0, 0.0), glam::Vec3::Y);
+        let vp = proj * view;
+        let inv_vp = vp.inverse();
+
+        let params = stage_render::PathTracerFrameParams {
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: inv_vp.to_cols_array_2d(),
+            prev_view_proj: vp.to_cols_array_2d(),
+            prev_inv_view_proj: inv_vp.to_cols_array_2d(),
+            camera_pos: [0.0, 88.0, 48.0],
+            prev_camera_pos: [0.0, 88.0, 48.0],
+            time_secs: 1.0,
+            sun_dir: [0.4, 0.8, 0.45],
+            sun_intensity: 2.0,
+            sun_color: [1.0, 0.95, 0.85],
+            weather_rain: 0.0,
+            sky_zenith: [0.2, 0.45, 0.9],
+            fog_density: 0.002,
+            sky_horizon: [0.65, 0.78, 0.92],
+            exposure_ev: 0.0,
+            water_reflection: 1.0,
+            water_caustics: 1.0,
+            vanilla: false,
+            light_mix: [1.0; 12],
+            cloud_coverage: 0.4,
+            cloud_density: 0.6,
+            dof_enabled: false,
+            dof_f_stop: 2.8,
+            dof_focal_distance: 18.0,
+            dof_aperture_blades: 6,
+            adaptive_sampling: true,
+            adaptive_threshold: 0.015,
+            bloom_intensity: 0.25,
+            bloom_threshold: 1.2,
+            caustics_strength: 0.75,
+            volumetric_fog_steps: 6,
+            motion_blur_shutter: 0.5,
+            weather_kind: 0,
+            weather_intensity: 0.0,
+            wetness: 0.0,
+            puddle_coverage: 0.0,
+            wave_height: 0.3,
+            wave_choppiness: 0.5,
+            wave_speed: 1.0,
+            wind_strength: 0.4,
+            wind_direction_deg: 45.0,
+            wind_gustiness: 0.2,
+        };
+
+        // Frame 0: interactive moved frame (upscale_2x + temporal + denoise)
+        let cfg0 = PathTracerConfig {
+            spp: 1,
+            max_bounces: 4,
+            denoise: true,
+            temporal: true,
+            upscale_2x: true,
+            reset_history: true,
+            frame_index: 0,
+            accumulate: false,
+        };
+        let t0 = Instant::now();
+        let st0 = pt.render_frame(w, h, &params, &cfg0, &mut out).expect("frame 0");
+        eprintln!("frame 0 (upscale2x+temporal): {:?} stats={st0:?}", t0.elapsed());
+
+        // Frame 1: progressive accumulation frame (full-res, accumulate=true, denoise=false)
+        let cfg1 = PathTracerConfig {
+            spp: 2,
+            max_bounces: 4,
+            denoise: false,
+            temporal: false,
+            upscale_2x: false,
+            reset_history: false,
+            frame_index: 1,
+            accumulate: true,
+        };
+        let t1 = Instant::now();
+        let st1 = pt.render_frame(w, h, &params, &cfg1, &mut out).expect("frame 1");
+        eprintln!("frame 1 (progressive accum): {:?} stats={st1:?}", t1.elapsed());
+
+        // Frame 2: progressive accumulation frame 2
+        let cfg2 = PathTracerConfig {
+            spp: 2,
+            max_bounces: 4,
+            denoise: false,
+            temporal: false,
+            upscale_2x: false,
+            reset_history: false,
+            frame_index: 2,
+            accumulate: true,
+        };
+        let t2 = Instant::now();
+        let st2 = pt.render_frame(w, h, &params, &cfg2, &mut out).expect("frame 2");
+        eprintln!("frame 2 (progressive accum): {:?} stats={st2:?}", t2.elapsed());
+
+        let nonzero = out.iter().filter(|&&v| v != 0).count();
+        assert!(nonzero > out.len() / 2, "expected mostly non-zero pixels, got {nonzero}/{}", out.len());
+    }
+}

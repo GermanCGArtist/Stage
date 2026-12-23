@@ -309,6 +309,80 @@ mod tests {
         let world = SavedWorld::open(dir.path()).unwrap();
         assert_eq!(world.spawn, Vec3::new(5.0 * 16.0 + 8.0, 72.0, 4.0 * 16.0 + 8.0));
     }
+
+    #[test]
+    fn mc_26_3_palette_variants_decode_correctly() {
+        let mut nbt = Vec::new();
+        tag(&mut nbt, 10, "");
+        tag(&mut nbt, 3, "xPos");
+        nbt.extend(0_i32.to_be_bytes());
+        tag(&mut nbt, 3, "zPos");
+        nbt.extend(0_i32.to_be_bytes());
+        tag(&mut nbt, 9, "sections");
+        nbt.push(10);
+        nbt.extend(2_i32.to_be_bytes());
+
+        // Section 0: list<8> bare string palette (MC 26.3+)
+        tag(&mut nbt, 1, "Y");
+        nbt.push(0);
+        tag(&mut nbt, 10, "block_states");
+        tag(&mut nbt, 9, "palette");
+        nbt.push(8);
+        nbt.extend(2_i32.to_be_bytes());
+        string(&mut nbt, "minecraft:air");
+        string(&mut nbt, "minecraft:stone");
+        tag(&mut nbt, 12, "data");
+        nbt.extend(256_i32.to_be_bytes());
+        nbt.extend(16_u64.to_be_bytes()); // voxel 1 = palette[1] = stone
+        nbt.extend([0; 255 * 8]);
+        nbt.push(0); // end block_states
+        nbt.push(0); // end section 0
+
+        // Section 1: mixed list<10> with "" wrapper + lowercase id/properties (MC 26.3+)
+        tag(&mut nbt, 1, "Y");
+        nbt.push(1);
+        tag(&mut nbt, 10, "block_states");
+        tag(&mut nbt, 9, "palette");
+        nbt.push(10);
+        nbt.extend(3_i32.to_be_bytes());
+        // palette[0]: { "": "minecraft:air" }
+        tag(&mut nbt, 8, "");
+        string(&mut nbt, "minecraft:air");
+        nbt.push(0);
+        // palette[1]: { "": "minecraft:deepslate" }
+        tag(&mut nbt, 8, "");
+        string(&mut nbt, "minecraft:deepslate");
+        nbt.push(0);
+        // palette[2]: { "id": "minecraft:deepslate", "properties": { "axis": "z" } }
+        tag(&mut nbt, 8, "id");
+        string(&mut nbt, "minecraft:deepslate");
+        tag(&mut nbt, 10, "properties");
+        tag(&mut nbt, 8, "axis");
+        string(&mut nbt, "z");
+        nbt.push(0); // end properties
+        nbt.push(0); // end palette[2]
+        tag(&mut nbt, 12, "data");
+        nbt.extend(256_i32.to_be_bytes());
+        // 4 bits per entry: voxel 0 = 0 (air), voxel 1 = 1 (deepslate), voxel 2 = 2 (deepslate axis=x)
+        let first_word: u64 = (1 << 4) | (2 << 8);
+        nbt.extend(first_word.to_be_bytes());
+        nbt.extend([0; 255 * 8]);
+        nbt.push(0); // end block_states
+        nbt.push(0); // end section 1
+
+        nbt.push(0); // end root
+
+        let states = StateIds::new("26.3");
+        let chunk = decode_chunk(&nbt, (0, 0), &states, 15).unwrap();
+        assert_eq!(chunk.get_block(0, 0, 0), 0);
+        assert_ne!(chunk.get_block(1, 0, 0), 0); // stone from list<8>
+        assert_eq!(chunk.get_block(0, 16, 0), 0); // air from { "": ... }
+        let ds_default = chunk.get_block(1, 16, 0);
+        let ds_axis_x = chunk.get_block(2, 16, 0);
+        assert_ne!(ds_default, 0);
+        assert_ne!(ds_axis_x, 0);
+        assert_ne!(ds_default, ds_axis_x);
+    }
 }
 
 pub struct SavedWorld {
@@ -574,9 +648,16 @@ impl StateIds {
     }
 
     fn state_id(&self, state: &Nbt<'_>) -> Result<u32> {
+        // MC 26.3 (DataVersion 5023+) encodes block state palettes in three new forms:
+        // - bare string list (`list<8>`): `"minecraft:bedrock"`
+        // - heterogeneous `list<10>` string wrapper: `{ "": "minecraft:deepslate" }`
+        // - lowercase compound: `{ "id": "minecraft:oak_fence", "properties": { ... } }`
+        // Keep supporting the classic `{ "Name": ..., "Properties": ... }` format too.
         let name = state
-            .get("Name")
-            .and_then(Nbt::string)
+            .string()
+            .or_else(|| state.get("Name").and_then(Nbt::string))
+            .or_else(|| state.get("id").and_then(Nbt::string))
+            .or_else(|| state.get("").and_then(Nbt::string))
             .context("Block palette entry has no Name")?;
         if matches!(
             name,
@@ -594,6 +675,7 @@ impl StateIds {
         };
         let mut properties: Vec<(&str, &str)> = state
             .get("Properties")
+            .or_else(|| state.get("properties"))
             .and_then(Nbt::compound)
             .into_iter()
             .flatten()
