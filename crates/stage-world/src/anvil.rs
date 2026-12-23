@@ -383,6 +383,51 @@ mod tests {
         assert_ne!(ds_axis_x, 0);
         assert_ne!(ds_default, ds_axis_x);
     }
+
+    #[test]
+    fn mc_26_3_bare_grass_block_resolves_to_non_snowy_default_state() {
+        let mut nbt = Vec::new();
+        tag(&mut nbt, 10, "");
+        tag(&mut nbt, 3, "xPos");
+        nbt.extend(0_i32.to_be_bytes());
+        tag(&mut nbt, 3, "zPos");
+        nbt.extend(0_i32.to_be_bytes());
+        tag(&mut nbt, 9, "sections");
+        nbt.push(10);
+        nbt.extend(1_i32.to_be_bytes());
+        tag(&mut nbt, 1, "Y");
+        nbt.push(0);
+        tag(&mut nbt, 10, "block_states");
+        tag(&mut nbt, 9, "palette");
+        nbt.push(8); // list<8> bare strings (MC 26.3+)
+        nbt.extend(3_i32.to_be_bytes());
+        string(&mut nbt, "minecraft:air");
+        string(&mut nbt, "minecraft:grass_block");
+        string(&mut nbt, "minecraft:podzol");
+        tag(&mut nbt, 12, "data");
+        nbt.extend(256_i32.to_be_bytes());
+        let first_word: u64 = (1 << 4) | (2 << 8);
+        nbt.extend(first_word.to_be_bytes());
+        nbt.extend([0; 255 * 8]);
+        nbt.push(0); // end block_states
+        nbt.push(0); // end section
+        nbt.push(0); // end root
+
+        let states = StateIds::new("26.3");
+        let chunk = decode_chunk(&nbt, (0, 0), &states, 15).unwrap();
+        // In mc_26_3_blockstates.tsv: grass_block[snowy=true]=8, grass_block[snowy=false]=9.
+        // Podzol[snowy=true]=12, podzol[snowy=false]=13.
+        assert_eq!(
+            chunk.get_block(1, 0, 0),
+            9,
+            "bare minecraft:grass_block must resolve to snowy=false (state_id=9), not snowy=true (8)"
+        );
+        assert_eq!(
+            chunk.get_block(2, 0, 0),
+            13,
+            "bare minecraft:podzol must resolve to snowy=false (state_id=13), not snowy=true (12)"
+        );
+    }
 }
 
 pub struct SavedWorld {
@@ -465,6 +510,11 @@ impl SavedWorld {
             return true;
         }
         resolve_region_dir(path).is_ok()
+    }
+
+    /// Returns all `.mca` region coordinates present in this saved world.
+    pub fn region_coords(&self) -> Vec<(i32, i32)> {
+        self.regions.keys().copied().collect()
     }
 
     pub(crate) fn nearby(&self, center: ChunkKey, radius: u32) -> Nearby<'_> {
@@ -603,7 +653,7 @@ pub(crate) struct RegionFiles(HashMap<ChunkKey, File>);
 impl RegionFiles {
     fn open(&mut self, key: ChunkKey, path: &Path) -> Result<&mut File> {
         if !self.0.contains_key(&key) {
-            if self.0.len() >= 16 {
+            if self.0.len() >= 64 {
                 self.0.clear();
             }
             self.0.insert(key, File::open(path)?);
@@ -628,22 +678,64 @@ impl hashbrown::Equivalent<Properties> for BorrowedProps<'_> {
     }
 }
 
+/// Scores a blockstate variant's properties for Minecraft default-state preference.
+/// Used when a palette entry omits properties (common in MC 26.3 bare-string palettes),
+/// so e.g. `minecraft:grass_block` picks `snowy=false` (green!) instead of `snowy=true` (white!).
+fn default_state_score(block_name: &str, props: &[(String, String)]) -> i32 {
+    let mut score = 0i32;
+    for (k, v) in props {
+        match (k.as_str(), v.as_str()) {
+            ("snowy", "false") => score += 100,
+            ("snowy", "true") => score -= 100,
+            ("waterlogged", "false") => score += 40,
+            ("waterlogged", "true") => score -= 40,
+            ("lit", "false") => {
+                if block_name.ends_with("redstone_torch") {
+                    score -= 10;
+                } else {
+                    score += 10;
+                }
+            }
+            ("open", "false")
+            | ("powered", "false")
+            | ("persistent", "false")
+            | ("attached", "false")
+            | ("in_wall", "false")
+            | ("inverted", "false")
+            | ("locked", "false")
+            | ("triggered", "false")
+            | ("conditional", "false")
+            | ("extended", "false") => score += 5,
+            ("half", "lower") | ("half", "bottom") => score += 5,
+            ("type", "bottom") | ("type", "single") => score += 5,
+            ("part", "foot") | ("axis", "y") | ("shape", "straight") => score += 5,
+            _ => {}
+        }
+    }
+    score
+}
+
 pub(crate) struct StateIds {
-    named: HashMap<String, (u32, HashMap<Properties, u32>)>,
+    named: HashMap<String, (u32, i32, HashMap<Properties, u32>)>,
     unknown: u32,
 }
 
 impl StateIds {
     pub fn new(version: &str) -> Self {
-        let mut named = HashMap::new();
+        let mut named: HashMap<String, (u32, i32, HashMap<Properties, u32>)> = HashMap::new();
         for mut entry in parse_blockstates_tsv(builtin_blockstates_tsv(version)) {
             entry.properties.sort_unstable();
-            let (_, variants) = named
+            let score = default_state_score(&entry.block_name, &entry.properties);
+            let slot = named
                 .entry(entry.block_name)
-                .or_insert_with(|| (entry.state_id, HashMap::new()));
-            variants.insert(entry.properties, entry.state_id);
+                .or_insert_with(|| (entry.state_id, score, HashMap::new()));
+            if score > slot.1 {
+                slot.0 = entry.state_id;
+                slot.1 = score;
+            }
+            slot.2.insert(entry.properties, entry.state_id);
         }
-        let unknown = named.get("minecraft:stone").map_or(0, |(id, _)| *id);
+        let unknown = named.get("minecraft:stone").map_or(0, |(id, _, _)| *id);
         Self { named, unknown }
     }
 
@@ -670,22 +762,43 @@ impl StateIds {
             "minecraft:grass" if !self.named.contains_key(name) => "minecraft:short_grass",
             _ => name,
         };
-        let Some((fallback, variants)) = self.named.get(name) else {
+        let Some((fallback, _, variants)) = self.named.get(name) else {
             return Ok(self.unknown);
         };
-        let mut properties: Vec<(&str, &str)> = state
+        // Fast path: bare string or compound with no properties tag skips Vec allocation entirely.
+        let Some(props_map) = state
             .get("Properties")
             .or_else(|| state.get("properties"))
             .and_then(Nbt::compound)
-            .into_iter()
-            .flatten()
+        else {
+            return Ok(*fallback);
+        };
+        if props_map.is_empty() {
+            return Ok(*fallback);
+        }
+        let mut properties: Vec<(&str, &str)> = props_map
+            .iter()
             .filter_map(|(key, value)| Some((*key, value.string()?)))
             .collect();
         properties.sort_unstable();
-        Ok(variants
-            .get(&BorrowedProps(&properties))
-            .copied()
-            .unwrap_or(*fallback))
+        if let Some(&id) = variants.get(&BorrowedProps(&properties)) {
+            return Ok(id);
+        }
+        // Partial match fallback when a newer/older version adds or omits default properties.
+        let mut best: Option<(usize, i32, u32)> = None;
+        for (vprops, &vid) in variants {
+            let matched = properties
+                .iter()
+                .filter(|(pk, pv)| vprops.iter().any(|(vk, vv)| vk == pk && vv == pv))
+                .count();
+            if matched > 0 {
+                let dscore = default_state_score(name, vprops);
+                if best.is_none_or(|(bm, bs, _)| (matched, dscore) > (bm, bs)) {
+                    best = Some((matched, dscore, vid));
+                }
+            }
+        }
+        Ok(best.map_or(*fallback, |(_, _, vid)| vid))
     }
 }
 

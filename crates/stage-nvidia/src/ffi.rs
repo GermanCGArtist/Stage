@@ -327,6 +327,7 @@ pub struct StageNvPtConfig {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StageNvPtStats {
+    pub ias_ms: f32,
     pub trace_ms: f32,
     pub denoise_ms: f32,
     pub total_ms: f32,

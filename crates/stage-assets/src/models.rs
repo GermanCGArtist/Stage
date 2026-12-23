@@ -147,6 +147,9 @@ pub const BLOCK_FLAG_GLASS: u8 = 1 << 3;
 pub const BLOCK_FLAG_OCCLUDES: u8 = 1 << 4;
 /// True when the block can be emitted via the fast axis-aligned greedy mesher.
 pub const BLOCK_FLAG_FULL_CUBE: u8 = 1 << 5;
+/// True when the block occupies a water cell (inherently submerged plants or `waterlogged=true`),
+/// causing adjacent water blocks to cull shared faces without shading this block as water.
+pub const BLOCK_FLAG_WATERLOGGED: u8 = 1 << 6;
 
 /// Pre-baked non-cube quad in `[0.0..=1.0]` block-local space (CCW winding).
 #[derive(Debug, Clone, Copy)]
@@ -219,6 +222,16 @@ impl BlockVisual {
     #[inline]
     pub const fn is_water(&self) -> bool {
         (self.flags & BLOCK_FLAG_WATER) != 0
+    }
+
+    #[inline]
+    pub const fn is_waterlogged(&self) -> bool {
+        (self.flags & BLOCK_FLAG_WATERLOGGED) != 0
+    }
+
+    #[inline]
+    pub const fn is_water_or_waterlogged(&self) -> bool {
+        (self.flags & (BLOCK_FLAG_WATER | BLOCK_FLAG_WATERLOGGED)) != 0
     }
 
     #[inline]
@@ -662,7 +675,7 @@ impl<'a> ModelBaker<'a> {
 
         let tint_kind = classify_tint(short_name, &entry.properties);
         let emissive = classify_emissive(short_name, &entry.properties);
-        let extra_flags = classify_flags(short_name);
+        let extra_flags = classify_flags(short_name, &entry.properties);
 
         // Select matching model variant(s) from `blockstates/<name>.json`.
         let variants = self.select_variants(&entry.block_name, &entry.properties);
@@ -2500,10 +2513,29 @@ fn add_bushy_leaf_cross_cards(quads: &mut Vec<BakedQuad>) {
     }
 }
 
-fn classify_flags(short_name: &str) -> u8 {
+fn is_inherently_waterlogged(short_name: &str) -> bool {
+    matches!(
+        short_name,
+        "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" | "bubble_column"
+    ) || (!short_name.ends_with("_coral_block")
+        && (short_name.starts_with("tube_coral")
+            || short_name.starts_with("brain_coral")
+            || short_name.starts_with("bubble_coral")
+            || short_name.starts_with("fire_coral")
+            || short_name.starts_with("horn_coral")))
+}
+
+fn classify_flags(short_name: &str, props: &[(String, String)]) -> u8 {
     let mut flags = 0u8;
     if short_name == "water" || short_name == "bubble_column" {
         flags |= BLOCK_FLAG_WATER;
+    }
+    if is_inherently_waterlogged(short_name)
+        || props
+            .iter()
+            .any(|(k, v)| k == "waterlogged" && v == "true")
+    {
+        flags |= BLOCK_FLAG_WATERLOGGED;
     }
     if short_name.ends_with("_leaves")
         || short_name.ends_with("_sapling")
@@ -2627,13 +2659,54 @@ mod tests {
 
         for name in required_foliage {
             assert_ne!(
-                classify_flags(name) & BLOCK_FLAG_FOLIAGE,
+                classify_flags(name, &[]) & BLOCK_FLAG_FOLIAGE,
                 0,
                 "expected BLOCK_FLAG_FOLIAGE for {name}"
             );
         }
-        assert_eq!(classify_flags("stone") & BLOCK_FLAG_FOLIAGE, 0);
-        assert_eq!(classify_flags("dirt") & BLOCK_FLAG_FOLIAGE, 0);
+        assert_eq!(classify_flags("stone", &[]) & BLOCK_FLAG_FOLIAGE, 0);
+        assert_eq!(classify_flags("dirt", &[]) & BLOCK_FLAG_FOLIAGE, 0);
+    }
+
+    #[test]
+    fn waterlogged_flag_covers_underwater_plants_and_waterlogged_property() {
+        for name in [
+            "kelp",
+            "kelp_plant",
+            "seagrass",
+            "tall_seagrass",
+            "bubble_column",
+            "tube_coral",
+            "tube_coral_fan",
+            "tube_coral_wall_fan",
+            "brain_coral",
+            "bubble_coral_fan",
+            "fire_coral",
+            "horn_coral_wall_fan",
+        ] {
+            assert_ne!(
+                classify_flags(name, &[]) & BLOCK_FLAG_WATERLOGGED,
+                0,
+                "expected BLOCK_FLAG_WATERLOGGED for {name}"
+            );
+        }
+        // Solid coral blocks & dead coral are NOT inherently waterlogged.
+        assert_eq!(classify_flags("tube_coral_block", &[]) & BLOCK_FLAG_WATERLOGGED, 0);
+        assert_eq!(classify_flags("dead_brain_coral", &[]) & BLOCK_FLAG_WATERLOGGED, 0);
+        // Explicit waterlogged=true property marks any block (e.g. fence, slab, stair).
+        assert_ne!(
+            classify_flags("oak_fence", &[("waterlogged".into(), "true".into())])
+                & BLOCK_FLAG_WATERLOGGED,
+            0
+        );
+        assert_eq!(
+            classify_flags("oak_fence", &[("waterlogged".into(), "false".into())])
+                & BLOCK_FLAG_WATERLOGGED,
+            0
+        );
+        // Ensure kelp/seagrass do NOT get BLOCK_FLAG_WATER (which would shade them as water).
+        assert_eq!(classify_flags("kelp", &[]) & BLOCK_FLAG_WATER, 0);
+        assert_eq!(classify_flags("seagrass", &[]) & BLOCK_FLAG_WATER, 0);
     }
 
     #[test]

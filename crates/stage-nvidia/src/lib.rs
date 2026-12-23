@@ -233,8 +233,10 @@ impl NvidiaContext {
 #[cfg(feature = "optix-cuda")]
 impl Drop for NvidiaContext {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe { ffi::nv_context_destroy(self.ptr) };
+        let ptr = self.ptr;
+        self.ptr = std::ptr::null_mut();
+        if !ptr.is_null() {
+            unsafe { ffi::nv_context_destroy(ptr) };
         }
     }
 }
@@ -277,8 +279,10 @@ impl OptixPathTracer {
 #[cfg(feature = "optix-cuda")]
 impl Drop for OptixPathTracer {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe { ffi::nv_pt_destroy(self.ptr) };
+        let ptr = self.ptr;
+        self.ptr = std::ptr::null_mut();
+        if !ptr.is_null() {
+            unsafe { ffi::nv_pt_destroy(ptr) };
         }
     }
 }
@@ -479,6 +483,7 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
         };
         anyhow::ensure!(rc == 0, "nv_pt_render failed: {}", err_str(&err));
         Ok(stage_render::PathTracerStats {
+            ias_ms: st.ias_ms,
             trace_ms: st.trace_ms,
             denoise_ms: st.denoise_ms,
             total_ms: st.total_ms,

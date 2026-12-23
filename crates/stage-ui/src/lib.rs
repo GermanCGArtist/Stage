@@ -1023,6 +1023,74 @@ pub fn term_pixel_meter(
     }
 }
 
+/// Clean themed sharp-bordered progress bar with optional inline label text.
+/// Pass `frac` in `0.0..=1.0`, or `None` for an indeterminate animated pulse bar.
+pub fn progress_bar(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    frac: Option<f32>,
+    label: &str,
+    accent: Color32,
+    width: f32,
+    height: f32,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(48.0), height.max(12.0)), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::ZERO, palette.bg);
+        match frac {
+            Some(f) => {
+                let f = f.clamp(0.0, 1.0);
+                let fill_w = ((rect.width() - 2.0) * f).max(0.0);
+                if fill_w > 0.0 {
+                    let fill_rect = Rect::from_min_size(
+                        Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+                        Vec2::new(fill_w, (rect.height() - 2.0).max(1.0)),
+                    );
+                    p.rect_filled(fill_rect, CornerRadius::ZERO, with_alpha(accent, 90));
+                    let lead_x = fill_rect.right().min(rect.right() - 1.0);
+                    p.line_segment(
+                        [Pos2::new(lead_x, fill_rect.top()), Pos2::new(lead_x, fill_rect.bottom())],
+                        Stroke::new(1.5_f32, accent),
+                    );
+                }
+            }
+            None => {
+                let t = ui.input(|i| i.time) as f32;
+                let span = (rect.width() * 0.28).max(12.0);
+                let travel = (rect.width() - 2.0 - span).max(0.0);
+                let phase = ((t * 0.9).fract() * 2.0 - 1.0).abs();
+                let x0 = rect.left() + 1.0 + travel * phase;
+                let fill_rect = Rect::from_min_size(
+                    Pos2::new(x0, rect.top() + 1.0),
+                    Vec2::new(span.min(rect.width() - 2.0), (rect.height() - 2.0).max(1.0)),
+                );
+                p.rect_filled(fill_rect, CornerRadius::ZERO, with_alpha(accent, 110));
+                ui.ctx().request_repaint();
+            }
+        }
+        p.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, with_alpha(accent, 180)),
+            StrokeKind::Inside,
+        );
+        if !label.is_empty() {
+            let font_id = egui::FontId::monospace(9.5);
+            let galley = p.layout_no_wrap(label.to_string(), font_id, palette.ink);
+            p.galley(
+                Pos2::new(
+                    rect.center().x - galley.size().x * 0.5,
+                    rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                palette.ink,
+            );
+        }
+    }
+    resp
+}
+
 /// Terminal section header: `── TITLE` in uppercase bold monospace.
 pub fn section_header(ui: &mut egui::Ui, title: &str, accent: Color32) {
     ui.label(

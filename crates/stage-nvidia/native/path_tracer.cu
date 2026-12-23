@@ -9,6 +9,7 @@ __constant__ PtLaunchParams pt_params;
 
 static constexpr float PT_PI = 3.14159265359f;
 static constexpr float PT_INV_PI = 0.31830988618f;
+static constexpr float PT_EMISSIVE_SCALE = 8.0f;
 
 // ---------------------------------------------------------------------------
 // Minimal vector math helpers
@@ -245,20 +246,45 @@ __device__ __forceinline__ uint32_t sample_emissive_cdf(float u, const float* cd
     return lo;
 }
 
-// Applies light_mix[12] sliders to emissive radiance buckets.
-__device__ __forceinline__ float3 apply_emissive_light_mix(float3 em) {
+// Applies light_mix[12] sliders matching SceneLight::ALL:
+// 0=Torch, 1=SoulTorch, 2=Lantern, 3=SoulLantern, 4=SeaLantern, 5=Glowstone,
+// 6=RedstoneLamp, 7=Froglight, 8=Shroomlight, 9=EndRod, 10=Fire/Lava, 11=Other.
+__device__ __forceinline__ float3 apply_emissive_light_mix(float3 em, uint32_t light_source = 0u) {
     float max_c = fmaxf(em.x, fmaxf(em.y, em.z));
     if (max_c < 1e-5f) return em;
-    // Bucket emissives into warm/green/cool/neutral groups across light_mix[2..5]
-    float mix_val = pt_params.light_mix[2];
-    if (em.z > em.x * 1.15f && em.z > em.y) {
-        mix_val = pt_params.light_mix[3];
-    } else if (em.y > em.x * 1.15f && em.y > em.z * 1.15f) {
+    float mix_val = 1.0f;
+    if (light_source >= 1u && light_source <= 12u) {
+        mix_val = pt_params.light_mix[light_source - 1u];
+    } else if (em.z > em.x * 1.15f && em.z > em.y * 0.95f) {
+        // Cool cyan/blue (sea lanterns, soul lanterns, soul torches)
         mix_val = pt_params.light_mix[4];
+    } else if (em.y > em.x * 1.15f && em.y > em.z * 1.15f) {
+        // Greenish (froglight / glow lichen)
+        mix_val = pt_params.light_mix[7];
     } else if (fabsf(em.x - em.z) < max_c * 0.2f && fabsf(em.x - em.y) < max_c * 0.2f) {
-        mix_val = pt_params.light_mix[5];
+        // Neutral white (end rods, pearlescent froglights, sea lanterns)
+        mix_val = pt_params.light_mix[4];
+    } else {
+        // Warm (torches, lanterns, glowstone, lava, redstone lamps)
+        mix_val = pt_params.light_mix[0];
     }
     return em * fmaxf(mix_val, 0.0f);
+}
+
+__device__ __forceinline__ float3 block_light_tint(uint32_t light_source) {
+    // Cool lights: SoulTorch (2), SoulLantern (4), SeaLantern (5)
+    if (light_source == 2u || light_source == 4u) {
+        return f3(0.45f, 0.95f, 1.15f);
+    }
+    if (light_source == 5u) {
+        return f3(0.78f, 0.98f, 1.05f);
+    }
+    // Neutral white: EndRod (10), Froglight (8)
+    if (light_source == 10u || light_source == 8u) {
+        return f3(1.05f, 0.98f, 0.92f);
+    }
+    // Warm amber: Torch (1), Lantern (3), Glowstone (6), RedstoneLamp (7), Shroomlight (9), Fire/Lava (11)
+    return f3(1.18f, 0.80f, 0.45f);
 }
 
 // ---------------------------------------------------------------------------
@@ -587,6 +613,8 @@ struct RadiancePayload {
     float3 f0;         // specular reflectance at normal incidence
     float sss;         // LabPBR porosity/subsurface hint [0,1]
     float emissive_area;
+    float block_light; // baked Minecraft block light [0..15]
+    uint32_t light_source; // encoded SceneLight id (1..12, 0=none)
     uint32_t flags;
     uint32_t is_entity;
     float3 sky_color;
@@ -725,9 +753,12 @@ extern "C" __global__ void __raygen__pathtrace() {
         bool specular_bounce = true;
         float prev_bsdf_pdf = 0.0f;
         bool in_water = false;
-        bool in_ice = false;
+        uint32_t glass_passes = 0u;
+        static constexpr uint32_t MAX_GLASS_PASSES = 8u;
+        uint32_t bounce = 0u;
+        const uint32_t max_total_steps = max_bounces + MAX_GLASS_PASSES + 2u;
 
-        for (uint32_t bounce = 0; bounce < max_bounces; ++bounce) {
+        for (uint32_t step = 0u; step < max_total_steps && bounce < max_bounces; ++step) {
             RadiancePayload pay{};
             pay.hit = 0;
             uint32_t p0, p1;
@@ -737,7 +768,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                 pt_params.scene,
                 ray_orig,
                 ray_dir,
-                (bounce == 0) ? 1e-3f : 1e-4f,
+                (step == 0u) ? 1e-3f : 1e-4f,
                 1000.0f,
                 0.0f,
                 OptixVisibilityMask(0xff),
@@ -747,10 +778,10 @@ extern "C" __global__ void __raygen__pathtrace() {
                 0, // radiance miss index
                 p0, p1);
 
-            // Apply Beer-Lambert absorption for rays traveling through water or ice/glass.
-            if (pay.hit && (in_water || in_ice)) {
+            // Apply Beer-Lambert absorption for rays traveling through water only (never thin glass).
+            if (pay.hit && in_water) {
                 float dist = fmaxf(pay.t, 0.0f);
-                float3 sigma_a = in_water ? f3(0.42f, 0.14f, 0.08f) : f3(0.18f, 0.07f, 0.04f);
+                float3 sigma_a = f3(0.42f, 0.14f, 0.08f);
                 throughput = throughput * f3(
                     expf(-sigma_a.x * dist),
                     expf(-sigma_a.y * dist),
@@ -758,13 +789,16 @@ extern "C" __global__ void __raygen__pathtrace() {
             }
 
             if (!pay.hit) {
-                float3 sky = eval_sky(ray_dir, specular_bounce || bounce == 0);
+                float3 sky = eval_sky(ray_dir, specular_bounce || bounce == 0u);
                 // Gently lift indirect sky bounce energy so shadowed terrain retains crisp Minecraft detail.
-                if (bounce > 0 && !specular_bounce) {
+                if (bounce > 0u && !specular_bounce) {
                     sky = sky * 1.45f + f3(0.03f, 0.04f, 0.06f);
                 }
+                if (glass_passes > 0u) {
+                    sky = clamp3(sky, 0.0f, 6.0f);
+                }
                 sample_rad = sample_rad + throughput * sky;
-                if (bounce == 0 && s == 0) {
+                if (step == 0u && s == 0u) {
                     first_albedo = clamp3(sky, 0.0f, 1.0f);
                     first_normal = -ray_dir;
                     if (!pt_params.reset_history) {
@@ -790,7 +824,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                 n = geo_n;
             }
 
-            if (bounce == 0 && s == 0) {
+            if (step == 0u && s == 0u) {
                 got_primary_hit = true;
                 primary_hit_t = fminf(pay.t, 220.0f);
                 first_albedo = clamp3(pay.albedo, 0.0f, 1.0f);
@@ -807,8 +841,8 @@ extern "C" __global__ void __raygen__pathtrace() {
 
             // Emissive contribution with balance-heuristic MIS matching power CDF PDF
             if (dot3(pay.emission, pay.emission) > 1e-6f) {
-                float3 mixed_em = apply_emissive_light_mix(pay.emission);
-                if (specular_bounce || bounce == 0 || pt_params.emissive_count == 0 || pt_params.emissive_total_power <= 1e-6f) {
+                float3 mixed_em = apply_emissive_light_mix(pay.emission, pay.light_source);
+                if (specular_bounce || bounce == 0u || pt_params.emissive_count == 0u || pt_params.emissive_total_power <= 1e-6f) {
                     sample_rad = sample_rad + throughput * mixed_em;
                 } else {
                     float cos_l = fmaxf(fabsf(dot3(pay.geo_normal, ray_dir)), 0.01f);
@@ -824,34 +858,78 @@ extern "C" __global__ void __raygen__pathtrace() {
             const bool is_water = (pay.flags & PT_MAT_WATER) != 0u;
             const bool is_glass = (pay.flags & PT_MAT_GLASS) != 0u;
 
-            if (is_water || is_glass) {
-                if (is_water) {
-                    n = perturb_water_normal(pay.pos, n, pt_params.time_secs);
-                    // Keep perturbed normal in the same hemisphere as the incoming ray to avoid grazing TIR traps.
-                    if (dot3(n, -ray_dir) < 0.04f) {
-                        n = normalize3(lerp3(n, geo_n, 0.5f));
+            if (is_glass) {
+                // Architectural thin glass: Schlick Fresnel (IOR 1.5) reflection + straight-through
+                // transmission tinted by glass color, WITHOUT consuming diffuse bounce budget
+                // (up to MAX_GLASS_PASSES) and without Beer-Lambert distance absorption.
+                float cosi = clampf(-dot3(ray_dir, n), 0.0f, 1.0f);
+                constexpr float ior = 1.50f;
+                constexpr float r0 = ((1.0f - ior) / (1.0f + ior)) * ((1.0f - ior) / (1.0f + ior));
+                float fresnel = clampf(r0 + (1.0f - r0) * powf(1.0f - cosi, 5.0f), 0.04f, 0.88f);
+                float3 glass_tint = lerp3(f3(1.0f, 1.0f, 1.0f), pay.albedo, clampf(pay.alpha * 0.75f, 0.05f, 0.75f));
+
+                // Clamped sun specular glint on glass (avoids white firefly sparkles)
+                float3 sun_dir = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
+                if (sun_dir.y > -0.04f && dot3(n, sun_dir) > 0.0f) {
+                    float3 hvec = normalize3(sun_dir - ray_dir);
+                    float spec = powf(fmaxf(dot3(n, hvec), 0.0f), 128.0f);
+                    if (spec > 1e-4f) {
+                        float3 sun_tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), sun_dir, 400.0f);
+                        float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
+                        float3 glint = sun_col * sun_tr * (spec * pt_params.sun_intensity * 1.1f);
+                        sample_rad = sample_rad + throughput * clamp3(glint, 0.0f, 4.0f);
                     }
                 }
-                const bool entering = is_water ? !in_water : !in_ice;
-                float ior = is_water ? 1.333f : 1.50f;
-                float eta = entering ? (1.0f / ior) : ior;
+
+                if (glass_passes < MAX_GLASS_PASSES) {
+                    ++glass_passes;
+                    // Smooth Fresnel reflection vs straight-through pass-through
+                    if (randf(rng) < fresnel * 0.65f) {
+                        // Subtle sky/env reflection without full stochastic firefly spikes
+                        float3 refl_dir = normalize3(reflect3(ray_dir, n));
+                        if (dot3(refl_dir, geo_n) <= 0.0f) {
+                            refl_dir = normalize3(reflect3(ray_dir, geo_n));
+                        }
+                        ray_dir = refl_dir;
+                        ray_orig = offset_ray(pay.pos, geo_n);
+                        throughput = throughput * clampf(0.85f, 0.0f, 1.0f);
+                        specular_bounce = true;
+                        ++bounce;
+                    } else {
+                        // Straight-through transmission: do NOT consume diffuse bounce budget
+                        ray_orig = offset_ray(pay.pos, -geo_n);
+                        throughput = throughput * glass_tint;
+                        specular_bounce = true;
+                    }
+                    continue;
+                }
+                // Past pass-through limit: terminate cleanly instead of turning black
+                sample_rad = sample_rad + throughput * clamp3(eval_sky(ray_dir, false) * 0.35f, 0.0f, 2.0f);
+                break;
+            }
+
+            if (is_water) {
+                n = perturb_water_normal(pay.pos, n, pt_params.time_secs);
+                // Keep perturbed normal in the same hemisphere as the incoming ray to avoid grazing TIR traps.
+                if (dot3(n, -ray_dir) < 0.04f) {
+                    n = normalize3(lerp3(n, geo_n, 0.5f));
+                }
+                const bool entering = !in_water;
+                const float ior = 1.333f;
+                const float eta = entering ? (1.0f / ior) : ior;
                 float cosi = clampf(-dot3(ray_dir, n), 0.0f, 1.0f);
                 float r0 = (1.0f - ior) / (1.0f + ior);
                 r0 = r0 * r0;
                 float fresnel = r0 + (1.0f - r0) * powf(1.0f - cosi, 5.0f);
-                if (is_water) {
-                    fresnel = clampf(fresnel * fmaxf(pt_params.water_reflection, 0.2f) + 0.04f, 0.04f, 0.96f);
-                }
+                fresnel = clampf(fresnel * fmaxf(pt_params.water_reflection, 0.2f) + 0.04f, 0.04f, 0.96f);
 
-                float3 surface_tint = is_water
-                    ? lerp3(f3(0.82f, 0.94f, 0.98f), pay.albedo, 0.15f)
-                    : lerp3(f3(0.92f, 0.96f, 0.98f), pay.albedo, clampf(pay.alpha, 0.15f, 0.85f));
+                float3 surface_tint = lerp3(f3(0.82f, 0.94f, 0.98f), pay.albedo, 0.15f);
 
-                // Direct sun glint on water/glass
+                // Direct sun glint on water
                 float3 sun_dir = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
                 if (entering && sun_dir.y > -0.04f && dot3(n, sun_dir) > 0.0f) {
                     float3 hvec = normalize3(sun_dir - ray_dir);
-                    float spec = powf(fmaxf(dot3(n, hvec), 0.0f), is_water ? 96.0f : 128.0f);
+                    float spec = powf(fmaxf(dot3(n, hvec), 0.0f), 96.0f);
                     if (spec > 1e-4f) {
                         float3 sun_tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), sun_dir, 400.0f);
                         float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
@@ -870,14 +948,11 @@ extern "C" __global__ void __raygen__pathtrace() {
                 } else {
                     ray_dir = normalize3(refr_dir);
                     ray_orig = offset_ray(pay.pos, -geo_n);
-                    if (is_water) {
-                        in_water = !in_water;
-                    } else {
-                        in_ice = !in_ice;
-                    }
+                    in_water = !in_water;
                     throughput = throughput * surface_tint;
                 }
                 specular_bounce = true;
+                ++bounce;
                 continue;
             }
 
@@ -892,6 +967,16 @@ extern "C" __global__ void __raygen__pathtrace() {
             float spec_e = luminance3(f_view);
             float diff_e = luminance3(albedo) * (1.0f - metallic) * (1.0f - spec_e);
             float p_spec = clampf(spec_e / fmaxf(spec_e + diff_e, 1e-5f), (metallic > 0.5f) ? 0.5f : 0.05f, 0.95f);
+
+            // Local block-light GI fill on primary diffuse hits so interiors lit by sea lanterns,
+            // torches, glowstone, lava, and redstone lamps stay cleanly illuminated even when
+            // distant world emissives dominate the global power CDF.
+            if (bounce == 0u && pay.block_light > 0.5f && dot3(pay.emission, pay.emission) < 1e-4f) {
+                float bl_n = clampf(pay.block_light / 15.0f, 0.0f, 1.0f);
+                float bl_curve = powf(bl_n, 2.1f);
+                float3 bl_col = apply_emissive_light_mix(block_light_tint(pay.light_source) * bl_curve, pay.light_source);
+                sample_rad = sample_rad + throughput * albedo * (1.0f - metallic) * bl_col * 1.45f;
+            }
 
             // Direct Sun Next Event Estimation (soft jittered disk) with GGX BRDF, cloud shadow & caustics
             float3 sun_dir = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
@@ -917,44 +1002,52 @@ extern "C" __global__ void __raygen__pathtrace() {
                 }
             }
 
-            // Emissive Triangle Next Event Estimation via Power CDF with balance-heuristic MIS
-            if (pt_params.emissive_count > 0 && pt_params.emissive_cdf != nullptr && pt_params.emissive_total_power > 1e-6f) {
-                uint32_t li = sample_emissive_cdf(randf(rng), pt_params.emissive_cdf, pt_params.emissive_count, pt_params.emissive_total_power);
-                const PtEmissiveTri tri = pt_params.emissives[li];
-                float r1 = sqrtf(randf(rng));
-                float r2 = randf(rng);
-                float bu = 1.0f - r1;
-                float bv = r1 * (1.0f - r2);
-                float bw = r1 * r2;
-                float3 lp = f3(
-                    tri.v0[0]*bu + tri.v1[0]*bv + tri.v2[0]*bw,
-                    tri.v0[1]*bu + tri.v1[1]*bv + tri.v2[1]*bw,
-                    tri.v0[2]*bu + tri.v1[2]*bv + tri.v2[2]*bw);
-                float3 ln = f3(tri.normal[0], tri.normal[1], tri.normal[2]);
-                float3 to_l = lp - pay.pos;
-                float dist2 = dot3(to_l, to_l);
-                if (dist2 > 1e-3f && dist2 < 48.0f * 48.0f) {
-                    float dist = sqrtf(dist2);
-                    float3 ldir = to_l / dist;
-                    float ndl = dot3(n, ldir);
-                    float lnd = fabsf(dot3(ln, ldir));
-                    if (ndl > 0.01f && lnd > 0.01f) {
-                        float3 tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), ldir, dist - 0.05f);
-                        if (dot3(tr, tr) > 1e-5f) {
-                            float p_tri = clampf(tri.power / pt_params.emissive_total_power, 1e-6f, 1.0f);
-                            float pdf_light = p_tri * fmaxf(dist2, 0.08f) / fmaxf(lnd * tri.area, 1e-6f);
-                            float pdf_diff = ndl * PT_INV_PI;
-                            float pdf_spec = pdf_ggx_dir(n, view_dir, ldir, alpha);
-                            float pdf_bsdf = (1.0f - p_spec) * pdf_diff + p_spec * pdf_spec;
-                            float w_nee = balance_heuristic(pdf_light, pdf_bsdf);
+            // Emissive Triangle Next Event Estimation via Power CDF (4 stratified samples) with balance-heuristic MIS
+            if (pt_params.emissive_count > 0u && pt_params.emissive_cdf != nullptr && pt_params.emissive_total_power > 1e-6f) {
+                static constexpr uint32_t NEE_SAMPLES = 4u;
+                const float inv_nee = 1.0f / float(NEE_SAMPLES);
+                float3 nee_sum = f3(0.0f, 0.0f, 0.0f);
+                for (uint32_t ni = 0u; ni < NEE_SAMPLES; ++ni) {
+                    float u_cdf = (float(ni) + randf(rng)) * inv_nee;
+                    uint32_t li = sample_emissive_cdf(u_cdf, pt_params.emissive_cdf, pt_params.emissive_count, pt_params.emissive_total_power);
+                    const PtEmissiveTri tri = pt_params.emissives[li];
+                    float r1 = sqrtf(randf(rng));
+                    float r2 = randf(rng);
+                    float bu = 1.0f - r1;
+                    float bv = r1 * (1.0f - r2);
+                    float bw = r1 * r2;
+                    float3 lp = f3(
+                        tri.v0[0]*bu + tri.v1[0]*bv + tri.v2[0]*bw,
+                        tri.v0[1]*bu + tri.v1[1]*bv + tri.v2[1]*bw,
+                        tri.v0[2]*bu + tri.v1[2]*bv + tri.v2[2]*bw);
+                    float3 ln = f3(tri.normal[0], tri.normal[1], tri.normal[2]);
+                    float3 to_l = lp - pay.pos;
+                    float dist2 = dot3(to_l, to_l);
+                    if (dist2 > 1e-4f && dist2 < 96.0f * 96.0f) {
+                        float dist = sqrtf(dist2);
+                        float3 ldir = to_l / dist;
+                        float ndl = dot3(n, ldir);
+                        float lnd = fabsf(dot3(ln, ldir));
+                        if (ndl > 0.01f && lnd > 0.01f) {
+                            float3 orig_sh = offset_ray(pay.pos, geo_n);
+                            float3 tr = trace_shadow_transmittance(orig_sh, ldir, fmaxf(dist * 0.985f, 1e-3f));
+                            if (dot3(tr, tr) > 1e-5f) {
+                                float p_tri = clampf(tri.power / pt_params.emissive_total_power, 1e-6f, 1.0f);
+                                float pdf_light = p_tri * fmaxf(dist2, 0.08f) / fmaxf(lnd * tri.area, 1e-6f);
+                                float pdf_diff = ndl * PT_INV_PI;
+                                float pdf_spec = pdf_ggx_dir(n, view_dir, ldir, alpha);
+                                float pdf_bsdf = (1.0f - p_spec) * pdf_diff + p_spec * pdf_spec;
+                                float w_nee = balance_heuristic(pdf_light, pdf_bsdf);
 
-                            float3 brdf = eval_ggx_brdf(n, view_dir, ldir, albedo, metallic, f0, alpha);
-                            float3 em = apply_emissive_light_mix(f3(tri.emission[0], tri.emission[1], tri.emission[2]));
-                            float3 contrib = throughput * brdf * em * tr * (ndl * w_nee / fmaxf(pdf_light, 1e-6f));
-                            sample_rad = sample_rad + clamp3(contrib, 0.0f, 14.0f);
+                                float3 brdf = eval_ggx_brdf(n, view_dir, ldir, albedo, metallic, f0, alpha);
+                                float3 em = apply_emissive_light_mix(f3(tri.emission[0], tri.emission[1], tri.emission[2]), 0u);
+                                float3 contrib = throughput * brdf * em * tr * (ndl * w_nee / fmaxf(pdf_light, 1e-6f));
+                                nee_sum = nee_sum + clamp3(contrib, 0.0f, 32.0f);
+                            }
                         }
                     }
                 }
+                sample_rad = sample_rad + nee_sum * inv_nee;
             }
 
             // Choose indirect bounce lobe: GGX specular or cosine-weighted diffuse
@@ -1001,7 +1094,7 @@ extern "C" __global__ void __raygen__pathtrace() {
             }
 
             // Russian roulette after bounce 1
-            if (bounce >= 1) {
+            if (bounce >= 1u) {
                 float p = clampf(fmaxf(throughput.x, fmaxf(throughput.y, throughput.z)), 0.1f, 0.92f);
                 if (randf(rng) > p) break;
                 throughput = throughput / p;
@@ -1009,6 +1102,7 @@ extern "C" __global__ void __raygen__pathtrace() {
 
             ray_orig = offset_ray(pay.pos, is_trans ? -geo_n : geo_n);
             ray_dir = next_dir;
+            ++bounce;
         }
 
         // Volumetric height-fog single scattering & god rays (stratified jittered shadow marching)
@@ -1091,7 +1185,9 @@ extern "C" __global__ void __closesthit__terrain() {
         srgb_to_linear_c(float((te >> 16) & 255u) / 255.0f));
     float emissive = float((te >> 24) & 255u) / 255.0f;
 
-    uint32_t flags = (v0.normal_ao_light >> 24) & 255u;
+    float block_light = float((v0.normal_ao_light >> 16) & 15u);
+    uint32_t flags = (v0.normal_ao_light >> 24) & 15u;
+    uint32_t light_source = (v0.normal_ao_light >> 28) & 15u;
     float4 tex = ((flags & PT_MAT_LOD) != 0u)
         ? make_float4(1.0f, 1.0f, 1.0f, 1.0f)
         : sample_atlas(u, v, tile_id);
@@ -1109,7 +1205,7 @@ extern "C" __global__ void __closesthit__terrain() {
     float metallic = 0.0f;
     float3 f0 = f3(0.04f, 0.04f, 0.04f);
     float sss = 0.0f;
-    float3 emission = (emissive > 0.01f) ? (albedo * (emissive * 5.2f)) : f3(0.0f, 0.0f, 0.0f);
+    float3 emission = (emissive > 0.01f) ? (albedo * (emissive * PT_EMISSIVE_SCALE)) : f3(0.0f, 0.0f, 0.0f);
 
     if ((flags & PT_MAT_LOD) == 0u && (flags & PT_MAT_WATER) == 0u) {
         // LabPBR 1.3 Normal Map: RG -> tangent-space normal perturbation (reconstruct Z)
@@ -1161,7 +1257,7 @@ extern "C" __global__ void __closesthit__terrain() {
             if (a_u < 255u) {
                 float em_tex = float(a_u) / 254.0f;
                 if (em_tex > 0.01f) {
-                    emission = emission + albedo * (em_tex * 5.2f);
+                    emission = emission + albedo * (em_tex * PT_EMISSIVE_SCALE);
                 }
             }
         }
@@ -1197,6 +1293,8 @@ extern "C" __global__ void __closesthit__terrain() {
     pay->f0 = f0;
     pay->sss = sss;
     pay->emissive_area = raw_geo_len * 0.5f;
+    pay->block_light = block_light;
+    pay->light_source = light_source;
     pay->flags = flags;
     pay->is_entity = 0u;
     pay->emission = emission;
@@ -1293,6 +1391,8 @@ extern "C" __global__ void __closesthit__entity() {
     pay->f0 = f3(0.04f, 0.04f, 0.04f);
     pay->sss = 0.0f;
     pay->emissive_area = 0.0f;
+    pay->block_light = 0.0f;
+    pay->light_source = 0u;
     pay->flags = 0u;
     pay->is_entity = 1u;
     pay->emission = ent_emission;

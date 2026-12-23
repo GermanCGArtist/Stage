@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
@@ -10,25 +11,34 @@ use crate::anvil::{ChunkKey, RegionFiles, SavedChunk, SavedWorld, StateIds, dist
 use crate::store::WorldStore;
 
 type Search = (ChunkKey, u32);
-const VIEW_BATCH: usize = 32;
+/// Large decode batches keep all Rayon worker cores saturated while reading `.mca` regions.
+const DECODE_BATCH: usize = 256;
+/// Generous bounded channel prevents the background reader from stalling on main-thread frame time.
+const CHANNEL_CAP: usize = 1024;
+/// Maximum decoded chunks drained into `WorldStore` per frame tick.
+const POLL_DRAIN_CAP: usize = 256;
 
 pub(crate) struct SavedTerrain {
     world: Arc<SavedWorld>,
     states: Arc<StateIds>,
+    pool: Arc<rayon::ThreadPool>,
     search: Option<Search>,
     pending: Option<Receiver<SavedChunk>>,
+    target_chunks: Arc<AtomicUsize>,
     dirty: bool,
     last_error: Option<String>,
     failed_chunks: usize,
 }
 
 impl SavedTerrain {
-    pub fn new(world: SavedWorld, version: &str) -> Self {
+    pub fn new(world: SavedWorld, version: &str, pool: Arc<rayon::ThreadPool>) -> Self {
         Self {
             world: Arc::new(world),
             states: Arc::new(StateIds::new(version)),
+            pool,
             search: None,
             pending: None,
+            target_chunks: Arc::new(AtomicUsize::new(0)),
             dirty: true,
             last_error: None,
             failed_chunks: 0,
@@ -50,7 +60,15 @@ impl SavedTerrain {
     pub fn failed_chunks(&self) -> usize {
         self.failed_chunks
     }
+    pub fn target_chunks(&self) -> usize {
+        self.target_chunks.load(Ordering::Relaxed)
+    }
+    pub fn region_coords(&self) -> Vec<(i32, i32)> {
+        self.world.region_coords()
+    }
 
+    /// Returns `true` when the active search window restarted (requiring a full mesh tier scan).
+    /// Newly streamed chunks are already marked dirty in `WorldStore` for O(dirty) meshing.
     pub fn poll(&mut self, store: &mut WorldStore, center: ChunkKey, radius: u32) -> bool {
         // Avoid restarting disk reads on every camera boundary crossing in flight.
         let moved = self.search.is_none_or(|(previous, previous_radius)| {
@@ -67,9 +85,13 @@ impl SavedTerrain {
             self.search = Some((center, radius));
             self.dirty = false;
             let skip: HashSet<_> = store.chunk_coords().into_iter().collect();
-            let (send, receive) = bounded(VIEW_BATCH);
+            let already_loaded = skip.len();
+            self.target_chunks.store(already_loaded, Ordering::Relaxed);
+            let (send, receive) = bounded(CHANNEL_CAP);
             let world = Arc::clone(&self.world);
             let states = Arc::clone(&self.states);
+            let pool = Arc::clone(&self.pool);
+            let target_chunks = Arc::clone(&self.target_chunks);
             match thread::Builder::new()
                 .name("stage-world-reader".into())
                 .spawn(move || {
@@ -77,15 +99,19 @@ impl SavedTerrain {
                         .nearby(center, radius)
                         .filter(|loc| !skip.contains(&loc.key))
                         .collect();
-                    // Decompress & decode Anvil chunks in parallel with per-thread RegionFiles caches.
-                    for batch in locations.chunks(VIEW_BATCH) {
-                        let decoded: Vec<SavedChunk> = batch
-                            .par_iter()
-                            .map_init(RegionFiles::default, |files, &location| {
-                                read(&world, &states, files, location).ok()
-                            })
-                            .flatten()
-                            .collect();
+                    target_chunks.store(already_loaded + locations.len(), Ordering::Relaxed);
+                    // Decompress & decode Anvil chunks in parallel across the dedicated worker pool
+                    // with per-thread RegionFiles handle caches.
+                    for batch in locations.chunks(DECODE_BATCH) {
+                        let decoded: Vec<SavedChunk> = pool.install(|| {
+                            batch
+                                .par_iter()
+                                .map_init(RegionFiles::default, |files, &location| {
+                                    read(&world, &states, files, location).ok()
+                                })
+                                .flatten()
+                                .collect()
+                        });
                         for chunk in decoded {
                             if send.send(chunk).is_err() {
                                 return;
@@ -103,8 +129,7 @@ impl SavedTerrain {
         let Some(pending) = &self.pending else {
             return restart;
         };
-        let mut changed = restart;
-        for _ in 0..VIEW_BATCH {
+        for _ in 0..POLL_DRAIN_CAP {
             match pending.try_recv() {
                 Ok(chunk) => {
                     if distance(center, chunk.key) > radius
@@ -116,7 +141,6 @@ impl SavedTerrain {
                         self.pending = None;
                         break;
                     }
-                    changed = true;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -125,7 +149,7 @@ impl SavedTerrain {
                 }
             }
         }
-        changed
+        restart
     }
 
     /// Deterministic loading for export. The first frame at a camera location

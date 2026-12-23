@@ -158,6 +158,8 @@ impl Default for PathTracerFrameParams {
 /// Timing and resolution telemetry reported by a path-traced frame.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PathTracerStats {
+    /// Host+GPU IAS build / dynamic entity slot update time (ms).
+    pub ias_ms: f32,
     /// Pure GPU path-tracing kernel time (ms).
     pub trace_ms: f32,
     /// Pure GPU AI denoiser / upscale time (ms).

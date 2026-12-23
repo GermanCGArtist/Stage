@@ -228,6 +228,7 @@ typedef struct StageNvPtConfig {
 } StageNvPtConfig;
 
 typedef struct StageNvPtStats {
+    float ias_ms;
     float trace_ms;
     float denoise_ms;
     float total_ms;

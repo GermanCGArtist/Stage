@@ -440,7 +440,10 @@ mod tests {
     fn particle_generation_is_deterministic() {
         let weather = test_weather(WeatherKind::Rain, 0.8);
         let wind = WindSettings::default();
-        let settings = ParticleSettings::default();
+        let settings = ParticleSettings {
+            enabled: true,
+            ..Default::default()
+        };
         let a = build_particle_mesh(
             [10.0, 72.0, -5.0],
             [1.0, 0.0, 0.0],
@@ -526,10 +529,16 @@ mod tests {
         let weather = test_weather(WeatherKind::Snow, 0.9);
         let wind = WindSettings::default();
 
-        let mut d1 = ParticleSettings::default();
-        d1.density = 1.0;
-        let mut d2 = ParticleSettings::default();
-        d2.density = 2.0;
+        let d1 = ParticleSettings {
+            enabled: true,
+            density: 1.0,
+            ..Default::default()
+        };
+        let d2 = ParticleSettings {
+            enabled: true,
+            density: 2.0,
+            ..Default::default()
+        };
 
         let m1 = build_particle_mesh(
             [0.0, 70.0, 0.0],
@@ -556,9 +565,12 @@ mod tests {
             m1.particle_count
         );
 
-        let mut capped = ParticleSettings::default();
-        capped.density = 5.0;
-        capped.max_particles = 512;
+        let capped = ParticleSettings {
+            enabled: true,
+            density: 5.0,
+            max_particles: 512,
+            ..Default::default()
+        };
         let mc = build_particle_mesh(
             [0.0, 70.0, 0.0],
             [1.0, 0.0, 0.0],
@@ -582,7 +594,10 @@ mod tests {
     fn embers_and_fireflies_emit_emissive_vertices_and_valid_indices() {
         let weather = test_weather(WeatherKind::Clear, 0.0);
         let wind = WindSettings::default();
-        let settings = ParticleSettings::default();
+        let settings = ParticleSettings {
+            enabled: true,
+            ..Default::default()
+        };
         let mesh = build_particle_mesh(
             [0.0, 68.0, 0.0],
             [1.0, 0.0, 0.0],

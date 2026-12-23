@@ -1406,7 +1406,7 @@ pub struct ParticleSettings {
 impl Default for ParticleSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             density: 1.0,
             max_particles: 25_000,
             rain: 1.0,
@@ -2314,7 +2314,7 @@ mod tests {
         assert_eq!(loaded.look.weather.kind, WeatherKind::Clear);
         assert!((loaded.look.waves.speed - 1.0).abs() < 1e-5);
         assert!((loaded.look.wind.direction_deg - 35.0).abs() < 1e-5);
-        assert!(loaded.look.particles.enabled);
+        assert!(!loaded.look.particles.enabled);
         assert_eq!(loaded.look.particles.max_particles, 25_000);
     }
 }

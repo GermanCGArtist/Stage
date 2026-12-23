@@ -363,7 +363,7 @@ fn mesh_section_direction_greedy(
                     } else {
                         hood.get_block(lx, wy + 1, lz)
                     };
-                    !registry.get(above_sid).is_water()
+                    !registry.get(above_sid).is_water_or_waterlogged()
                 } else {
                     false
                 };
@@ -524,7 +524,7 @@ fn should_cull_face(
     if neighbor_vis.occludes_neighbor() {
         return true;
     }
-    if vis.is_water() && neighbor_vis.is_water() {
+    if vis.is_water() && neighbor_vis.is_water_or_waterlogged() {
         return true;
     }
     if vis.render_layer == RenderLayer::Translucent && neighbor_sid == sid {
@@ -1044,6 +1044,92 @@ mod tests {
             v5.ao_byte(),
             240,
             "upper stacked plant seam must not receive grounding darkening"
+        );
+    }
+
+    #[test]
+    fn water_culls_faces_adjacent_to_underwater_plants_and_waterlogged_blocks() {
+        use stage_assets::BLOCK_FLAG_WATER;
+        use stage_assets::models::BLOCK_FLAG_WATERLOGGED;
+
+        let water = BlockVisual {
+            render_layer: RenderLayer::Translucent,
+            face_textures: [1; 6],
+            face_tint_mask: 0b0011_1111,
+            tint_kind: TintKind::Water,
+            emissive: 0,
+            lod_color: [63, 118, 228, 210],
+            flags: BLOCK_FLAG_WATER | BLOCK_FLAG_FULL_CUBE,
+            quad_start: 0,
+            quad_count: 0,
+        };
+        let kelp = BlockVisual {
+            render_layer: RenderLayer::Cutout,
+            face_textures: [2; 6],
+            face_tint_mask: 0,
+            tint_kind: TintKind::None,
+            emissive: 0,
+            lod_color: [40, 120, 40, 255],
+            flags: BLOCK_FLAG_FOLIAGE | BLOCK_FLAG_WATERLOGGED,
+            quad_start: 0,
+            quad_count: 0,
+        };
+        let registry =
+            BlockRegistryVisuals::from_raw(vec![BlockVisual::AIR, water, kelp], vec![], vec![]);
+
+        // Fill a 3x3x3 cube of water with a kelp column in the center (8, 5..=7, 8).
+        let mut sec_water_only = ChunkSection::empty(0);
+        let mut sec_with_kelp = ChunkSection::empty(0);
+        for y in 5..=7 {
+            for z in 7..=9 {
+                for x in 7..=9 {
+                    sec_water_only.set_block(x, y, z, 1);
+                    sec_with_kelp.set_block(x, y, z, 1);
+                }
+            }
+        }
+        for y in 5..=7 {
+            sec_with_kelp.set_block(8, y, 8, 2);
+        }
+
+        let mut store_a = WorldStore::new(true, 1024);
+        store_a.insert_chunk(DecodedChunk {
+            cx: 0,
+            cz: 0,
+            min_y: 0,
+            sections: vec![sec_water_only],
+        });
+        let mesh_a = mesh_chunk_full(&store_a.neighborhood(0, 0).unwrap(), &registry);
+
+        let mut store_b = WorldStore::new(true, 1024);
+        store_b.insert_chunk(DecodedChunk {
+            cx: 0,
+            cz: 0,
+            min_y: 0,
+            sections: vec![sec_with_kelp],
+        });
+        let mesh_b = mesh_chunk_full(&store_b.neighborhood(0, 0).unwrap(), &registry);
+
+        // Water around the kelp column MUST cull its shared faces instead of drawing opaque vertical walls!
+        // Because the center kelp column is removed from the top water layer too, only the outer shell
+        // exists, and crucially NO internal vertical wall vertices appear at x=8..9, z=8..9.
+        let side_wall_verts = mesh_b
+            .translucent
+            .vertices
+            .iter()
+            .filter(|v| v.normal_id() >= 2 && v.normal_id() <= 5)
+            .filter(|v| v.pos[0] >= 8.0 && v.pos[0] <= 9.0 && v.pos[2] >= 8.0 && v.pos[2] <= 9.0)
+            .count();
+        assert_eq!(
+            side_wall_verts, 0,
+            "adjacent water blocks must not draw vertical walls around kelp column"
+        );
+        // Removing the center cell splits the 3x3 top and bottom faces from 1 quad (4 verts)
+        // each into a 4-quad ring (16 verts) each = +24 verts total, with ZERO side wall verts.
+        assert_eq!(
+            mesh_b.translucent.vertices.len(),
+            mesh_a.translucent.vertices.len() + 24,
+            "only the top/bottom 3x3 ring split should change water vertex count"
         );
     }
 }

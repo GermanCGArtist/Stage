@@ -233,6 +233,11 @@ impl PendingGpuUploads {
         self.entries.is_empty()
     }
 
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -356,6 +361,7 @@ pub struct SessionEngine {
     // FPS tracking
     last_frame_instant: Instant,
     smoothed_fps: f32,
+    last_upload_ms: f32,
 
     // Background export job handle
     pub active_export: Option<ActiveExportJob>,
@@ -402,6 +408,7 @@ impl SessionEngine {
             last_world_settings_sig: (0, 0, false, false, 0, 0, 0),
             last_frame_instant: Instant::now(),
             smoothed_fps: 120.0,
+            last_upload_ms: 0.0,
             active_export: None,
         }
     }
@@ -434,6 +441,59 @@ impl SessionEngine {
                 ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
             )
         })
+    }
+
+    /// Time spent draining GPU chunk uploads on the most recent frame (milliseconds).
+    pub fn last_upload_ms(&self) -> f32 {
+        self.last_upload_ms
+    }
+
+    /// Number of meshed chunks currently queued for GPU upload.
+    pub fn pending_upload_count(&self) -> usize {
+        self.pending_gpu_uploads.len()
+    }
+
+    /// Time spent rendering the most recent viewport frame (milliseconds).
+    pub fn last_render_ms(&self) -> f32 {
+        self.renderer.lock().last_render_ms()
+    }
+
+    /// Stats from the most recent hardware path-traced frame, if any.
+    pub fn pt_stats(&self) -> Option<stage_render::PathTracerStats> {
+        self.renderer.lock().pt_stats()
+    }
+
+    /// Cleanly detaches and drops the hardware path tracer backend before GPU shutdown.
+    pub fn detach_path_tracer(&self) {
+        self.renderer.lock().detach_path_tracer();
+    }
+
+    /// Returns `(loaded_chunks, target_chunks)` for world streaming progress UI.
+    pub fn world_loading_progress(&self) -> (usize, usize) {
+        self.world
+            .as_ref()
+            .map_or((0, 0), WorldMeshManager::loading_progress)
+    }
+
+    /// Number of background chunk meshing jobs still in flight.
+    pub fn world_pending_mesh_jobs(&self) -> usize {
+        self.world
+            .as_ref()
+            .map_or(0, WorldMeshManager::pending_mesh_jobs)
+    }
+
+    /// Saved `.mca` region coordinates `(rx, rz)` discovered in the open world.
+    pub fn world_saved_region_coords(&self) -> Vec<(i32, i32)> {
+        self.world
+            .as_ref()
+            .map_or_else(Vec::new, WorldMeshManager::saved_region_coords)
+    }
+
+    /// Summary of loaded chunks `(cx, cz, surface_y)` for minimap rendering.
+    pub fn world_loaded_chunk_summary(&self) -> Vec<(i32, i32, i16)> {
+        self.world
+            .as_ref()
+            .map_or_else(Vec::new, WorldMeshManager::loaded_chunk_summary)
     }
 
     /// Non-blocking poll for a completed background FFmpeg/encoder probe.
@@ -894,22 +954,33 @@ impl SessionEngine {
         }
     }
 
-    /// Time-budgeted GPU chunk upload drainer (`<= 24` uploads or `<= 2.5 ms` per frame),
-    /// prioritizing chunks closest to the camera for smooth frame pacing while streaming!
+    /// Time-budgeted GPU chunk upload drainer, prioritizing chunks closest to the camera.
+    /// Uses an 8 ms / 256-chunk burst budget when a large backlog is queued (e.g. initial load
+    /// or high render distance) and a 6 ms / 128-chunk budget during steady-state streaming.
     fn drain_budgeted_gpu_uploads(&mut self, cam_pos: Vec3) {
         if self.pending_gpu_uploads.is_empty() {
+            self.last_upload_ms = 0.0;
             return;
         }
+        let backlog = self.pending_gpu_uploads.len();
+        let (max_uploads, budget_secs) = if backlog > 64 {
+            (256usize, 0.008_f32)
+        } else {
+            (128usize, 0.006_f32)
+        };
         let start = Instant::now();
         let mut uploaded = 0usize;
         let mut r = self.renderer.lock();
         while let Some(up) = self.pending_gpu_uploads.pop_nearest(cam_pos) {
             r.upload_chunk(&self.device, up, cam_pos);
             uploaded += 1;
-            if uploaded >= 24 || start.elapsed().as_secs_f32() >= 0.0025 {
+            if uploaded >= max_uploads
+                || (uploaded % 4 == 0 && start.elapsed().as_secs_f32() >= budget_secs)
+            {
                 break;
             }
         }
+        self.last_upload_ms = start.elapsed().as_secs_f32() * 1000.0;
     }
 
     /// Per-frame studio pump: sends non-blocking coalescing seek requests to `AsyncReplayStream`,
@@ -997,7 +1068,7 @@ impl SessionEngine {
             }
         }
         if let Some(world) = &mut self.world {
-            let updates = world.schedule_and_poll(camera.position, 32);
+            let updates = world.schedule_and_poll(camera.position, 64);
             if !updates.is_empty() {
                 if !updates.removals.is_empty() {
                     let mut r = self.renderer.lock();

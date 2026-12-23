@@ -659,6 +659,11 @@ pub struct StageRenderer {
     pt_accum_key: u64,
     pt_accum_size: (u32, u32),
     pt_scene_rev: u64,
+    pt_entities_cleared: bool,
+    pt_last_stats: Option<PathTracerStats>,
+    pt_last_render_ms: f32,
+    pt_last_launch: Option<std::time::Instant>,
+    last_render_ms: f32,
     scene_depth_bgl: wgpu::BindGroupLayout,
     gizmo_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
@@ -1647,6 +1652,11 @@ impl StageRenderer {
             pt_accum_key: 0,
             pt_accum_size: (0, 0),
             pt_scene_rev: 0,
+            pt_entities_cleared: true,
+            pt_last_stats: None,
+            pt_last_render_ms: 0.0,
+            pt_last_launch: None,
+            last_render_ms: 0.0,
             scene_depth_bgl,
             gizmo_pipeline,
             particle_pipeline,
@@ -2049,13 +2059,14 @@ impl StageRenderer {
     }
 
     pub fn upload_chunk(&mut self, device: &wgpu::Device, upload: ChunkMeshUpload, cam_pos: Vec3) {
-        if let Some(pt) = &mut self.path_tracer
-            && matches!(upload.kind, MeshKind::Full)
-            && let Err(err) = pt.upsert_chunk(&upload)
-        {
-            tracing::warn!("Path tracer chunk upload failed: {err:#}");
+        if matches!(upload.kind, MeshKind::Full) {
+            if let Some(pt) = &mut self.path_tracer
+                && let Err(err) = pt.upsert_chunk(&upload)
+            {
+                tracing::warn!("Path tracer chunk upload failed: {err:#}");
+            }
+            self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
-        self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         self.arena.upload_chunk(device, upload, cam_pos);
     }
 
@@ -2096,6 +2107,9 @@ impl StageRenderer {
         self.pt_accum_samples = 0;
         self.pt_accum_key = 0;
         self.pt_accum_size = (0, 0);
+        self.pt_entities_cleared = true;
+        self.pt_last_stats = None;
+        self.pt_last_launch = None;
     }
 
     pub fn supports_ray_tracing(&self) -> bool {
@@ -2106,8 +2120,49 @@ impl StageRenderer {
     pub fn set_path_tracer(&mut self, backend: Option<Box<dyn PathTracerBackend>>) {
         self.path_tracer = backend;
         self.pt_prev_view_proj = None;
+        self.pt_prev_inv_view_proj = None;
+        self.pt_prev_camera_pos = None;
         self.pt_frame_index = 0;
+        self.pt_accum_frames = 0;
+        self.pt_accum_samples = 0;
+        self.pt_accum_key = 0;
+        self.pt_accum_size = (0, 0);
+        self.pt_entities_cleared = true;
+        self.pt_last_stats = None;
+        self.pt_last_render_ms = 0.0;
+        self.pt_last_launch = None;
         self.skin_gpu.cpu_dirty = true;
+    }
+
+    /// Cleanly detaches and drops the hardware path tracer backend so OptiX tears down
+    /// safely before the wgpu device and window context exit.
+    pub fn detach_path_tracer(&mut self) {
+        if let Some(mut pt) = self.path_tracer.take() {
+            pt.clear_entities();
+            pt.clear_chunks();
+        }
+        self.pt_prev_view_proj = None;
+        self.pt_prev_inv_view_proj = None;
+        self.pt_prev_camera_pos = None;
+        self.pt_frame_index = 0;
+        self.pt_accum_frames = 0;
+        self.pt_accum_samples = 0;
+        self.pt_accum_key = 0;
+        self.pt_accum_size = (0, 0);
+        self.pt_entities_cleared = true;
+        self.pt_last_stats = None;
+        self.pt_last_render_ms = 0.0;
+        self.pt_last_launch = None;
+    }
+
+    /// Time spent rendering the most recent viewport frame (milliseconds).
+    pub fn last_render_ms(&self) -> f32 {
+        self.last_render_ms
+    }
+
+    /// Stats reported by the most recent hardware path-traced frame, if any.
+    pub fn pt_stats(&self) -> Option<PathTracerStats> {
+        self.pt_last_stats
     }
 
     pub fn supports_path_tracing(&self) -> bool {
@@ -2156,7 +2211,10 @@ impl StageRenderer {
             &frame.look.particles,
         );
         if frame.entities.is_empty() && particles.is_empty() {
-            pt.clear_entities();
+            if !self.pt_entities_cleared {
+                pt.clear_entities();
+                self.pt_entities_cleared = true;
+            }
         } else {
             let (mut ent_verts, mut ent_inds) = if frame.entities.is_empty() {
                 (Vec::new(), Vec::new())
@@ -2185,8 +2243,11 @@ impl StageRenderer {
                 skin_count,
             }) {
                 tracing::warn!("Path tracer entity upload failed: {err:#}");
-            } else if skin_atlas_rgba.is_some() {
-                self.skin_gpu.cpu_dirty = false;
+            } else {
+                self.pt_entities_cleared = false;
+                if skin_atlas_rgba.is_some() {
+                    self.skin_gpu.cpu_dirty = false;
+                }
             }
         }
         let aspect = width as f32 / height.max(1) as f32;
@@ -2261,7 +2322,13 @@ impl StageRenderer {
             wind_direction_deg: frame.look.wind.direction_deg,
             wind_gustiness: frame.look.wind.gustiness,
         };
+        let t0 = std::time::Instant::now();
         let stats = pt.render_frame(width, height, &params, config, out_rgba16f)?;
+        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.pt_last_render_ms = elapsed_ms;
+        self.last_render_ms = elapsed_ms;
+        self.pt_last_stats = Some(stats);
+        self.pt_last_launch = Some(std::time::Instant::now());
         self.pt_prev_view_proj = Some(view_proj);
         self.pt_prev_inv_view_proj = Some(inv_view_proj);
         self.pt_prev_camera_pos = Some(frame.camera.position);
@@ -2628,6 +2695,16 @@ impl StageRenderer {
             mix(&mut key, u64::from(max_bounces));
             mix(&mut key, u64::from(spp_per_pass));
             mix(&mut key, u64::from(max_samples));
+            mix(&mut key, u64::from(pt_cfg.dof_enabled));
+            mix(&mut key, pt_cfg.dof_f_stop.to_bits() as u64);
+            mix(&mut key, pt_cfg.dof_focal_distance.to_bits() as u64);
+            mix(&mut key, u64::from(pt_cfg.dof_aperture_blades));
+            mix(&mut key, pt_cfg.bloom_intensity.to_bits() as u64);
+            mix(&mut key, pt_cfg.bloom_threshold.to_bits() as u64);
+            mix(&mut key, pt_cfg.caustics_strength.to_bits() as u64);
+            mix(&mut key, u64::from(pt_cfg.volumetric_fog_steps));
+            mix(&mut key, u64::from(frame.look.particles.enabled));
+            mix(&mut key, frame.look.weather.intensity.to_bits() as u64);
             mix(&mut key, frame.entities.len() as u64);
             for ent in &frame.entities {
                 mix(&mut key, ent.id as u32 as u64);
@@ -2636,7 +2713,6 @@ impl StageRenderer {
                 }
                 mix(&mut key, ent.yaw_rad.to_bits() as u64);
                 mix(&mut key, ent.pitch_rad.to_bits() as u64);
-                mix(&mut key, ent.limb_swing.to_bits() as u64);
             }
 
             let moved = key != self.pt_accum_key || self.pt_accum_size != (w, h);
@@ -2650,9 +2726,25 @@ impl StageRenderer {
             let converged = !moved && self.pt_accum_samples >= max_samples;
             if converged {
                 // Skip GPU trace, D2H readback, and H2D texture re-upload; `_hdr_scene_tex` already holds the converged frame.
+                self.write_pt_post_uniforms(queue, w, h, frame, fxaa_convert_to_linear);
                 self.encode_bloom(encoder, frame);
                 self.encode_sdr_tonemap(encoder);
                 return;
+            }
+
+            // Pace progressive OptiX launches when frames are heavy (> 35 ms) so egui stays
+            // responsive at 60 FPS while presenting the cached HDR target on intermediate UI frames.
+            if !moved && self.pt_accum_frames >= 1 && self.pt_last_render_ms > 35.0 {
+                let min_interval_ms = (self.pt_last_render_ms * 0.5).clamp(16.0, 250.0);
+                if self
+                    .pt_last_launch
+                    .is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < min_interval_ms)
+                {
+                    self.write_pt_post_uniforms(queue, w, h, frame, fxaa_convert_to_linear);
+                    self.encode_bloom(encoder, frame);
+                    self.encode_sdr_tonemap(encoder);
+                    return;
+                }
             }
 
             let mut buf = std::mem::take(&mut self.pt_upload_buf);
@@ -2714,11 +2806,13 @@ impl StageRenderer {
             }
             self.pt_upload_buf = buf;
             if ok {
+                self.write_pt_post_uniforms(queue, w, h, frame, fxaa_convert_to_linear);
                 self.encode_bloom(encoder, frame);
                 self.encode_sdr_tonemap(encoder);
                 return;
             }
         }
+        let raster_t0 = std::time::Instant::now();
         self.encode_scene(
             device,
             queue,
@@ -2732,6 +2826,72 @@ impl StageRenderer {
         );
         self.encode_bloom(encoder, frame);
         self.encode_sdr_tonemap(encoder);
+        self.last_render_ms = raster_t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// Writes `frame_uniform_buf` for Path Tracing post-processing so bloom, lens effects
+    /// (streaks, flares, vignette, chromatic aberration), color grading, exposure, tonemapper,
+    /// and FXAA sRGB conversion match Raster mode identically.
+    fn write_pt_post_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        frame: &RenderFrameParams,
+        fxaa_convert_to_linear: bool,
+    ) {
+        let aspect = w as f32 / h.max(1) as f32;
+        let sun_dir = compute_sun_direction(&frame.look);
+        let vanilla = frame.look.style == stage_types::VisualStyle::Vanilla;
+        let (zen, hor, sun_col, sun_int) = Self::compute_sky_palette(&frame.look, sun_dir);
+        let lens = frame.look.lens;
+        let (streak_y, streak_x) = lens.streak_angle_deg.to_radians().sin_cos();
+        let tm_id = match frame.look.tonemapper {
+            TonemapperKind::AgxPunchy => 0.0,
+            TonemapperKind::AcesFilmic => 1.0,
+            TonemapperKind::KhronosPbrNeutral => 2.0,
+            TonemapperKind::ReinhardExtended => 3.0,
+            TonemapperKind::AgX => 4.0,
+        };
+        let uniforms = FrameUniforms {
+            camera_pos_time: [
+                frame.camera.position.x,
+                frame.camera.position.y,
+                frame.camera.position.z,
+                frame.time_secs,
+            ],
+            sun_dir_tod: [sun_dir.x, sun_dir.y, sun_dir.z, frame.look.time_of_day],
+            sun_color_intensity: [sun_col[0], sun_col[1], sun_col[2], sun_int],
+            sky_zenith_rain: [zen[0], zen[1], zen[2], frame.look.weather_rain],
+            sky_horizon_fog: [hor[0], hor[1], hor[2], frame.look.fog_density],
+            grade_params: [
+                frame.look.exposure_ev,
+                frame.look.vibrance,
+                frame.look.saturation,
+                frame.look.contrast,
+            ],
+            post_params: [
+                frame.look.bloom_intensity,
+                tm_id,
+                if fxaa_convert_to_linear { 1.0 } else { 0.0 },
+                (frame.render_distance_chunks.max(8) as f32) * 16.0,
+            ],
+            viewport_depth: [1.0 / w as f32, 1.0 / h as f32, 0.0, 0.0],
+            lens_effects: [
+                lens.streaks.clamp(0.0, 1.0),
+                lens.flares.clamp(0.0, 1.0),
+                lens.vignette.clamp(0.0, 1.0),
+                lens.chromatic_aberration.clamp(0.0, 1.0),
+            ],
+            lens_style: [
+                streak_x / aspect.max(0.05),
+                streak_y,
+                f32::from(vanilla),
+                1.0,
+            ],
+            ..FrameUniforms::default()
+        };
+        queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
     /// Draws every sample of an offscreen frame and leaves the averaged scene in the HDR target.
@@ -3645,6 +3805,7 @@ impl StageRenderer {
             }
             self.pt_upload_buf = buf;
             if ok {
+                self.write_pt_post_uniforms(queue, w, h, frame, false);
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("stage_offscreen_pt_hdr_enc"),
                 });

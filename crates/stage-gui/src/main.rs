@@ -21,9 +21,11 @@ use stage_ui::{self as theme, ButtonTone, Palette, ThemePreset};
 use stage_ui_inspector::{InspectorAction, InspectorTab, show_inspector};
 use stage_ui_left_rail::{LeftRailAction, LeftTab, show_left_rail};
 use stage_ui_modals::export_modal::{self, ExportModalAction, ExportModalState, show_export_modal};
+use stage_ui_modals::minimap::{MinimapAction, MinimapSnapshot, MinimapState, show_minimap_window};
 use stage_ui_modals::mub_import_modal::{
     MubImportAction, MubImportModalState, show_mub_import_modal,
 };
+use stage_ui_modals::perf_overlay::{PerfMonitorState, PerfSnapshot, show_perf_monitor};
 use stage_ui_timeline::{TimelineAction, TimelineSelection, TimelineUiState, show_timeline_dock};
 use stage_ui_viewport::{ViewportAction, ViewportState, show_viewport};
 
@@ -56,6 +58,14 @@ struct StageApp {
     export_state: ExportModalState,
     show_mub_modal: bool,
     mub_modal_state: MubImportModalState,
+    show_minimap: bool,
+    minimap_state: MinimapState,
+    minimap_regions_cache: Vec<(i32, i32)>,
+    minimap_chunks_cache: Vec<(i32, i32, i16)>,
+    minimap_last_refresh: Instant,
+    show_perf_monitor: bool,
+    perf_state: PerfMonitorState,
+    last_update_instant: Instant,
     status_notice: Option<String>,
 
     // Background non-blocking task receivers
@@ -135,6 +145,14 @@ impl StageApp {
             export_state,
             show_mub_modal: cli.open_mub_modal,
             mub_modal_state: MubImportModalState::default(),
+            show_minimap: false,
+            minimap_state: MinimapState::default(),
+            minimap_regions_cache: Vec::new(),
+            minimap_chunks_cache: Vec::new(),
+            minimap_last_refresh: Instant::now() - std::time::Duration::from_secs(10),
+            show_perf_monitor: false,
+            perf_state: PerfMonitorState::default(),
+            last_update_instant: Instant::now(),
             status_notice: None,
             mub_scan_rx: None,
             pack_reload_rx: None,
@@ -426,6 +444,10 @@ impl StageApp {
                 Ok(msg) => {
                     let anchor = eng.world_spawn_or_center();
                     self.viewport.focus_world_anchor(anchor, &self.project);
+                    self.minimap_state.invalidate();
+                    self.minimap_regions_cache.clear();
+                    self.minimap_chunks_cache.clear();
+                    self.minimap_last_refresh = Instant::now() - std::time::Duration::from_secs(10);
                     self.player_jump_idx = 0;
                     self.mub_modal_state.load_error = None;
                     self.status_notice = Some(msg);
@@ -1024,6 +1046,18 @@ impl StageApp {
             ctx.request_repaint();
         }
     }
+
+    fn shutdown(&mut self) {
+        if let Some(eng) = &mut self.session {
+            eng.renderer.lock().detach_path_tracer();
+        }
+    }
+}
+
+impl Drop for StageApp {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl eframe::App for StageApp {
@@ -1031,7 +1065,16 @@ impl eframe::App for StageApp {
         self.viewport.capture_walk_buttons(raw_input);
     }
 
+    fn on_exit(&mut self) {
+        self.shutdown();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let frame_ms = (now - self.last_update_instant).as_secs_f32() * 1000.0;
+        self.last_update_instant = now;
+        self.perf_state.push_frame_ms(frame_ms);
+
         if self.theme_applied != Some(self.theme) {
             theme::apply_theme(ctx, self.theme);
             self.theme_applied = Some(self.theme);
@@ -1162,6 +1205,32 @@ impl eframe::App for StageApp {
                         };
                         if theme::term_button_compact(ui, &palette, "RAIL", l_tone).clicked() {
                             self.show_left_rail = !self.show_left_rail;
+                        }
+                        let perf_tone = if self.show_perf_monitor {
+                            ButtonTone::Mr
+                        } else {
+                            ButtonTone::Subtle
+                        };
+                        if theme::term_button_compact(ui, &palette, "PERF", perf_tone)
+                            .on_hover_text("Toggle live Performance Monitor overlay")
+                            .clicked()
+                        {
+                            self.show_perf_monitor = !self.show_perf_monitor;
+                        }
+                        let map_tone = if self.show_minimap {
+                            ButtonTone::Player
+                        } else {
+                            ButtonTone::Subtle
+                        };
+                        if theme::term_button_compact(ui, &palette, "MAP", map_tone)
+                            .on_hover_text("Toggle interactive World Minimap (click to teleport)")
+                            .clicked()
+                        {
+                            self.show_minimap = !self.show_minimap;
+                            if self.show_minimap {
+                                self.minimap_last_refresh =
+                                    Instant::now() - std::time::Duration::from_secs(10);
+                            }
                         }
 
                         ui.add_space(2.0);
@@ -1295,18 +1364,79 @@ impl eframe::App for StageApp {
                                 palette.mr_bg,
                             );
 
-                            if self
-                                .session
-                                .as_ref()
-                                .is_some_and(SessionEngine::is_streaming)
-                            {
-                                theme::term_badge(
-                                    ui,
-                                    "● STREAMING",
-                                    palette.player,
-                                    palette.player_bg,
-                                );
-                                ctx.request_repaint();
+                            if let Some(eng) = &self.session {
+                                let (loaded, target) = eng.world_loading_progress();
+                                let streaming = eng.is_streaming();
+                                if streaming && target > 0 {
+                                    let frac = (loaded as f32 / target.max(1) as f32).clamp(0.0, 1.0);
+                                    theme::progress_bar(
+                                        ui,
+                                        &palette,
+                                        Some(frac),
+                                        &format!("CH {loaded}/{target}"),
+                                        palette.player,
+                                        112.0,
+                                        18.0,
+                                    );
+                                    ctx.request_repaint();
+                                } else if streaming {
+                                    theme::progress_bar(
+                                        ui,
+                                        &palette,
+                                        None,
+                                        "STREAMING",
+                                        palette.player,
+                                        96.0,
+                                        18.0,
+                                    );
+                                    ctx.request_repaint();
+                                }
+
+                                // Background tasks (pack reload / MUB scan / encoder probe)
+                                let bg_label = if self.pack_reload_rx.is_some() {
+                                    Some("PACKS")
+                                } else if self.mub_scan_rx.is_some() {
+                                    Some("SCANNING")
+                                } else if eng.is_probing_encoders() {
+                                    Some("FFMPEG")
+                                } else {
+                                    None
+                                };
+                                if let Some(lbl) = bg_label {
+                                    theme::progress_bar(
+                                        ui,
+                                        &palette,
+                                        None,
+                                        lbl,
+                                        palette.meta,
+                                        84.0,
+                                        18.0,
+                                    );
+                                    ctx.request_repaint();
+                                }
+
+                                // Active video export progress
+                                if let Some(job) = &eng.active_export
+                                    && matches!(
+                                        job.last_progress.status,
+                                        ExportStatus::Preparing
+                                            | ExportStatus::Encoding
+                                            | ExportStatus::Finalizing
+                                    )
+                                {
+                                    let total = job.last_progress.total_frames.max(1);
+                                    let cur = job.last_progress.frame.min(total);
+                                    let frac = (cur as f32 / total as f32).clamp(0.0, 1.0);
+                                    theme::progress_bar(
+                                        ui,
+                                        &palette,
+                                        Some(frac),
+                                        &format!("EXP {:.0}%", frac * 100.0),
+                                        palette.warn,
+                                        88.0,
+                                        18.0,
+                                    );
+                                }
                             }
                             if self.project.look.renderer == stage_types::RenderMode::PathTracing
                                 && let Some((cur, total)) = self
@@ -1320,19 +1450,18 @@ impl eframe::App for StageApp {
                                 } else {
                                     format!("PT {cur}/{total} · {:.0}%", pct * 100.0)
                                 };
-                                theme::term_badge(
+                                theme::progress_bar(
                                     ui,
+                                    &palette,
+                                    Some(pct),
                                     &label,
                                     if cur >= total {
                                         palette.mr
                                     } else {
                                         palette.focus
                                     },
-                                    if cur >= total {
-                                        palette.mr_bg
-                                    } else {
-                                        palette.focus_bg
-                                    },
+                                    122.0,
+                                    18.0,
                                 );
                                 if cur < total {
                                     ctx.request_repaint();
@@ -1684,7 +1813,94 @@ impl eframe::App for StageApp {
         }
         self.updater.show(ctx);
 
-        // 8. Automated Screenshot Capture Lifecycle
+        // 8. Interactive World Minimap (click-to-teleport)
+        if self.show_minimap {
+            if let Some(eng) = &self.session
+                && self.minimap_last_refresh.elapsed().as_millis() >= 250
+            {
+                self.minimap_regions_cache = eng.world_saved_region_coords();
+                self.minimap_chunks_cache = eng.world_loaded_chunk_summary();
+                self.minimap_last_refresh = Instant::now();
+            }
+            let cam = self.viewport.current_camera_pose(&self.project);
+            let (spawn, loaded_total) = if let Some(eng) = &self.session {
+                (eng.world_spawn_or_center(), eng.world_loading_progress())
+            } else {
+                (glam::Vec3::new(0.0, 64.0, 0.0), (0, 0))
+            };
+            let snap = MinimapSnapshot {
+                saved_regions: &self.minimap_regions_cache,
+                loaded_chunks: &self.minimap_chunks_cache,
+                spawn_xz: (spawn.x, spawn.z),
+                default_y: spawn.y,
+                cam_pos: [cam.position.x, cam.position.y, cam.position.z],
+                cam_yaw_deg: cam.yaw_deg,
+                loaded_total,
+            };
+            if let Some(MinimapAction::Teleport { x, y, z }) = show_minimap_window(
+                ctx,
+                &palette,
+                &mut self.show_minimap,
+                &mut self.minimap_state,
+                &snap,
+            ) {
+                let target = glam::Vec3::new(x, y, z);
+                let forward = cam.forward();
+                self.viewport.jump_to_target(target, target + forward * 32.0);
+                self.status_notice = Some(format!("Teleported to ({x:.0}, {y:.0}, {z:.0})"));
+                ctx.request_repaint();
+            }
+        }
+
+        // 9. Live Performance Monitor overlay
+        if self.show_perf_monitor {
+            let (render_ms, upload_ms, pending_mesh, pending_upload, pt_progress, pt_ias_ms, pt_trace_ms, pt_denoise_ms) =
+                if let Some(eng) = &self.session {
+                    let r = eng.renderer.lock();
+                    let pt_s = r.pt_stats().unwrap_or_default();
+                    (
+                        r.last_render_ms(),
+                        eng.last_upload_ms(),
+                        eng.world_pending_mesh_jobs(),
+                        eng.pending_upload_count(),
+                        r.pt_progress(),
+                        pt_s.ias_ms,
+                        pt_s.trace_ms,
+                        pt_s.denoise_ms,
+                    )
+                } else {
+                    (0.0, 0.0, 0, 0, None, 0.0, 0.0, 0.0)
+                };
+            let tel = &self.project.telemetry;
+            let snap = PerfSnapshot {
+                fps: tel.fps,
+                frame_ms,
+                render_ms,
+                upload_ms,
+                chunks_full: tel.chunks_full as usize,
+                chunks_lod: tel.chunks_lod as usize,
+                pending_mesh,
+                pending_upload,
+                vram_used_mb: tel.vram_used_mb,
+                vram_budget_mb: tel.vram_budget_mb,
+                ram_used_mb: tel.ram_used_mb,
+                ram_budget_mb: tel.ram_budget_mb,
+                is_path_tracing: self.project.look.renderer == stage_types::RenderMode::PathTracing,
+                pt_progress,
+                pt_ias_ms,
+                pt_trace_ms,
+                pt_denoise_ms,
+            };
+            show_perf_monitor(
+                ctx,
+                &palette,
+                &mut self.show_perf_monitor,
+                &self.perf_state,
+                &snap,
+            );
+        }
+
+        // 10. Automated Screenshot Capture Lifecycle
         self.process_screenshot_lifecycle(ctx);
     }
 }

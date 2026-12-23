@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -141,6 +142,8 @@ struct StageNvPtContext {
 
     // Scene
     std::map<std::pair<int32_t, int32_t>, ChunkPtEntry> chunks;
+    std::vector<OptixInstance> static_instances;
+    std::vector<SbtRecord<PtHitGroupData>> static_hg_recs;
     CUdeviceptr d_ias = 0;
     size_t ias_cap = 0;
     CUdeviceptr d_ias_inst = 0;
@@ -149,6 +152,13 @@ struct StageNvPtContext {
     size_t ias_tmp_cap = 0;
     OptixTraversableHandle ias_handle = 0;
     bool ias_dirty = false;
+    bool chunks_dirty = true;
+    bool ent_dirty = false;
+
+    // Timing telemetry (ms)
+    float last_ias_ms = 0.0f;
+    float last_trace_ms = 0.0f;
+    float last_denoise_ms = 0.0f;
 
     // Dynamic entity GAS (reusable pre-sized device buffers to avoid per-frame cudaMalloc churn)
     CUdeviceptr d_ent_verts = 0;
@@ -726,48 +736,77 @@ static int32_t upload_rgba8_tex_object(
 
 extern "C" void nv_pt_destroy(StageNvPtContext* ctx) {
     if (!ctx) return;
-    if (ctx->stream) cudaStreamSynchronize(ctx->stream);
+
+    // Synchronize stream first; if the CUDA driver/runtime is already unloading
+    // during process exit, skip GPU API teardown to avoid crashing inside nvcuda.dll.
+    if (ctx->stream) {
+        cudaError_t sync_err = cudaStreamSynchronize(ctx->stream);
+        if (sync_err == cudaErrorCudartUnloading ||
+            sync_err == cudaErrorDeviceUninitialized ||
+            sync_err == cudaErrorContextIsDestroyed) {
+            ctx->stream = nullptr;
+            ctx->optix_ctx = nullptr;
+            delete ctx;
+            return;
+        }
+    }
+
+    // Reverse teardown order: denoiser -> pipeline -> program groups -> module ->
+    // SBT -> IAS/GAS -> textures -> buffers -> events -> stream -> optixDeviceContextDestroy.
     ctx->free_denoiser();
     ctx->free_targets();
+
+    if (ctx->pipeline) { optixPipelineDestroy(ctx->pipeline); ctx->pipeline = nullptr; }
+    if (ctx->pg_raygen) { optixProgramGroupDestroy(ctx->pg_raygen); ctx->pg_raygen = nullptr; }
+    if (ctx->pg_miss_rad) { optixProgramGroupDestroy(ctx->pg_miss_rad); ctx->pg_miss_rad = nullptr; }
+    if (ctx->pg_miss_sh) { optixProgramGroupDestroy(ctx->pg_miss_sh); ctx->pg_miss_sh = nullptr; }
+    if (ctx->pg_hg_opaque_rad) { optixProgramGroupDestroy(ctx->pg_hg_opaque_rad); ctx->pg_hg_opaque_rad = nullptr; }
+    if (ctx->pg_hg_opaque_sh) { optixProgramGroupDestroy(ctx->pg_hg_opaque_sh); ctx->pg_hg_opaque_sh = nullptr; }
+    if (ctx->pg_hg_cutout_rad) { optixProgramGroupDestroy(ctx->pg_hg_cutout_rad); ctx->pg_hg_cutout_rad = nullptr; }
+    if (ctx->pg_hg_cutout_sh) { optixProgramGroupDestroy(ctx->pg_hg_cutout_sh); ctx->pg_hg_cutout_sh = nullptr; }
+    if (ctx->pg_hg_trans_rad) { optixProgramGroupDestroy(ctx->pg_hg_trans_rad); ctx->pg_hg_trans_rad = nullptr; }
+    if (ctx->pg_hg_trans_sh) { optixProgramGroupDestroy(ctx->pg_hg_trans_sh); ctx->pg_hg_trans_sh = nullptr; }
+    if (ctx->pg_hg_entity_rad) { optixProgramGroupDestroy(ctx->pg_hg_entity_rad); ctx->pg_hg_entity_rad = nullptr; }
+    if (ctx->pg_hg_entity_sh) { optixProgramGroupDestroy(ctx->pg_hg_entity_sh); ctx->pg_hg_entity_sh = nullptr; }
+    if (ctx->module) { optixModuleDestroy(ctx->module); ctx->module = nullptr; }
+
+    if (ctx->d_hitgroup_rec) { cudaFree((void*)ctx->d_hitgroup_rec); ctx->d_hitgroup_rec = 0; ctx->hitgroup_cap = 0; }
+    if (ctx->d_miss_rec) { cudaFree((void*)ctx->d_miss_rec); ctx->d_miss_rec = 0; }
+    if (ctx->d_raygen_rec) { cudaFree((void*)ctx->d_raygen_rec); ctx->d_raygen_rec = 0; }
+    ctx->sbt = {};
+
+    if (ctx->d_ias) { cudaFree((void*)ctx->d_ias); ctx->d_ias = 0; ctx->ias_cap = 0; }
+    if (ctx->d_ias_inst) { cudaFree((void*)ctx->d_ias_inst); ctx->d_ias_inst = 0; ctx->ias_inst_cap = 0; }
+    if (ctx->d_ias_tmp) { cudaFree((void*)ctx->d_ias_tmp); ctx->d_ias_tmp = 0; ctx->ias_tmp_cap = 0; }
+    ctx->ias_handle = 0;
     for (auto& kv : ctx->chunks) kv.second.free_all();
     ctx->chunks.clear();
-    if (ctx->d_ias) cudaFree((void*)ctx->d_ias);
-    if (ctx->d_ias_inst) cudaFree((void*)ctx->d_ias_inst);
-    if (ctx->d_ias_tmp) cudaFree((void*)ctx->d_ias_tmp);
-    if (ctx->d_ent_verts) cudaFree((void*)ctx->d_ent_verts);
-    if (ctx->d_ent_inds) cudaFree((void*)ctx->d_ent_inds);
-    if (ctx->d_ent_gas) cudaFree((void*)ctx->d_ent_gas);
-    if (ctx->d_ent_gas_tmp) cudaFree((void*)ctx->d_ent_gas_tmp);
-    if (ctx->d_ent_skins) cudaFree((void*)ctx->d_ent_skins);
-    if (ctx->d_emissives) cudaFree((void*)ctx->d_emissives);
-    if (ctx->d_emissive_cdf) cudaFree((void*)ctx->d_emissive_cdf);
-    if (ctx->d_atlas) cudaFree((void*)ctx->d_atlas);
+    ctx->static_instances.clear();
+    ctx->static_hg_recs.clear();
+    if (ctx->d_ent_gas) { cudaFree((void*)ctx->d_ent_gas); ctx->d_ent_gas = 0; ctx->ent_gas_cap = 0; }
+    if (ctx->d_ent_gas_tmp) { cudaFree((void*)ctx->d_ent_gas_tmp); ctx->d_ent_gas_tmp = 0; ctx->ent_gas_tmp_cap = 0; }
+    if (ctx->d_ent_verts) { cudaFree((void*)ctx->d_ent_verts); ctx->d_ent_verts = 0; ctx->ent_verts_cap = 0; }
+    if (ctx->d_ent_inds) { cudaFree((void*)ctx->d_ent_inds); ctx->d_ent_inds = 0; ctx->ent_inds_cap = 0; }
+    ctx->ent_gas_handle = 0;
+
     free_tex_object(ctx->d_normal_arr, ctx->atlas_normal_tex, ctx->has_normal_atlas);
     free_tex_object(ctx->d_specular_arr, ctx->atlas_specular_tex, ctx->has_specular_atlas);
-    if (ctx->d_params) cudaFree((void*)ctx->d_params);
-    if (ctx->d_raygen_rec) cudaFree((void*)ctx->d_raygen_rec);
-    if (ctx->d_miss_rec) cudaFree((void*)ctx->d_miss_rec);
-    if (ctx->d_hitgroup_rec) cudaFree((void*)ctx->d_hitgroup_rec);
-    if (ctx->h_out_pinned) cudaFreeHost(ctx->h_out_pinned);
-    if (ctx->pipeline) optixPipelineDestroy(ctx->pipeline);
-    if (ctx->pg_raygen) optixProgramGroupDestroy(ctx->pg_raygen);
-    if (ctx->pg_miss_rad) optixProgramGroupDestroy(ctx->pg_miss_rad);
-    if (ctx->pg_miss_sh) optixProgramGroupDestroy(ctx->pg_miss_sh);
-    if (ctx->pg_hg_opaque_rad) optixProgramGroupDestroy(ctx->pg_hg_opaque_rad);
-    if (ctx->pg_hg_opaque_sh) optixProgramGroupDestroy(ctx->pg_hg_opaque_sh);
-    if (ctx->pg_hg_cutout_rad) optixProgramGroupDestroy(ctx->pg_hg_cutout_rad);
-    if (ctx->pg_hg_cutout_sh) optixProgramGroupDestroy(ctx->pg_hg_cutout_sh);
-    if (ctx->pg_hg_trans_rad) optixProgramGroupDestroy(ctx->pg_hg_trans_rad);
-    if (ctx->pg_hg_trans_sh) optixProgramGroupDestroy(ctx->pg_hg_trans_sh);
-    if (ctx->pg_hg_entity_rad) optixProgramGroupDestroy(ctx->pg_hg_entity_rad);
-    if (ctx->pg_hg_entity_sh) optixProgramGroupDestroy(ctx->pg_hg_entity_sh);
-    if (ctx->module) optixModuleDestroy(ctx->module);
-    if (ctx->optix_ctx) optixDeviceContextDestroy(ctx->optix_ctx);
-    if (ctx->ev_start) cudaEventDestroy(ctx->ev_start);
-    if (ctx->ev_after_trace) cudaEventDestroy(ctx->ev_after_trace);
-    if (ctx->ev_after_denoise) cudaEventDestroy(ctx->ev_after_denoise);
-    if (ctx->ev_end) cudaEventDestroy(ctx->ev_end);
-    if (ctx->stream) cudaStreamDestroy(ctx->stream);
+    if (ctx->d_atlas) { cudaFree((void*)ctx->d_atlas); ctx->d_atlas = 0; }
+
+    if (ctx->d_ent_skins) { cudaFree((void*)ctx->d_ent_skins); ctx->d_ent_skins = 0; ctx->ent_skins_cap = 0; }
+    if (ctx->d_emissives) { cudaFree((void*)ctx->d_emissives); ctx->d_emissives = 0; }
+    if (ctx->d_emissive_cdf) { cudaFree((void*)ctx->d_emissive_cdf); ctx->d_emissive_cdf = 0; }
+    if (ctx->d_den_intensity) { cudaFree((void*)ctx->d_den_intensity); ctx->d_den_intensity = 0; }
+    if (ctx->d_params) { cudaFree((void*)ctx->d_params); ctx->d_params = 0; }
+    if (ctx->h_out_pinned) { cudaFreeHost(ctx->h_out_pinned); ctx->h_out_pinned = nullptr; ctx->h_out_cap = 0; }
+
+    if (ctx->ev_start) { cudaEventDestroy(ctx->ev_start); ctx->ev_start = nullptr; }
+    if (ctx->ev_after_trace) { cudaEventDestroy(ctx->ev_after_trace); ctx->ev_after_trace = nullptr; }
+    if (ctx->ev_after_denoise) { cudaEventDestroy(ctx->ev_after_denoise); ctx->ev_after_denoise = nullptr; }
+    if (ctx->ev_end) { cudaEventDestroy(ctx->ev_end); ctx->ev_end = nullptr; }
+    if (ctx->stream) { cudaStreamDestroy(ctx->stream); ctx->stream = nullptr; }
+    if (ctx->optix_ctx) { optixDeviceContextDestroy(ctx->optix_ctx); ctx->optix_ctx = nullptr; }
+    ctx->cu_ctx = nullptr;
     delete ctx;
 }
 
@@ -849,6 +888,7 @@ extern "C" int32_t nv_pt_upload_entities(
             ctx->ent_gas_handle = 0;
             ctx->ent_vcount = 0;
             ctx->ent_icount = 0;
+            ctx->ent_dirty = true;
             ctx->ias_dirty = true;
         }
         return 0;
@@ -900,6 +940,7 @@ extern "C" int32_t nv_pt_upload_entities(
 
     ctx->ent_vcount = vcount;
     ctx->ent_icount = icount;
+    ctx->ent_dirty = true;
     ctx->ias_dirty = true;
     return 0;
 }
@@ -910,6 +951,7 @@ extern "C" void nv_pt_clear_entities(StageNvPtContext* ctx) {
         ctx->ent_gas_handle = 0;
         ctx->ent_vcount = 0;
         ctx->ent_icount = 0;
+        ctx->ent_dirty = true;
         ctx->ias_dirty = true;
     }
 }
@@ -961,9 +1003,9 @@ extern "C" int32_t nv_pt_upsert_chunk(
             float r = srgb_to_lin(float(a.tint_emissive & 255u) / 255.0f);
             float g = srgb_to_lin(float((a.tint_emissive >> 8) & 255u) / 255.0f);
             float bl = srgb_to_lin(float((a.tint_emissive >> 16) & 255u) / 255.0f);
-            tri.emission[0] = r * em * 5.2f;
-            tri.emission[1] = g * em * 5.2f;
-            tri.emission[2] = bl * em * 5.2f;
+            tri.emission[0] = r * em * 8.0f;
+            tri.emission[1] = g * em * 8.0f;
+            tri.emission[2] = bl * em * 8.0f;
             tri.area = area2 * 0.5f;
             tri.normal[0] = nx / area2;
             tri.normal[1] = ny / area2;
@@ -976,6 +1018,7 @@ extern "C" int32_t nv_pt_upsert_chunk(
     extract_layer_emissives(opaque_verts, opaque_inds, opaque_icount);
     extract_layer_emissives(cutout_verts, cutout_inds, cutout_icount);
 
+    ctx->chunks_dirty = true;
     ctx->ias_dirty = true;
     ctx->emissives_dirty = true;
     return 0;
@@ -987,6 +1030,7 @@ extern "C" void nv_pt_remove_chunk(StageNvPtContext* ctx, int32_t cx, int32_t cz
     if (it != ctx->chunks.end()) {
         it->second.free_all();
         ctx->chunks.erase(it);
+        ctx->chunks_dirty = true;
         ctx->ias_dirty = true;
         ctx->emissives_dirty = true;
         ctx->accum_samples = 0;
@@ -998,9 +1042,13 @@ extern "C" void nv_pt_clear_chunks(StageNvPtContext* ctx) {
     if (ctx->stream) cudaStreamSynchronize(ctx->stream);
     for (auto& kv : ctx->chunks) kv.second.free_all();
     ctx->chunks.clear();
-    if (ctx->d_ias) { cudaFree((void*)ctx->d_ias); ctx->d_ias = 0; }
+    ctx->static_instances.clear();
+    ctx->static_hg_recs.clear();
+    if (ctx->d_ias) { cudaFree((void*)ctx->d_ias); ctx->d_ias = 0; ctx->ias_cap = 0; }
     ctx->ias_handle = 0;
+    ctx->chunks_dirty = true;
     ctx->ias_dirty = false;
+    ctx->had_ent_in_ias = false;
     if (ctx->d_emissives) { cudaFree((void*)ctx->d_emissives); ctx->d_emissives = 0; }
     if (ctx->d_emissive_cdf) { cudaFree((void*)ctx->d_emissive_cdf); ctx->d_emissive_cdf = 0; }
     ctx->emissive_count = 0;
@@ -1013,92 +1061,146 @@ extern "C" void nv_pt_clear_chunks(StageNvPtContext* ctx) {
 extern "C" int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t err_cap) {
     if (!ctx) return -1;
 
-    std::vector<OptixInstance> instances;
-    std::vector<SbtRecord<PtHitGroupData>> hg_recs;
-    uint32_t sbt_offset = 0;
+    const auto t_ias_start = std::chrono::steady_clock::now();
+    const bool has_ent = (ctx->ent_gas_handle != 0 && ctx->ent_icount >= 3);
+
+    // Fast skip: if only entities changed and entity count stayed 0, nothing changed in the IAS.
+    if (!ctx->chunks_dirty && ctx->ent_dirty && !has_ent && !ctx->had_ent_in_ias && ctx->ias_handle != 0) {
+        ctx->ent_dirty = false;
+        ctx->ias_dirty = false;
+        ctx->last_ias_ms = 0.0f;
+        return 0;
+    }
 
     const float identity[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
-    for (auto& kv : ctx->chunks) {
-        for (uint32_t layer = 0; layer < 3; ++layer) {
-            const ChunkLayerGas& g = kv.second.layers[layer];
-            if (!g.handle) continue;
+    bool need_full_upload = ctx->chunks_dirty;
 
-            OptixInstance inst{};
-            std::memcpy(inst.transform, identity, sizeof(identity));
-            inst.instanceId = sbt_offset / 2;
-            inst.sbtOffset = sbt_offset;
-            inst.visibilityMask = 0xff;
-            inst.flags = OPTIX_INSTANCE_FLAG_NONE;
-            inst.traversableHandle = g.handle;
-            instances.push_back(inst);
+    if (ctx->chunks_dirty) {
+        ctx->static_instances.clear();
+        ctx->static_hg_recs.clear();
+        uint32_t sbt_offset = 0;
 
-            SbtRecord<PtHitGroupData> r_rad{}, r_sh{};
-            OptixProgramGroup pg_rad = layer == 0 ? ctx->pg_hg_opaque_rad : (layer == 1 ? ctx->pg_hg_cutout_rad : ctx->pg_hg_trans_rad);
-            OptixProgramGroup pg_sh  = layer == 0 ? ctx->pg_hg_opaque_sh  : (layer == 1 ? ctx->pg_hg_cutout_sh  : ctx->pg_hg_trans_sh);
-            optixSbtRecordPackHeader(pg_rad, &r_rad);
-            optixSbtRecordPackHeader(pg_sh, &r_sh);
-            PtHitGroupData data{};
-            data.vertices = reinterpret_cast<const PtTerrainVertex*>(g.d_verts);
-            data.indices = reinterpret_cast<const uint32_t*>(g.d_inds);
-            data.entity_verts = nullptr;
-            data.layer = layer;
-            r_rad.data = data;
-            r_sh.data = data;
-            hg_recs.push_back(r_rad);
-            hg_recs.push_back(r_sh);
-            sbt_offset += 2;
+        for (auto& kv : ctx->chunks) {
+            for (uint32_t layer = 0; layer < 3; ++layer) {
+                const ChunkLayerGas& g = kv.second.layers[layer];
+                if (!g.handle) continue;
+
+                OptixInstance inst{};
+                std::memcpy(inst.transform, identity, sizeof(identity));
+                inst.instanceId = sbt_offset / 2;
+                inst.sbtOffset = sbt_offset;
+                inst.visibilityMask = 0xff;
+                inst.flags = OPTIX_INSTANCE_FLAG_NONE;
+                inst.traversableHandle = g.handle;
+                ctx->static_instances.push_back(inst);
+
+                SbtRecord<PtHitGroupData> r_rad{}, r_sh{};
+                OptixProgramGroup pg_rad = layer == 0 ? ctx->pg_hg_opaque_rad : (layer == 1 ? ctx->pg_hg_cutout_rad : ctx->pg_hg_trans_rad);
+                OptixProgramGroup pg_sh  = layer == 0 ? ctx->pg_hg_opaque_sh  : (layer == 1 ? ctx->pg_hg_cutout_sh  : ctx->pg_hg_trans_sh);
+                optixSbtRecordPackHeader(pg_rad, &r_rad);
+                optixSbtRecordPackHeader(pg_sh, &r_sh);
+                PtHitGroupData data{};
+                data.vertices = reinterpret_cast<const PtTerrainVertex*>(g.d_verts);
+                data.indices = reinterpret_cast<const uint32_t*>(g.d_inds);
+                data.entity_verts = nullptr;
+                data.layer = layer;
+                r_rad.data = data;
+                r_sh.data = data;
+                ctx->static_hg_recs.push_back(r_rad);
+                ctx->static_hg_recs.push_back(r_sh);
+                sbt_offset += 2;
+            }
         }
+        ctx->chunks_dirty = false;
     }
 
-    // Dynamic entity GAS instance (with dedicated hitgroup SBT records)
-    ctx->had_ent_in_ias = false;
-    if (ctx->ent_gas_handle && ctx->ent_icount >= 3) {
-        OptixInstance inst{};
-        std::memcpy(inst.transform, identity, sizeof(identity));
-        inst.instanceId = sbt_offset / 2;
-        inst.sbtOffset = sbt_offset;
-        inst.visibilityMask = 0xff;
-        inst.flags = OPTIX_INSTANCE_FLAG_NONE;
-        inst.traversableHandle = ctx->ent_gas_handle;
-        instances.push_back(inst);
-
-        SbtRecord<PtHitGroupData> r_rad{}, r_sh{};
-        optixSbtRecordPackHeader(ctx->pg_hg_entity_rad, &r_rad);
-        optixSbtRecordPackHeader(ctx->pg_hg_entity_sh, &r_sh);
-        PtHitGroupData data{};
-        data.vertices = nullptr;
-        data.indices = reinterpret_cast<const uint32_t*>(ctx->d_ent_inds);
-        data.entity_verts = reinterpret_cast<const PtEntityVertex*>(ctx->d_ent_verts);
-        data.layer = 3;
-        r_rad.data = data;
-        r_sh.data = data;
-        hg_recs.push_back(r_rad);
-        hg_recs.push_back(r_sh);
-        sbt_offset += 2;
-        ctx->had_ent_in_ias = true;
-    }
+    const size_t static_inst_count = ctx->static_instances.size();
+    const size_t static_hg_count = ctx->static_hg_recs.size();
+    const size_t total_inst_count = static_inst_count + (has_ent ? 1u : 0u);
+    const size_t total_hg_count = static_hg_count + (has_ent ? 2u : 0u);
 
     ctx->ias_handle = 0;
-    if (!instances.empty()) {
-        const size_t hg_bytes = hg_recs.size() * sizeof(SbtRecord<PtHitGroupData>);
-        if (hg_bytes > ctx->hitgroup_cap) {
+    if (total_inst_count > 0u) {
+        // Reserve 1 extra slot for the dynamic entity instance & 2 SBT records so toggling
+        // entities on/off never forces a full static chunk re-upload.
+        const size_t hg_cap_bytes = (static_hg_count + 2u) * sizeof(SbtRecord<PtHitGroupData>);
+        const size_t inst_cap_bytes = (static_inst_count + 1u) * sizeof(OptixInstance);
+
+        if (hg_cap_bytes > ctx->hitgroup_cap) {
             if (ctx->d_hitgroup_rec) cudaFree((void*)ctx->d_hitgroup_rec);
-            CHECK_CUDA(cudaMalloc((void**)&ctx->d_hitgroup_rec, hg_bytes));
-            ctx->hitgroup_cap = hg_bytes;
+            CHECK_CUDA(cudaMalloc((void**)&ctx->d_hitgroup_rec, hg_cap_bytes));
+            ctx->hitgroup_cap = hg_cap_bytes;
+            need_full_upload = true;
         }
-        CHECK_CUDA(cudaMemcpyAsync((void*)ctx->d_hitgroup_rec, hg_recs.data(), hg_bytes, cudaMemcpyHostToDevice, ctx->stream));
+        if (inst_cap_bytes > ctx->ias_inst_cap) {
+            if (ctx->d_ias_inst) cudaFree((void*)ctx->d_ias_inst);
+            CHECK_CUDA(cudaMalloc((void**)&ctx->d_ias_inst, inst_cap_bytes));
+            ctx->ias_inst_cap = inst_cap_bytes;
+            need_full_upload = true;
+        }
+
+        if (need_full_upload) {
+            if (static_hg_count > 0u) {
+                CHECK_CUDA(cudaMemcpyAsync(
+                    (void*)ctx->d_hitgroup_rec,
+                    ctx->static_hg_recs.data(),
+                    static_hg_count * sizeof(SbtRecord<PtHitGroupData>),
+                    cudaMemcpyHostToDevice,
+                    ctx->stream));
+            }
+            if (static_inst_count > 0u) {
+                CHECK_CUDA(cudaMemcpyAsync(
+                    (void*)ctx->d_ias_inst,
+                    ctx->static_instances.data(),
+                    static_inst_count * sizeof(OptixInstance),
+                    cudaMemcpyHostToDevice,
+                    ctx->stream));
+            }
+        }
+
+        if (has_ent) {
+            const uint32_t ent_sbt_offset = (uint32_t)static_hg_count;
+            OptixInstance ent_inst{};
+            std::memcpy(ent_inst.transform, identity, sizeof(identity));
+            ent_inst.instanceId = ent_sbt_offset / 2;
+            ent_inst.sbtOffset = ent_sbt_offset;
+            ent_inst.visibilityMask = 0xff;
+            ent_inst.flags = OPTIX_INSTANCE_FLAG_NONE;
+            ent_inst.traversableHandle = ctx->ent_gas_handle;
+
+            SbtRecord<PtHitGroupData> ent_recs[2]{};
+            optixSbtRecordPackHeader(ctx->pg_hg_entity_rad, &ent_recs[0]);
+            optixSbtRecordPackHeader(ctx->pg_hg_entity_sh, &ent_recs[1]);
+            PtHitGroupData data{};
+            data.vertices = nullptr;
+            data.indices = reinterpret_cast<const uint32_t*>(ctx->d_ent_inds);
+            data.entity_verts = reinterpret_cast<const PtEntityVertex*>(ctx->d_ent_verts);
+            data.layer = 3;
+            ent_recs[0].data = data;
+            ent_recs[1].data = data;
+
+            CHECK_CUDA(cudaMemcpyAsync(
+                (void*)(ctx->d_ias_inst + static_inst_count * sizeof(OptixInstance)),
+                &ent_inst,
+                sizeof(OptixInstance),
+                cudaMemcpyHostToDevice,
+                ctx->stream));
+            CHECK_CUDA(cudaMemcpyAsync(
+                (void*)(ctx->d_hitgroup_rec + static_hg_count * sizeof(SbtRecord<PtHitGroupData>)),
+                ent_recs,
+                sizeof(ent_recs),
+                cudaMemcpyHostToDevice,
+                ctx->stream));
+        }
+
         ctx->sbt.hitgroupRecordBase = ctx->d_hitgroup_rec;
         ctx->sbt.hitgroupRecordStrideInBytes = sizeof(SbtRecord<PtHitGroupData>);
-        ctx->sbt.hitgroupRecordCount = (unsigned int)hg_recs.size();
-
-        const size_t inst_bytes = instances.size() * sizeof(OptixInstance);
-        if (ensure_cap(ctx->d_ias_inst, ctx->ias_inst_cap, inst_bytes, err_buf, err_cap) != 0) return -1;
-        CHECK_CUDA(cudaMemcpyAsync((void*)ctx->d_ias_inst, instances.data(), inst_bytes, cudaMemcpyHostToDevice, ctx->stream));
+        ctx->sbt.hitgroupRecordCount = (unsigned int)total_hg_count;
 
         OptixBuildInput input{};
         input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
         input.instanceArray.instances = ctx->d_ias_inst;
-        input.instanceArray.numInstances = (unsigned int)instances.size();
+        input.instanceArray.numInstances = (unsigned int)total_inst_count;
 
         OptixAccelBuildOptions opts{};
         opts.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
@@ -1113,6 +1215,9 @@ extern "C" int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t 
             ctx->d_ias_tmp, ctx->ias_tmp_cap, ctx->d_ias, ctx->ias_cap,
             &ctx->ias_handle, nullptr, 0));
     }
+
+    ctx->had_ent_in_ias = has_ent;
+    ctx->ent_dirty = false;
 
     if (ctx->emissives_dirty) {
         std::vector<PtEmissiveTri> all_em;
@@ -1142,6 +1247,8 @@ extern "C" int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t 
     }
 
     ctx->ias_dirty = false;
+    const auto t_ias_end = std::chrono::steady_clock::now();
+    ctx->last_ias_ms = std::chrono::duration<float, std::milli>(t_ias_end - t_ias_start).count();
     return 0;
 }
 
@@ -1407,8 +1514,11 @@ extern "C" int32_t nv_pt_render(
         cudaEventElapsedTime(&t_trace, ctx->ev_start, ctx->ev_after_trace);
         cudaEventElapsedTime(&t_den, ctx->ev_after_trace, ctx->ev_after_denoise);
         cudaEventElapsedTime(&t_tot, ctx->ev_start, ctx->ev_end);
+        ctx->last_trace_ms = t_trace;
+        ctx->last_denoise_ms = t_den;
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
+        out_stats->ias_ms = ctx->last_ias_ms;
         out_stats->trace_ms = t_trace;
         out_stats->denoise_ms = t_den;
         out_stats->total_ms = t_tot;

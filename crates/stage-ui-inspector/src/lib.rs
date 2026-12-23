@@ -267,13 +267,14 @@ fn ui_camera_section(
                 10.0..=400.0,
                 "m",
             );
-            prop_slider(
+            prop_slider_prefix(
                 ui,
                 palette,
                 "APERT",
                 &mut kf.aperture_fstop,
                 1.4..=16.0,
                 "f/",
+                1,
             );
 
             ui.add_space(3.0);
@@ -376,7 +377,15 @@ fn ui_look_hdr_section(
                     ui.checkbox(&mut pt.dof_enabled, "Enable DOF")
                         .on_hover_text("Physically-based thin-lens depth of field");
                     ui.add_enabled_ui(pt.dof_enabled, |ui| {
-                        prop_slider(ui, palette, "F-STOP", &mut pt.dof_f_stop, 1.2..=22.0, "f/");
+                        prop_slider_prefix(
+                            ui,
+                            palette,
+                            "F-STOP",
+                            &mut pt.dof_f_stop,
+                            1.2..=22.0,
+                            "f/",
+                            1,
+                        );
                         prop_slider(
                             ui,
                             palette,
@@ -587,6 +596,7 @@ fn ui_look_hdr_section(
         });
 
         ui.add_enabled_ui(vibrant, |ui| {
+            let is_pt = project.look.renderer == RenderMode::PathTracing;
             ui.add_space(3.0);
             let mut touched = false;
             touched |= prop_slider(
@@ -653,14 +663,16 @@ fn ui_look_hdr_section(
                 0.0..=1.0,
                 "",
             );
-            touched |= prop_slider(
-                ui,
-                palette,
-                "WATER",
-                &mut project.look.water_reflection,
-                0.0..=1.0,
-                "",
-            );
+            if !is_pt {
+                touched |= prop_slider(
+                    ui,
+                    palette,
+                    "WATER",
+                    &mut project.look.water_reflection,
+                    0.0..=1.0,
+                    "",
+                );
+            }
             touched |= prop_slider(
                 ui,
                 palette,
@@ -743,7 +755,7 @@ fn ui_look_hdr_section(
 
 fn ui_weather_env_section(ui: &mut egui::Ui, palette: &Palette, project: &mut StageProject) {
     egui::CollapsingHeader::new(
-        RichText::new("WEATHER, WIND, WAVES & PARTICLES")
+        RichText::new("WEATHER & FX")
             .monospace()
             .size(10.0)
             .strong()
@@ -752,6 +764,46 @@ fn ui_weather_env_section(ui: &mut egui::Ui, palette: &Palette, project: &mut St
     .id_salt("weather_wind_waves_particles")
     .default_open(true)
     .show(ui, |ui| {
+        // Explicit, prominent Particles toggle right at the top
+        ui.horizontal(|ui| {
+            theme::term_toggle(
+                ui,
+                palette,
+                &mut project.look.particles.enabled,
+                "PARTICLES",
+                palette.bot,
+            )
+            .on_hover_text("Unified atmospheric particle simulation (OFF by default)");
+            ui.label(
+                RichText::new(if project.look.particles.enabled {
+                    "ON"
+                } else {
+                    "OFF by default"
+                })
+                .monospace()
+                .size(9.5)
+                .color(if project.look.particles.enabled {
+                    palette.bot
+                } else {
+                    palette.ink_muted
+                }),
+            );
+        });
+        if project.look.particles.enabled {
+            let p = &mut project.look.particles;
+            prop_slider(ui, palette, "DENSITY", &mut p.density, 0.0..=5.0, "×");
+            prop_slider_u32(ui, palette, "MAX CNT", &mut p.max_particles, 0..=120_000, "");
+            ui.add_space(2.0);
+            prop_slider(ui, palette, "RAIN", &mut p.rain, 0.0..=2.0, "");
+            prop_slider(ui, palette, "SNOW", &mut p.snow, 0.0..=2.0, "");
+            prop_slider(ui, palette, "EMBERS", &mut p.embers, 0.0..=2.0, "");
+            prop_slider(ui, palette, "FIREFLY", &mut p.fireflies, 0.0..=2.0, "");
+            prop_slider(ui, palette, "DUST", &mut p.dust, 0.0..=2.0, "");
+            prop_slider(ui, palette, "LEAVES", &mut p.leaves, 0.0..=2.0, "");
+            prop_slider(ui, palette, "SPLASH", &mut p.splashes, 0.0..=2.0, "");
+        }
+
+        ui.add_space(3.0);
         // Weather
         ui.label(
             RichText::new("WEATHER")
@@ -862,30 +914,6 @@ fn ui_weather_env_section(ui: &mut egui::Ui, palette: &Palette, project: &mut St
             0.0..=1.0,
             "",
         );
-
-        ui.add_space(3.0);
-        // Particles
-        ui.label(
-            RichText::new("PARTICLES")
-                .monospace()
-                .size(9.5)
-                .color(palette.ink_muted),
-        );
-        let p = &mut project.look.particles;
-        ui.checkbox(&mut p.enabled, "Enable particles")
-            .on_hover_text("Unified atmospheric particle simulation across all render modes");
-        ui.add_enabled_ui(p.enabled, |ui| {
-            prop_slider(ui, palette, "DENSITY", &mut p.density, 0.0..=5.0, "×");
-            prop_slider_u32(ui, palette, "MAX CNT", &mut p.max_particles, 0..=120_000, "");
-            ui.add_space(2.0);
-            prop_slider(ui, palette, "RAIN", &mut p.rain, 0.0..=2.0, "");
-            prop_slider(ui, palette, "SNOW", &mut p.snow, 0.0..=2.0, "");
-            prop_slider(ui, palette, "EMBERS", &mut p.embers, 0.0..=2.0, "");
-            prop_slider(ui, palette, "FIREFLY", &mut p.fireflies, 0.0..=2.0, "");
-            prop_slider(ui, palette, "DUST", &mut p.dust, 0.0..=2.0, "");
-            prop_slider(ui, palette, "LEAVES", &mut p.leaves, 0.0..=2.0, "");
-            prop_slider(ui, palette, "SPLASH", &mut p.splashes, 0.0..=2.0, "");
-        });
     });
 }
 
@@ -1022,22 +1050,31 @@ fn ui_world_section(
             4096..=65536,
             "MB",
         );
-        ui.horizontal(|ui| {
-            ui.label("Shadow detail");
-            egui::ComboBox::from_id_salt("shadow_resolution")
-                .selected_text(format!("{} px", project.world.shadow_resolution))
-                .show_ui(ui, |ui| {
-                    for size in [1024, 2048, 4096, 8192] {
-                        ui.selectable_value(
-                            &mut project.world.shadow_resolution,
-                            size,
-                            format!("{size} px"),
-                        );
-                    }
-                });
-        })
-        .response
-        .on_hover_text("Sharpness of sun shadows. 8192 px needs about 800 MB of GPU memory.");
+        if project.look.renderer != RenderMode::PathTracing {
+            ui.horizontal(|ui| {
+                ui.label("Shadow detail");
+                egui::ComboBox::from_id_salt("shadow_resolution")
+                    .selected_text(format!("{} px", project.world.shadow_resolution))
+                    .show_ui(ui, |ui| {
+                        for size in [1024, 2048, 4096, 8192] {
+                            ui.selectable_value(
+                                &mut project.world.shadow_resolution,
+                                size,
+                                format!("{size} px"),
+                            );
+                        }
+                    });
+            })
+            .response
+            .on_hover_text("Sharpness of sun shadows. 8192 px needs about 800 MB of GPU memory.");
+        } else {
+            ui.label(
+                RichText::new("Shadows: ray-traced by Path Tracer (shadow map unused)")
+                    .monospace()
+                    .size(9.5)
+                    .color(palette.ink_muted),
+            );
+        }
     });
 }
 
@@ -1086,6 +1123,50 @@ fn prop_slider_decimals(
         let resp = ui.add(
             egui::Slider::new(val, range)
                 .suffix(suffix)
+                .max_decimals(max_decimals)
+                .clamping(egui::SliderClamping::Always),
+        );
+        if resp.changed() {
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn prop_slider_prefix(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    prefix: &str,
+    max_decimals: usize,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(60.0, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .monospace()
+                            .size(10.0)
+                            .color(palette.ink_muted),
+                    )
+                    .truncate(),
+                );
+            },
+        );
+        let avail = ui
+            .available_width()
+            .min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
+        let slider_w = (avail - 84.0).clamp(36.0, 160.0);
+        ui.spacing_mut().slider_width = slider_w;
+        let resp = ui.add(
+            egui::Slider::new(val, range)
+                .prefix(prefix)
                 .max_decimals(max_decimals)
                 .clamping(egui::SliderClamping::Always),
         );

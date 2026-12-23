@@ -82,6 +82,12 @@ impl eframe::App for StartupApp {
         }
     }
 
+    fn on_exit(&mut self) {
+        if let State::Ready(app) = &mut self.state {
+            app.on_exit();
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let State::Waiting { job, painted } = &mut self.state {
             if *painted {
