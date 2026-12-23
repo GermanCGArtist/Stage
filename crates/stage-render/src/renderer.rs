@@ -2052,7 +2052,7 @@ impl StageRenderer {
             w,
             h,
             wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
         );
         let (hdr_composite_tex, hdr_composite_view) = make_tex(
             "stage_hdr_composite",
@@ -2303,7 +2303,7 @@ impl StageRenderer {
                 max_bounces: 4,
                 denoise: true,
                 temporal: true,
-                upscale_2x: w >= 640 && h >= 360,
+                upscale_2x: w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0,
                 reset_history: false,
                 frame_index: self.pt_frame_index,
             };
