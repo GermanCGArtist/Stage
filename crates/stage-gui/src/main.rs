@@ -1043,6 +1043,14 @@ impl eframe::App for StageApp {
                         theme::term_badge(ui, "● STREAMING", palette.player, palette.player_bg);
                         ctx.request_repaint();
                     }
+                    if self.project.look.renderer == stage_types::RenderMode::PathTracing
+                        && self
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.renderer.lock().pt_is_converging())
+                    {
+                        ctx.request_repaint();
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;

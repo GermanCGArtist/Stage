@@ -620,6 +620,10 @@ pub struct StageRenderer {
     pt_prev_view_proj: Option<Mat4>,
     pt_frame_index: u32,
     pt_upload_buf: Vec<u16>,
+    pt_accum_buf: Vec<f32>,
+    pt_accum_frames: u32,
+    pt_accum_key: u64,
+    pt_scene_rev: u64,
     scene_depth_bgl: wgpu::BindGroupLayout,
     gizmo_pipeline: wgpu::RenderPipeline,
 
@@ -1551,6 +1555,10 @@ impl StageRenderer {
             pt_prev_view_proj: None,
             pt_frame_index: 0,
             pt_upload_buf: Vec::new(),
+            pt_accum_buf: Vec::new(),
+            pt_accum_frames: 0,
+            pt_accum_key: 0,
+            pt_scene_rev: 0,
             scene_depth_bgl,
             gizmo_pipeline,
             bloom_bright_pipeline,
@@ -1862,6 +1870,7 @@ impl StageRenderer {
         {
             tracing::warn!("Path tracer atlas upload failed: {err:#}");
         }
+        self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
     }
 
     /// Uploads 64x64 player skin textures (`"steve"`, `"alex"`, and any custom player skin hashes).
@@ -1882,12 +1891,14 @@ impl StageRenderer {
         {
             tracing::warn!("Path tracer chunk upload failed: {err:#}");
         }
+        self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         self.arena.upload_chunk(device, upload, cam_pos);
     }
 
     pub fn remove_chunk(&mut self, cx: i32, cz: i32) {
         if let Some(pt) = &mut self.path_tracer {
             pt.remove_chunk(cx, cz);
+            self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
         self.arena.remove_chunk(cx, cz);
     }
@@ -1917,6 +1928,11 @@ impl StageRenderer {
 
     pub fn supports_path_tracing(&self) -> bool {
         self.path_tracer.is_some()
+    }
+
+    /// Returns `true` while the viewport path tracer is progressively refining a still frame.
+    pub fn pt_is_converging(&self) -> bool {
+        self.path_tracer.is_some() && self.pt_accum_frames > 0 && self.pt_accum_frames < 64
     }
 
     /// Renders a frame using the attached path tracer backend into `out_rgba16f`
@@ -2296,41 +2312,109 @@ impl StageRenderer {
             let w = self.targets.as_ref().unwrap().width;
             let h = self.targets.as_ref().unwrap().height;
             let needed = (w as usize) * (h as usize) * 4;
+
+            // Compute a lightweight state key to detect camera / sun / scene changes.
+            let mut key = self.pt_scene_rev;
+            let mix = |k: &mut u64, bits: u64| {
+                *k = k.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(bits);
+            };
+            mix(&mut key, (w as u64) << 32 | h as u64);
+            for v in [
+                frame.camera.position.x,
+                frame.camera.position.y,
+                frame.camera.position.z,
+                frame.camera.yaw_deg,
+                frame.camera.pitch_deg,
+                frame.camera.roll_deg,
+                frame.camera.fov_deg,
+                frame.look.time_of_day,
+                frame.look.weather_rain,
+                frame.look.exposure_ev,
+            ] {
+                mix(&mut key, v.to_bits() as u64);
+            }
+
+            let moved = key != self.pt_accum_key || self.pt_accum_buf.len() != needed;
+            if moved {
+                self.pt_accum_key = key;
+                self.pt_accum_frames = 0;
+                self.pt_accum_buf.resize(needed, 0.0);
+            }
+
+            const MAX_ACCUM_FRAMES: u32 = 64;
+            let converged = !moved && self.pt_accum_frames >= MAX_ACCUM_FRAMES;
+
             let mut buf = std::mem::take(&mut self.pt_upload_buf);
             buf.resize(needed, 0);
-            let mut cfg = PathTracerConfig {
-                spp: 1,
-                max_bounces: 4,
-                denoise: true,
-                temporal: true,
-                upscale_2x: w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0,
-                reset_history: false,
-                frame_index: self.pt_frame_index,
-            };
-            let ok = match self.render_path_traced_rgba16f(w, h, frame, &mut cfg, &mut buf) {
-                Ok(_) => {
-                    let targets = self.targets.as_ref().unwrap();
-                    queue.write_texture(
-                        targets._hdr_scene_tex.as_image_copy(),
-                        bytemuck::cast_slice(&buf),
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(w * 8),
-                            rows_per_image: Some(h),
-                        },
-                        wgpu::Extent3d {
-                            width: w,
-                            height: h,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    true
+            let ok = if converged {
+                // Already fully converged — just re-upload the cached accumulated HDR frame.
+                for (dst, &src) in buf.iter_mut().zip(self.pt_accum_buf.iter()) {
+                    *dst = f32_to_f16_bits(src);
                 }
-                Err(err) => {
-                    tracing::warn!("Viewport path trace failed: {err:#}");
-                    false
+                true
+            } else {
+                let progressive = !moved && self.pt_accum_frames >= 1;
+                let mut cfg = PathTracerConfig {
+                    // Interactive moving frame: 1 spp + 2x AI upscale for snappy flying.
+                    // Still progressive frames: native res 2 spp without denoiser smearing.
+                    spp: if progressive { 2 } else { 1 },
+                    max_bounces: 4,
+                    denoise: !progressive,
+                    temporal: !progressive,
+                    upscale_2x: !progressive && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0,
+                    reset_history: moved,
+                    frame_index: self.pt_frame_index,
+                };
+                match self.render_path_traced_rgba16f(w, h, frame, &mut cfg, &mut buf) {
+                    Ok(_) => {
+                        if progressive {
+                            let n = self.pt_accum_frames;
+                            let inv = 1.0 / (n + 1) as f32;
+                            if n == 1 {
+                                for (acc, &raw) in self.pt_accum_buf.iter_mut().zip(buf.iter()) {
+                                    *acc = f16_bits_to_f32(raw);
+                                }
+                            } else {
+                                let nf = n as f32;
+                                for (acc, &raw) in self.pt_accum_buf.iter_mut().zip(buf.iter()) {
+                                    *acc = (*acc * nf + f16_bits_to_f32(raw)) * inv;
+                                }
+                            }
+                            for (dst, &src) in buf.iter_mut().zip(self.pt_accum_buf.iter()) {
+                                *dst = f32_to_f16_bits(src);
+                            }
+                        } else {
+                            // Store the initial denoised interactive frame as baseline
+                            for (acc, &raw) in self.pt_accum_buf.iter_mut().zip(buf.iter()) {
+                                *acc = f16_bits_to_f32(raw);
+                            }
+                        }
+                        self.pt_accum_frames = self.pt_accum_frames.saturating_add(1);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!("Viewport path trace failed: {err:#}");
+                        false
+                    }
                 }
             };
+            if ok {
+                let targets = self.targets.as_ref().unwrap();
+                queue.write_texture(
+                    targets._hdr_scene_tex.as_image_copy(),
+                    bytemuck::cast_slice(&buf),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 8),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
             self.pt_upload_buf = buf;
             if ok {
                 self.encode_bloom(encoder, frame);
@@ -3170,4 +3254,46 @@ fn viewport_callback(
             frame,
         },
     )
+}
+
+#[inline]
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x3ff) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign << 31);
+        }
+        let mut m = mant;
+        let mut e = -14i32;
+        while (m & 0x400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x3ff;
+        return f32::from_bits((sign << 31) | (((e + 127) as u32) << 23) | (m << 13));
+    } else if exp == 31 {
+        return f32::from_bits((sign << 31) | (0xff << 23) | (mant << 13));
+    }
+    f32::from_bits((sign << 31) | ((exp + 112) << 23) | (mant << 13))
+}
+
+#[inline]
+fn f32_to_f16_bits(val: f32) -> u16 {
+    if !val.is_finite() {
+        return 0;
+    }
+    let v = val.clamp(0.0, 65000.0);
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x7fffff;
+    if exp <= 0 {
+        return sign;
+    }
+    if exp >= 31 {
+        return sign | 0x7bff;
+    }
+    sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
 }

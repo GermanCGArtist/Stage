@@ -304,6 +304,10 @@ extern "C" __global__ void __raygen__pathtrace() {
 
             if (!pay.hit) {
                 float3 sky = eval_sky(ray_dir, specular_bounce || bounce == 0);
+                // Gently lift indirect sky bounce energy so shadowed terrain retains crisp Minecraft detail.
+                if (bounce > 0 && !specular_bounce) {
+                    sky = sky * 1.45f + f3(0.03f, 0.04f, 0.06f);
+                }
                 sample_rad = sample_rad + throughput * sky;
                 if (bounce == 0 && s == 0) {
                     first_albedo = clamp3(sky, 0.0f, 1.0f);
