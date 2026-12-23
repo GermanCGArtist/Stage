@@ -4,3 +4,4 @@
 *.log
 captures/
 mock_fixtures/
+/Projects/

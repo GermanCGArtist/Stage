@@ -174,7 +174,9 @@ Encoders:
 
         let converts = |spec: &FfmpegCommandSpec, matrix: &str| {
             let filter = format!("scale=out_color_matrix={matrix}:out_range=tv");
-            spec.args.windows(2).any(|w| w[0] == "-vf" && w[1] == filter)
+            spec.args
+                .windows(2)
+                .any(|w| w[0] == "-vf" && w[1] == filter)
         };
         let mut sdr_job = job.clone();
         sdr_job.settings.hdr_mode = HdrMode::SdrRec709;
@@ -364,11 +366,7 @@ Encoders:
             hevc_spec.selected_encoder.ffmpeg_encoder, hevc_spec.selected_encoder.backend
         );
         assert!(hevc_bytes > 2048);
-        assert!(
-            hevc_updates
-                .iter()
-                .any(|u| u.preview_rgba.is_some())
-        );
+        assert!(hevc_updates.iter().any(|u| u.preview_rgba.is_some()));
         if report.has_nvidia_gpu && report.ffmpeg_major >= 5 {
             assert_eq!(hevc_spec.selected_encoder.ffmpeg_encoder, "hevc_nvenc");
             assert_eq!(hevc_spec.selected_encoder.backend, ResolvedBackend::Nvenc);

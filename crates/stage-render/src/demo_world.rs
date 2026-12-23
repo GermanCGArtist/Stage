@@ -178,7 +178,12 @@ pub fn build_demo_citadel_chunks() -> Vec<ChunkMeshUpload> {
     );
 
     // 4 Corner towers + warm lanterns + foliage trees
-    for &(sx, sz) in &[(-24.0_f32, -24.0_f32), (24.0, -24.0), (-24.0, 24.0), (24.0, 24.0)] {
+    for &(sx, sz) in &[
+        (-24.0_f32, -24.0_f32),
+        (24.0, -24.0),
+        (-24.0, 24.0),
+        (24.0, 24.0),
+    ] {
         push_box(
             &mut opaque,
             [sx - 4.0, 68.0, sz - 4.0],

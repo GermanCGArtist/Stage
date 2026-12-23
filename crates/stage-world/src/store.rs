@@ -63,28 +63,42 @@ impl ChunkColumn {
 
     #[inline]
     pub fn cx(&self) -> i32 {
-        match &self.data { ChunkData::Replay(chunk) => chunk.cx, ChunkData::Saved(chunk) => chunk.key.0 }
+        match &self.data {
+            ChunkData::Replay(chunk) => chunk.cx,
+            ChunkData::Saved(chunk) => chunk.key.0,
+        }
     }
 
     #[inline]
     pub fn cz(&self) -> i32 {
-        match &self.data { ChunkData::Replay(chunk) => chunk.cz, ChunkData::Saved(chunk) => chunk.key.1 }
+        match &self.data {
+            ChunkData::Replay(chunk) => chunk.cz,
+            ChunkData::Saved(chunk) => chunk.key.1,
+        }
     }
 
     #[inline]
     pub fn min_y(&self) -> i32 {
-        match &self.data { ChunkData::Replay(chunk) => chunk.min_y, ChunkData::Saved(chunk) => chunk.min_section * 16 }
+        match &self.data {
+            ChunkData::Replay(chunk) => chunk.min_y,
+            ChunkData::Saved(chunk) => chunk.min_section * 16,
+        }
     }
 
     #[inline]
     pub fn max_y(&self) -> i32 {
-        match &self.data { ChunkData::Replay(chunk) => chunk.max_y(), ChunkData::Saved(chunk) => chunk.max_y() }
+        match &self.data {
+            ChunkData::Replay(chunk) => chunk.max_y(),
+            ChunkData::Saved(chunk) => chunk.max_y(),
+        }
     }
 
     #[inline]
     pub fn section_has_blocks(&self, y: i32) -> bool {
         match &self.data {
-            ChunkData::Replay(chunk) => chunk.sections.get((y - chunk.min_y.div_euclid(16)) as usize)
+            ChunkData::Replay(chunk) => chunk
+                .sections
+                .get((y - chunk.min_y.div_euclid(16)) as usize)
                 .is_some_and(|section| !section.is_empty()),
             ChunkData::Saved(chunk) => chunk.section_has_blocks(y),
         }
@@ -121,7 +135,9 @@ impl ChunkColumn {
 
     /// Mutates a single block and updates cached vertical bounds.
     pub fn set_block(&mut self, lx: usize, world_y: i32, lz: usize, state_id: u32) -> bool {
-        let ChunkData::Replay(chunk) = &mut self.data else { return false };
+        let ChunkData::Replay(chunk) = &mut self.data else {
+            return false;
+        };
         if !chunk.set_block(lx, world_y, lz, state_id) {
             return false;
         }
@@ -137,7 +153,9 @@ impl ChunkColumn {
         true
     }
 
-    fn is_saved(&self) -> bool { matches!(self.data, ChunkData::Saved(_)) }
+    fn is_saved(&self) -> bool {
+        matches!(self.data, ChunkData::Saved(_))
+    }
 }
 
 /// Lock-free 3x3 chunk neighborhood snapshot for seamless cross-chunk culling and 4-corner AO.
@@ -322,7 +340,10 @@ impl WorldStore {
     /// block states and light content hash, only `last_access` is refreshed and `false` is
     /// returned (no revision bump, no dirty flag, ZERO unnecessary remesh or flicker!).
     pub fn insert_chunk(&mut self, chunk: DecodedChunk) -> bool {
-        !matches!(self.insert_prepared(PreparedChunk::new(chunk)), Inserted::Unchanged(_))
+        !matches!(
+            self.insert_prepared(PreparedChunk::new(chunk)),
+            Inserted::Unchanged(_)
+        )
     }
 
     fn insert_prepared(&mut self, p: PreparedChunk) -> Inserted {
@@ -364,7 +385,8 @@ impl WorldStore {
     /// Unloads a chunk unless `self.keep_unloaded_chunks` is enabled.
     /// Returns `true` if the chunk was actually removed.
     pub fn unload_chunk(&mut self, cx: i32, cz: i32) -> bool {
-        if self.keep_unloaded_chunks || self.chunks.get(&(cx, cz)).is_some_and(|col| col.is_saved()) {
+        if self.keep_unloaded_chunks || self.chunks.get(&(cx, cz)).is_some_and(|col| col.is_saved())
+        {
             return false;
         }
         self.force_remove_chunk(cx, cz)
@@ -478,7 +500,10 @@ impl WorldStore {
     /// Applies an entire [`ReplayFrameDelta`] emitted by `stage-replay`, copying its chunks.
     /// Prefer [`Self::take_frame_delta`] when the chunks are not needed afterwards.
     pub fn apply_frame_delta(&mut self, delta: &ReplayFrameDelta) {
-        self.apply_prepared_delta(delta, PreparedChunk::prepare_all(delta.loaded_chunks.clone()));
+        self.apply_prepared_delta(
+            delta,
+            PreparedChunk::prepare_all(delta.loaded_chunks.clone()),
+        );
     }
 
     /// Applies a [`ReplayFrameDelta`] and moves its chunks into the store without copying them.
@@ -547,42 +572,67 @@ impl WorldStore {
 
     pub(crate) fn insert_saved(&mut self, chunk: SavedChunk, center: ChunkKey) -> bool {
         let key = chunk.key;
-        if self.chunks.contains_key(&key) { return true; }
+        if self.chunks.contains_key(&key) {
+            return true;
+        }
         let incoming_distance = distance(center, key);
         if self.total_ram_bytes.saturating_add(chunk.estimated_bytes) > self.ram_budget_bytes {
-            let mut candidates: Vec<_> = self.chunks.iter().filter_map(|(&coord, column)| {
-                let distance = distance(center, coord);
-                (column.is_saved() && distance > incoming_distance).then_some((distance, coord))
-            }).collect();
+            let mut candidates: Vec<_> = self
+                .chunks
+                .iter()
+                .filter_map(|(&coord, column)| {
+                    let distance = distance(center, coord);
+                    (column.is_saved() && distance > incoming_distance).then_some((distance, coord))
+                })
+                .collect();
             candidates.sort_unstable_by(|a, b| b.cmp(a));
             let mut remaining = self.total_ram_bytes.saturating_add(chunk.estimated_bytes);
             let mut evict_count = 0;
             while remaining > self.ram_budget_bytes && evict_count < candidates.len() {
-                remaining = remaining.saturating_sub(self.chunks[&candidates[evict_count].1].estimated_bytes);
+                remaining = remaining
+                    .saturating_sub(self.chunks[&candidates[evict_count].1].estimated_bytes);
                 evict_count += 1;
             }
-            if remaining > self.ram_budget_bytes { return false; }
-            for &(_, (cx, cz)) in &candidates[..evict_count] { self.force_remove_chunk(cx, cz); }
+            if remaining > self.ram_budget_bytes {
+                return false;
+            }
+            for &(_, (cx, cz)) in &candidates[..evict_count] {
+                self.force_remove_chunk(cx, cz);
+            }
         }
         let (min_non_air_y, max_non_air_y) = chunk.non_air_bounds;
         let estimated_bytes = chunk.estimated_bytes;
         self.access_clock += 1;
         let revision = self.next_revision;
         self.next_revision += 1;
-        self.chunks.insert(key, Arc::new(ChunkColumn {
-            data: ChunkData::Saved(Arc::new(chunk)), revision, content_hash: 0,
-            last_access: self.access_clock, min_non_air_y, max_non_air_y, estimated_bytes,
-        }));
+        self.chunks.insert(
+            key,
+            Arc::new(ChunkColumn {
+                data: ChunkData::Saved(Arc::new(chunk)),
+                revision,
+                content_hash: 0,
+                last_access: self.access_clock,
+                min_non_air_y,
+                max_non_air_y,
+                estimated_bytes,
+            }),
+        );
         self.total_ram_bytes += estimated_bytes;
         self.mark_dirty_with_cardinal_neighbors(key.0, key.1);
         true
     }
 
     pub(crate) fn trim_saved(&mut self, center: ChunkKey, radius: u32) {
-        let evicted: Vec<_> = self.chunks.iter().filter_map(|(&key, column)| {
-            (column.is_saved() && distance(center, key) > radius).then_some(key)
-        }).collect();
-        for (x, z) in evicted { self.force_remove_chunk(x, z); }
+        let evicted: Vec<_> = self
+            .chunks
+            .iter()
+            .filter_map(|(&key, column)| {
+                (column.is_saved() && distance(center, key) > radius).then_some(key)
+            })
+            .collect();
+        for (x, z) in evicted {
+            self.force_remove_chunk(x, z);
+        }
     }
 
     /// Touches a chunk's LRU timestamp (e.g. when prioritized near camera).

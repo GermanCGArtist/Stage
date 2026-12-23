@@ -18,8 +18,25 @@ permissions:
   contents: read
 
 jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      os: '["windows-2025", "ubuntu-22.04"]'
+
+  # On its own, because GitHub often has no free macOS runner and cancels the job. That must not hold up the
+  # Windows and Linux release; rerun the failed jobs to add the macOS builds later.
+  checks-macos:
+    name: Checks (macOS)
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      os: '["macos-15"]'
+
   build:
     name: Build ${{ matrix.platform }} ${{ matrix.arch }}
+    needs: checks
     strategy:
       fail-fast: false
       matrix:
@@ -27,23 +44,16 @@ jobs:
           - runner: windows-2025
             platform: windows
             arch: x86_64
+            target: x86_64-pc-windows-msvc
             binary: stage.exe
           - runner: ubuntu-22.04
             platform: linux
             arch: x86_64
-            binary: stage
-          - runner: macos-15-intel
-            platform: macos
-            arch: x86_64
-            binary: stage
-          - runner: macos-15
-            platform: macos
-            arch: aarch64
+            target: x86_64-unknown-linux-gnu
             binary: stage
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
     env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
@@ -54,15 +64,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config cmake nasm ninja-build libx11-dev libxcursor-dev libxi-dev libxrandr-dev libwayland-dev libxkbcommon-dev
-      - name: Install macOS FFmpeg build tools
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          command -v nasm || brew install nasm
-          command -v pkg-config || brew install pkgconf
-          command -v ninja || brew install ninja
+      - name: Restore cached FFmpeg bundle
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: target/bundled-ffmpeg
+          key: ffmpeg-${{ matrix.target }}-${{ hashFiles('scripts/build_ffmpeg.sh', 'scripts/ffmpeg-sources.txt') }}
       - name: Set up the Windows FFmpeg toolchain
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -74,18 +83,24 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf
       - name: Build bundled FFmpeg on Windows
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         shell: msys2 {0}
         run: bash scripts/build_ffmpeg.sh target/bundled-ffmpeg
-      - name: Build bundled FFmpeg on macOS and Linux
-        if: runner.os != 'Windows'
+      - name: Build bundled FFmpeg on Linux
+        if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash scripts/build_ffmpeg.sh target/bundled-ffmpeg
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+          save-if: "false" # see release-cache.yml
       - name: Verify the release version
         shell: bash
         run: |
           set -euo pipefail
-          rustup update stable --no-self-update
           version="$(python -c 'import re; from pathlib import Path; print(re.search(r"(?m)^version = \"([^\"]+)\"", Path("Cargo.toml").read_text())[1])')"
           test "$STAGE_TAG" = "v$version"
           printf 'STAGE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
@@ -94,12 +109,12 @@ jobs:
         run: |
           set -euo pipefail
           export STAGE_BUNDLED_FFMPEG="$(python -c 'from pathlib import Path; import os; print((Path("target/bundled-ffmpeg") / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")).resolve())')"
-          cargo +stable build --locked --release -p stage-gui
+          cargo build --locked --release -p stage-gui --features stage-session/bundled-ffmpeg --target ${{ matrix.target }}
       - name: Smoke-test and package the native binary
         shell: bash
         run: |
           set -euo pipefail
-          binary="target/release/${{ matrix.binary }}"
+          binary="target/${{ matrix.target }}/release/${{ matrix.binary }}"
           test "$("$binary" --version | tr -d '\r')" = "Stage $STAGE_VERSION"
           python scripts/package_release.py --binary "$binary" --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" --version "$STAGE_VERSION" --ffmpeg-bundle target/bundled-ffmpeg --output dist
       - uses: actions/upload-artifact@v4
@@ -107,25 +122,111 @@ jobs:
           name: Stage-${{ matrix.platform }}-${{ matrix.arch }}
           path: dist/*.zip
           if-no-files-found: error
-
-  publish:
-    name: Publish GitHub release
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Publish the four platform archives
+      - name: Publish asset immediately
+        permissions:
+          contents: write
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          archives=(dist/Stage-*.zip)
-          test "${#archives[@]}" -eq 4
-          gh release create "$STAGE_TAG" "${archives[@]}" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --latest --generate-notes \
-            --title "Stage ${STAGE_TAG#v}"
+          asset="dist/Stage-${{ matrix.platform }}-${{ matrix.arch }}.zip"
+          if gh release view "$STAGE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$STAGE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$STAGE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --latest --generate-notes --title "Stage ${STAGE_TAG#v}" \
+              || gh release upload "$STAGE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+
+  build-macos:
+    name: Build macos ${{ matrix.arch }}
+    needs: checks-macos
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            platform: macos
+            arch: x86_64
+            target: x86_64-apple-darwin
+            binary: stage
+          - runner: macos-15
+            platform: macos
+            arch: aarch64
+            target: aarch64-apple-darwin
+            binary: stage
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      - name: Restore cached FFmpeg bundle
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: target/bundled-ffmpeg
+          key: ffmpeg-${{ matrix.target }}-${{ hashFiles('scripts/build_ffmpeg.sh', 'scripts/ffmpeg-sources.txt') }}
+      - name: Install macOS FFmpeg build tools
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          command -v nasm || brew install nasm
+          command -v pkg-config || brew install pkgconf
+          command -v ninja || brew install ninja
+      - name: Build bundled FFmpeg on macOS
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash scripts/build_ffmpeg.sh target/bundled-ffmpeg
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+          save-if: "false" # see release-cache.yml
+      - name: Verify the release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python -c 'import re; from pathlib import Path; print(re.search(r"(?m)^version = \"([^\"]+)\"", Path("Cargo.toml").read_text())[1])')"
+          test "$STAGE_TAG" = "v$version"
+          printf 'STAGE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+      - name: Build Stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          export STAGE_BUNDLED_FFMPEG="$(python -c 'from pathlib import Path; import os; print((Path("target/bundled-ffmpeg") / "ffmpeg").resolve())')"
+          cargo build --locked --release -p stage-gui --features stage-session/bundled-ffmpeg --target ${{ matrix.target }}
+      - name: Smoke-test and package the native binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          test "$("$binary" --version | tr -d '\r')" = "Stage $STAGE_VERSION"
+          python scripts/package_release.py --binary "$binary" --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" --version "$STAGE_VERSION" --ffmpeg-bundle target/bundled-ffmpeg --output dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Stage-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+      - name: Attach macOS asset to release
+        permissions:
+          contents: write
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset="dist/Stage-${{ matrix.platform }}-${{ matrix.arch }}.zip"
+          if gh release view "$STAGE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$STAGE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$STAGE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --latest --generate-notes --title "Stage ${STAGE_TAG#v}" \
+              || gh release upload "$STAGE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --clobber
+          fi

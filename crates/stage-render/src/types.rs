@@ -161,14 +161,25 @@ impl AtlasUpload {
                         0 => [255, 255, 255, 255], // Solid white (LOD / untextured)
                         1 => {
                             // Stone brick
-                            let mortar = ty == 0 || ty == 8 || (ty < 8 && tx == 0) || (ty >= 8 && tx == 8);
+                            let mortar =
+                                ty == 0 || ty == 8 || (ty < 8 && tx == 0) || (ty >= 8 && tx == 8);
                             let base = if mortar { 104 } else { 142 + noise };
-                            [base.clamp(60, 220) as u8, base.clamp(60, 220) as u8, (base + 4).clamp(60, 225) as u8, 255]
+                            [
+                                base.clamp(60, 220) as u8,
+                                base.clamp(60, 220) as u8,
+                                (base + 4).clamp(60, 225) as u8,
+                                255,
+                            ]
                         }
                         2 => {
                             // Grass top (tinted by biome, so neutral bright green-white)
                             let g = (196 + noise * 2).clamp(150, 240) as u8;
-                            [(g as i32 - 28).max(80) as u8, g, (g as i32 - 42).max(60) as u8, 255]
+                            [
+                                (g as i32 - 28).max(80) as u8,
+                                g,
+                                (g as i32 - 42).max(60) as u8,
+                                255,
+                            ]
                         }
                         3 => {
                             // Dirt
@@ -181,7 +192,12 @@ impl AtlasUpload {
                             // Oak planks
                             let seam = ty % 4 == 0;
                             let d = if seam { -28 } else { noise / 2 };
-                            [(176 + d).clamp(80, 220) as u8, (140 + d).clamp(60, 190) as u8, (92 + d).clamp(40, 140) as u8, 255]
+                            [
+                                (176 + d).clamp(80, 220) as u8,
+                                (140 + d).clamp(60, 190) as u8,
+                                (92 + d).clamp(40, 140) as u8,
+                                255,
+                            ]
                         }
                         5 => {
                             // Water
@@ -194,7 +210,12 @@ impl AtlasUpload {
                             if border {
                                 [62, 54, 48, 255]
                             } else {
-                                [255, (216 + noise).clamp(190, 255) as u8, (130 + noise).clamp(90, 200) as u8, 255]
+                                [
+                                    255,
+                                    (216 + noise).clamp(190, 255) as u8,
+                                    (130 + noise).clamp(90, 200) as u8,
+                                    255,
+                                ]
                             }
                         }
                         7 => {
@@ -213,7 +234,12 @@ impl AtlasUpload {
                             // Deep slate roof tile
                             let ridge = ty % 4 == 0;
                             let b = if ridge { 52 } else { 68 + noise };
-                            [b.clamp(35, 110) as u8, (b + 6).clamp(40, 120) as u8, (b + 18).clamp(50, 138) as u8, 255]
+                            [
+                                b.clamp(35, 110) as u8,
+                                (b + 6).clamp(40, 120) as u8,
+                                (b + 18).clamp(50, 138) as u8,
+                                255,
+                            ]
                         }
                         9 => {
                             // Foliage leaves (cutout alpha)
@@ -225,7 +251,12 @@ impl AtlasUpload {
                             // Gold trim block
                             let bevel = tx == 0 || ty == 0 || tx == 15 || ty == 15;
                             let d = if bevel { -20 } else { noise };
-                            [(242 + d).clamp(180, 255) as u8, (198 + d).clamp(140, 245) as u8, (76 + d).clamp(40, 140) as u8, 255]
+                            [
+                                (242 + d).clamp(180, 255) as u8,
+                                (198 + d).clamp(140, 245) as u8,
+                                (76 + d).clamp(40, 140) as u8,
+                                255,
+                            ]
                         }
                         _ => {
                             let c = (165 + noise).clamp(100, 230) as u8;
@@ -360,8 +391,14 @@ pub fn build_camera_gizmos(
     ];
 
     let push_line = |out: &mut Vec<GizmoVertex>, a: Vec3, b: Vec3, col: [f32; 4]| {
-        out.push(GizmoVertex { pos: a.to_array(), color: col });
-        out.push(GizmoVertex { pos: b.to_array(), color: col });
+        out.push(GizmoVertex {
+            pos: a.to_array(),
+            color: col,
+        });
+        out.push(GizmoVertex {
+            pos: b.to_array(),
+            color: col,
+        });
     };
 
     if show_splines {
@@ -412,9 +449,7 @@ pub fn build_camera_gizmos(
         }
     }
 
-    if show_frustum
-        && let Some(cam) = active_cam
-    {
+    if show_frustum && let Some(cam) = active_cam {
         let pose = CameraPose::from(*cam);
         let fwd = pose.forward();
         let right = pose.right();
@@ -547,7 +582,12 @@ impl Frustum {
 /// Computes the camera's perspective projection matrix for wgpu (`[0, 1]` Z depth, RH).
 pub fn camera_projection(fov_deg: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     let fov_rad = fov_deg.clamp(15.0, 130.0).to_radians();
-    Mat4::perspective_rh(fov_rad, aspect.max(0.05), near.max(0.05), far.max(near + 1.0))
+    Mat4::perspective_rh(
+        fov_rad,
+        aspect.max(0.05),
+        near.max(0.05),
+        far.max(near + 1.0),
+    )
 }
 
 /// Maps near to 1 and far to 0, preserving floating-point depth precision at distance.
@@ -563,7 +603,8 @@ pub(crate) fn reversed_camera_projection(fov_deg: f32, aspect: f32, near: f32, f
 
 /// Computes normalized sun direction vector from `LookSettings` (time of day or explicit angles).
 pub fn compute_sun_direction(look: &LookSettings) -> Vec3 {
-    let (elev_deg, azim_deg) = if look.custom_sun && look.style == stage_types::VisualStyle::Vibrant {
+    let (elev_deg, azim_deg) = if look.custom_sun && look.style == stage_types::VisualStyle::Vibrant
+    {
         (look.sun_elevation_deg, look.sun_azimuth_deg)
     } else {
         // Compute natural solar arc from time_of_day (6h = sunrise 0 deg, 12h = zenith 68 deg, 18h = sunset 0 deg)

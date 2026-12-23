@@ -31,7 +31,8 @@ use crate::shaders::{
 };
 use crate::types::{
     AtlasUpload, ChunkMeshUpload, Frustum, GizmoVertex, MeshKind, PlayerSkinUpload,
-    RenderFrameParams, RendererStats, TerrainVertex, compute_sun_direction, reversed_camera_projection,
+    RenderFrameParams, RendererStats, TerrainVertex, compute_sun_direction,
+    reversed_camera_projection,
 };
 
 const DEFAULT_SHADOW_MAP_SIZE: u32 = 2048;
@@ -138,8 +139,8 @@ impl HeadlessGpuContext {
                 } else {
                     wgpu::Features::empty()
                 },
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
+                required_limits:
+                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -709,32 +710,32 @@ impl StageRenderer {
         });
 
         let frame_entries = [
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
         ];
         let frame_shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("stage_frame_shadow_bgl"),
@@ -1472,7 +1473,10 @@ impl StageRenderer {
             "stage_bloom_up",
             "fs_bloom_up",
             wgpu::TextureFormat::Rgba16Float,
-            blend(wgpu::BlendFactor::Constant, wgpu::BlendFactor::OneMinusConstant),
+            blend(
+                wgpu::BlendFactor::Constant,
+                wgpu::BlendFactor::OneMinusConstant,
+            ),
         );
         let accumulate_pipeline = make_blended_post(
             "stage_accumulate",
@@ -1504,13 +1508,8 @@ impl StageRenderer {
         );
 
         let default_atlas = AtlasUpload::default_procedural();
-        let atlas_gpu = Self::build_atlas_gpu(
-            device,
-            queue,
-            &atlas_bgl,
-            &atlas_sampler,
-            &default_atlas,
-        );
+        let atlas_gpu =
+            Self::build_atlas_gpu(device, queue, &atlas_bgl, &atlas_sampler, &default_atlas);
         let skin_gpu = Self::build_skin_bank_gpu(device, queue, &skin_bgl, &skin_sampler, &[]);
 
         let mut this = Self {
@@ -1839,14 +1838,14 @@ impl StageRenderer {
     }
 
     /// Replaces the GPU texture atlas (regenerating bleed-free 5-level per-tile mipmaps).
-    pub fn upload_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &AtlasUpload) {
-        self.atlas_gpu = Self::build_atlas_gpu(
-            device,
-            queue,
-            &self.atlas_bgl,
-            &self.atlas_sampler,
-            atlas,
-        );
+    pub fn upload_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        atlas: &AtlasUpload,
+    ) {
+        self.atlas_gpu =
+            Self::build_atlas_gpu(device, queue, &self.atlas_bgl, &self.atlas_sampler, atlas);
     }
 
     /// Uploads 64x64 player skin textures (`"steve"`, `"alex"`, and any custom player skin hashes).
@@ -1856,21 +1855,11 @@ impl StageRenderer {
         queue: &wgpu::Queue,
         skins: &[PlayerSkinUpload],
     ) {
-        self.skin_gpu = Self::build_skin_bank_gpu(
-            device,
-            queue,
-            &self.skin_bgl,
-            &self.skin_sampler,
-            skins,
-        );
+        self.skin_gpu =
+            Self::build_skin_bank_gpu(device, queue, &self.skin_bgl, &self.skin_sampler, skins);
     }
 
-    pub fn upload_chunk(
-        &mut self,
-        device: &wgpu::Device,
-        upload: ChunkMeshUpload,
-        cam_pos: Vec3,
-    ) {
+    pub fn upload_chunk(&mut self, device: &wgpu::Device, upload: ChunkMeshUpload, cam_pos: Vec3) {
         self.arena.upload_chunk(device, upload, cam_pos);
     }
 
@@ -2154,7 +2143,12 @@ impl StageRenderer {
         };
 
         let (zen, hor, sun_col, sun_int) = if elev < -0.08 {
-            ([0.005, 0.011, 0.036], [0.016, 0.026, 0.066], [0.55, 0.72, 1.0], 0.32)
+            (
+                [0.005, 0.011, 0.036],
+                [0.016, 0.026, 0.066],
+                [0.55, 0.72, 1.0],
+                0.32,
+            )
         } else if elev < 0.24 {
             let t = ((elev + 0.08) / 0.32).clamp(0.0, 1.0);
             (
@@ -2204,7 +2198,15 @@ impl StageRenderer {
             first: true,
         };
         self.encode_scene(
-            device, queue, encoder, width, height, frame, &sample, fxaa_convert_to_linear, true,
+            device,
+            queue,
+            encoder,
+            width,
+            height,
+            frame,
+            &sample,
+            fxaa_convert_to_linear,
+            true,
         );
         self.encode_bloom(encoder, frame);
         self.encode_sdr_tonemap(encoder);
@@ -2242,7 +2244,15 @@ impl StageRenderer {
                 label: Some("stage_scene_sample_enc"),
             });
             self.encode_scene(
-                device, queue, &mut encoder, width, height, frame, &sample, false, false,
+                device,
+                queue,
+                &mut encoder,
+                width,
+                height,
+                frame,
+                &sample,
+                false,
+                false,
             );
             if count > 1 {
                 self.ensure_accumulation(device);
@@ -2378,13 +2388,15 @@ impl StageRenderer {
             let half_width = half_height * aspect;
             // Swapping the depth planes maps near to 1 and far to 0.
             Mat4::orthographic_rh(
-                -half_width, half_width, -half_height, half_height,
-                frame.far_plane, frame.near_plane,
+                -half_width,
+                half_width,
+                -half_height,
+                half_height,
+                frame.far_plane,
+                frame.near_plane,
             )
         } else {
-            reversed_camera_projection(
-                camera.fov_deg, aspect, frame.near_plane, frame.far_plane,
-            )
+            reversed_camera_projection(camera.fov_deg, aspect, frame.near_plane, frame.far_plane)
         };
         let proj = Mat4::from_translation(Vec3::new(
             sample.jitter[0] * 2.0 / w as f32,
@@ -2401,17 +2413,24 @@ impl StageRenderer {
         if vanilla {
             let daylight = ((sun_dir.y + 0.13) / 0.24).clamp(0.0, 1.0);
             let rain = frame.look.weather_rain.clamp(0.0, 1.0);
-            zen = Vec3::new(0.004, 0.008, 0.02).lerp(Vec3::new(0.22, 0.46, 0.95), daylight)
-                .lerp(Vec3::splat(0.20 * daylight), rain * 0.65).to_array();
-            hor = Vec3::new(0.009, 0.014, 0.032).lerp(Vec3::new(0.56, 0.72, 0.95), daylight)
-                .lerp(Vec3::splat(0.32 * daylight), rain * 0.65).to_array();
+            zen = Vec3::new(0.004, 0.008, 0.02)
+                .lerp(Vec3::new(0.22, 0.46, 0.95), daylight)
+                .lerp(Vec3::splat(0.20 * daylight), rain * 0.65)
+                .to_array();
+            hor = Vec3::new(0.009, 0.014, 0.032)
+                .lerp(Vec3::new(0.56, 0.72, 0.95), daylight)
+                .lerp(Vec3::splat(0.32 * daylight), rain * 0.65)
+                .to_array();
         }
         let lens = frame.look.lens;
         let (streak_y, streak_x) = lens.streak_angle_deg.to_radians().sin_cos();
 
         let cascades = SHADOW_EXTENTS.map(|extent| {
             compute_world_snapped_cascade_vp(
-                frame.camera.position, sun_dir, extent, self.shadow_map.size,
+                frame.camera.position,
+                sun_dir,
+                extent,
+                self.shadow_map.size,
             )
         });
 
@@ -2469,12 +2488,21 @@ impl StageRenderer {
                 [0.0; 4]
             },
             lens_effects: [
-                lens.streaks.clamp(0.0, 1.0), lens.flares.clamp(0.0, 1.0),
-                lens.vignette.clamp(0.0, 1.0), lens.chromatic_aberration.clamp(0.0, 1.0),
+                lens.streaks.clamp(0.0, 1.0),
+                lens.flares.clamp(0.0, 1.0),
+                lens.vignette.clamp(0.0, 1.0),
+                lens.chromatic_aberration.clamp(0.0, 1.0),
             ],
-            lens_style: [streak_x / aspect.max(0.05), streak_y, f32::from(vanilla), sample.texture_footprint],
+            lens_style: [
+                streak_x / aspect.max(0.05),
+                streak_y,
+                f32::from(vanilla),
+                sample.texture_footprint,
+            ],
             light_mix: std::array::from_fn(|row| {
-                std::array::from_fn(|col| frame.look.lights.strength[row * 4 + col].clamp(0.0, 16.0))
+                std::array::from_fn(|col| {
+                    frame.look.lights.strength[row * 4 + col].clamp(0.0, 16.0)
+                })
             }),
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));

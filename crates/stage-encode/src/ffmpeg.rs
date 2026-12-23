@@ -134,7 +134,11 @@ pub fn build_ffmpeg_command(
     ];
     if input_pixel_format != PixelOutputFormat::Yuv420P10Le {
         // FFmpeg converts RGB with the BT.601 matrix unless told otherwise, whatever the tags say.
-        let matrix = if s.hdr_mode == HdrMode::SdrRec709 { "bt709" } else { "bt2020" };
+        let matrix = if s.hdr_mode == HdrMode::SdrRec709 {
+            "bt709"
+        } else {
+            "bt2020"
+        };
         args.extend([
             "-vf".into(),
             format!("scale=out_color_matrix={matrix}:out_range=tv"),
@@ -328,7 +332,10 @@ pub fn build_ffmpeg_command(
     }
 
     let resolved_output_path = normalize_output_path(&s.output_path, s.codec);
-    ensure!(!resolved_output_path.is_empty(), "Export output path cannot be empty");
+    ensure!(
+        !resolved_output_path.is_empty(),
+        "Export output path cannot be empty"
+    );
 
     if is_prores {
         // ProRes MUST use QuickTime `.mov` muxer (never MP4-only flags like `-movflags +faststart`)
@@ -527,10 +534,7 @@ impl FfmpegSession {
             self.expected_frame_bytes
         );
         let write_res = {
-            let stdin = self
-                .stdin
-                .as_mut()
-                .context("FFmpeg stdin already closed")?;
+            let stdin = self.stdin.as_mut().context("FFmpeg stdin already closed")?;
             stdin.write_all(bytes)
         };
         if let Err(err) = write_res {

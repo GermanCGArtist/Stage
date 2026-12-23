@@ -16,7 +16,8 @@ pub use demo_world::build_demo_citadel_chunks;
 pub use entities::{generate_procedural_alex_skin, generate_procedural_steve_skin};
 pub use renderer::{
     HeadlessGpuContext, MAX_FRAME_SAMPLES, StageRenderer, StageViewportCallback, block_on,
-    compute_world_snapped_cascade_vp, generate_per_tile_atlas_mips, paint_callback, paint_frozen_callback,
+    compute_world_snapped_cascade_vp, generate_per_tile_atlas_mips, paint_callback,
+    paint_frozen_callback,
 };
 pub use types::{
     AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, Frustum, GizmoVertex,
@@ -71,9 +72,18 @@ mod tests {
 
         let reversed = reversed_camera_projection(cam.fov_deg, 16.0 / 9.0, 0.2, 1000.0);
         assert!((reversed.project_point3(Vec3::new(0.0, 0.0, -0.2)).z - 1.0).abs() < 1e-6);
-        assert!(reversed.project_point3(Vec3::new(0.0, 0.0, -1000.0)).z.abs() < 1e-6);
+        assert!(
+            reversed
+                .project_point3(Vec3::new(0.0, 0.0, -1000.0))
+                .z
+                .abs()
+                < 1e-6
+        );
 
-        for proj in [camera_projection(cam.fov_deg, 16.0 / 9.0, 0.2, 1000.0), reversed] {
+        for proj in [
+            camera_projection(cam.fov_deg, 16.0 / 9.0, 0.2, 1000.0),
+            reversed,
+        ] {
             let frustum = Frustum::from_view_proj(proj * cam.view_matrix());
             assert!(frustum.intersects_aabb([-8.0, 62.0, -8.0], [8.0, 78.0, 8.0]));
             assert!(!frustum.intersects_aabb([-8.0, 62.0, 110.0], [8.0, 78.0, 130.0]));
@@ -85,8 +95,10 @@ mod tests {
     #[test]
     fn csm_world_origin_texel_snapping_eliminates_subtexel_swim() {
         let sun = Vec3::new(0.5, 0.72, -0.48).normalize();
-        let (vp_a, _) = compute_world_snapped_cascade_vp(Vec3::new(10.13, 72.0, -4.27), sun, 56.0, 2048);
-        let (vp_b, _) = compute_world_snapped_cascade_vp(Vec3::new(10.48, 72.0, -4.11), sun, 56.0, 2048);
+        let (vp_a, _) =
+            compute_world_snapped_cascade_vp(Vec3::new(10.13, 72.0, -4.27), sun, 56.0, 2048);
+        let (vp_b, _) =
+            compute_world_snapped_cascade_vp(Vec3::new(10.48, 72.0, -4.11), sun, 56.0, 2048);
 
         // World origin projected into shadow texels MUST move by an exact integer number of texels!
         let p_a = vp_a.project_point3(Vec3::ZERO);
@@ -109,8 +121,14 @@ mod tests {
         let mips = generate_per_tile_atlas_mips(&atlas, &atlas.albedo_rgba, true, 5);
         assert_eq!(mips.len(), 5);
         assert_eq!((mips[0].0, mips[0].1), (atlas.width, atlas.height));
-        assert_eq!((mips[1].0, mips[1].1), (atlas.width >> 1, atlas.height >> 1));
-        assert_eq!((mips[4].0, mips[4].1), (atlas.width >> 4, atlas.height >> 4));
+        assert_eq!(
+            (mips[1].0, mips[1].1),
+            (atlas.width >> 1, atlas.height >> 1)
+        );
+        assert_eq!(
+            (mips[4].0, mips[4].1),
+            (atlas.width >> 4, atlas.height >> 4)
+        );
         // Tile 0 (top-left) is pure solid white at every mip level (no bleed from neighbor stone tile 1)
         for (lvl, (_, _, data)) in mips.iter().enumerate() {
             assert_eq!(
@@ -248,8 +266,11 @@ mod tests {
 
         let mut look = proj.look;
         look.lens = stage_types::LensEffects {
-            streaks: 0.8, streak_angle_deg: 27.0, flares: 0.6,
-            vignette: 0.5, chromatic_aberration: 0.4,
+            streaks: 0.8,
+            streak_angle_deg: 27.0,
+            flares: 0.6,
+            vignette: 0.5,
+            chromatic_aberration: 0.4,
         };
         look.time_of_day = 12.0;
         assert!(compute_sun_direction(&look).y > 0.8);
@@ -324,15 +345,15 @@ mod tests {
     #[test]
     fn all_mob_and_vehicle_entity_models_generate_valid_geometry() {
         let kinds = [
-            (EntityVisualKind::Player, 288usize),   // 6 base + 6 3D overlay boxes
-            (EntityVisualKind::Villager, 144),      // head + nose + robe + folded arms + 2 legs
-            (EntityVisualKind::Zombie, 144),        // head + torso + 2 raised arms + 2 legs
-            (EntityVisualKind::Skeleton, 144),      // skull + ribcage + 2 thin arms + 2 thin legs
-            (EntityVisualKind::Creeper, 216),       // head + 3 face parts + body + 4 short legs
-            (EntityVisualKind::Quadruped, 144),     // body + head + 4 legs
-            (EntityVisualKind::Minecart, 120),      // floor + 4 hollow walls
-            (EntityVisualKind::Boat, 168),          // keel + 4 hollow walls + 2 rowing oars
-            (EntityVisualKind::Item, 24),           // spinning bobbing cube
+            (EntityVisualKind::Player, 288usize), // 6 base + 6 3D overlay boxes
+            (EntityVisualKind::Villager, 144),    // head + nose + robe + folded arms + 2 legs
+            (EntityVisualKind::Zombie, 144),      // head + torso + 2 raised arms + 2 legs
+            (EntityVisualKind::Skeleton, 144),    // skull + ribcage + 2 thin arms + 2 thin legs
+            (EntityVisualKind::Creeper, 216),     // head + 3 face parts + body + 4 short legs
+            (EntityVisualKind::Quadruped, 144),   // body + head + 4 legs
+            (EntityVisualKind::Minecart, 120),    // floor + 4 hollow walls
+            (EntityVisualKind::Boat, 168),        // keel + 4 hollow walls + 2 rowing oars
+            (EntityVisualKind::Item, 24),         // spinning bobbing cube
             (EntityVisualKind::Biped, 144),
             (EntityVisualKind::GenericBox, 24),
         ];
@@ -401,6 +422,11 @@ mod tests {
         let (far, _) = compute_world_snapped_cascade_vp(cam, Vec3::Y, 360.0, 2048);
         arena.collect_shadow_casters_into_scratch(&Frustum::from_view_proj(far));
         assert_eq!(arena.shadow_draw_list().len(), 2);
-        assert!(arena.shadow_draw_list().iter().any(|r| r.key == (18, 0) && !r.is_full));
+        assert!(
+            arena
+                .shadow_draw_list()
+                .iter()
+                .any(|r| r.key == (18, 0) && !r.is_full)
+        );
     }
 }

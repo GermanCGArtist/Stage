@@ -8,40 +8,33 @@ license.workspace = true
 name = "stage"
 path = "src/main.rs"
 
-[[bin]]
-name = "stage-resolve-worker"
-path = "src/bin/resolve_worker.rs"
-required-features = ["resolve-worker"]
-
-[features]
-resolve-worker = []
-
 [dependencies]
 stage-types = { path = "../stage-types" }
 stage-replay = { path = "../stage-replay" }
-stage-assets = { path = "../stage-assets" }
-stage-world = { path = "../stage-world" }
 stage-render = { path = "../stage-render" }
 stage-encode = { path = "../stage-encode" }
+stage-session = { path = "../stage-session" }
+stage-ui = { path = "../stage-ui" }
+stage-ui-timeline = { path = "../stage-ui-timeline" }
+stage-ui-viewport = { path = "../stage-ui-viewport" }
+stage-ui-inspector = { path = "../stage-ui-inspector" }
+stage-ui-left-rail = { path = "../stage-ui-left-rail" }
+stage-ui-modals = { path = "../stage-ui-modals" }
 anyhow.workspace = true
-bytemuck.workspace = true
-crossbeam-channel.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 glam.workspace = true
 image.workspace = true
-parking_lot.workspace = true
+reqwest.workspace = true
 rfd.workspace = true
+self-replace.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wgpu.workspace = true
-
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
-self-replace = "1"
-semver = "1"
-sha2 = "0.10"
-tempfile = "3"
 zip.workspace = true

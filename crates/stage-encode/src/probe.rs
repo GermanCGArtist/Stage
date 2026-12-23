@@ -413,7 +413,13 @@ fn probe_single_ffmpeg(
                     None
                 };
                 let sw = has("prores_ks").then(|| "prores_ks".to_string());
-                build_cap(codec, hw, sw, true, "10-bit 4:2:2 HQ mastering intermediate (.mov)")
+                build_cap(
+                    codec,
+                    hw,
+                    sw,
+                    true,
+                    "10-bit 4:2:2 HQ mastering intermediate (.mov)",
+                )
             }
             VideoCodec::ProRes4444 => {
                 let hw = if vt_prores_ok {
@@ -425,7 +431,13 @@ fn probe_single_ffmpeg(
                     None
                 };
                 let sw = has("prores_ks").then(|| "prores_ks".to_string());
-                build_cap(codec, hw, sw, true, "12-bit 4:4:4:4 XQ mastering intermediate (.mov)")
+                build_cap(
+                    codec,
+                    hw,
+                    sw,
+                    true,
+                    "12-bit 4:4:4:4 XQ mastering intermediate (.mov)",
+                )
             }
         };
         codecs.push(cap);
@@ -455,13 +467,14 @@ fn score_report(r: &EncoderCapabilityReport) -> (u32, u32, u32, u32) {
     let hw_count = r
         .codecs
         .iter()
-        .filter(|c| matches!(c.best_backend, ResolvedBackend::Nvenc | ResolvedBackend::VideoToolbox))
+        .filter(|c| {
+            matches!(
+                c.best_backend,
+                ResolvedBackend::Nvenc | ResolvedBackend::VideoToolbox
+            )
+        })
         .count() as u32;
-    let sw_count = r
-        .codecs
-        .iter()
-        .filter(|c| c.sw_encoder.is_some())
-        .count() as u32;
+    let sw_count = r.codecs.iter().filter(|c| c.sw_encoder.is_some()).count() as u32;
     (1 + hw_count * 10, r.ffmpeg_major, r.ffmpeg_minor, sw_count)
 }
 

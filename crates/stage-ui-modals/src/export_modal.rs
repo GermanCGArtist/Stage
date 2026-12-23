@@ -13,7 +13,7 @@ use stage_encode::{
 };
 use stage_types::{EncodeBackend, HdrMode, ResolutionPreset, StageProject, VideoCodec};
 
-use crate::theme::{self, ButtonTone, Palette, rgba};
+use stage_ui::{self as theme, ButtonTone, Palette, rgba};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EncoderCacheKey {
@@ -48,19 +48,26 @@ impl ExportModalState {
         self.cache_key = None;
     }
 
-    pub fn update_preview_frame(&mut self, ctx: &egui::Context, w: u32, h: u32, rgba: &[u8], frame_idx: u64) {
+    pub fn update_preview_frame(
+        &mut self,
+        ctx: &egui::Context,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        frame_idx: u64,
+    ) {
         if w == 0 || h == 0 || rgba.len() < (w as usize * h as usize * 4) {
             return;
         }
-        let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba[..(w as usize * h as usize * 4)]);
+        let img = ColorImage::from_rgba_unmultiplied(
+            [w as usize, h as usize],
+            &rgba[..(w as usize * h as usize * 4)],
+        );
         if let Some(tex) = &mut self.preview_texture {
             tex.set(img, TextureOptions::LINEAR);
         } else {
-            self.preview_texture = Some(ctx.load_texture(
-                "stage_export_live_preview",
-                img,
-                TextureOptions::LINEAR,
-            ));
+            self.preview_texture =
+                Some(ctx.load_texture("stage_export_live_preview", img, TextureOptions::LINEAR));
         }
         self.preview_dims = (w, h);
         self.preview_frame_idx = frame_idx;
@@ -110,7 +117,10 @@ pub fn show_export_modal(
 
     let mut action = None;
     let screen = ctx.screen_rect();
-    let backdrop = ctx.layer_painter(egui::LayerId::new(Order::Middle, Id::new("stage_export_dim")));
+    let backdrop = ctx.layer_painter(egui::LayerId::new(
+        Order::Middle,
+        Id::new("stage_export_dim"),
+    ));
     backdrop.rect_filled(screen, CornerRadius::ZERO, rgba(6, 8, 13, 178));
 
     let mut close_clicked = false;
@@ -866,9 +876,17 @@ fn live_capability_badge(
                 }
                 ResolvedBackend::Unavailable => (palette.danger, palette.danger_bg, "UNAVAILABLE"),
             };
-            let bit = if sel.is_10bit_capable { "10-BIT" } else { "8-BIT" };
+            let bit = if sel.is_10bit_capable {
+                "10-BIT"
+            } else {
+                "8-BIT"
+            };
             (format!("{prefix}: {} ({bit})", sel.ffmpeg_encoder), fg, bg)
         }
-        Err(e) => (format!("UNAVAILABLE: {e}"), palette.danger, palette.danger_bg),
+        Err(e) => (
+            format!("UNAVAILABLE: {e}"),
+            palette.danger,
+            palette.danger_bg,
+        ),
     }
 }

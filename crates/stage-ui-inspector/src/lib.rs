@@ -7,7 +7,7 @@ use stage_types::{
     StageProject, TonemapperKind, VisualStyle,
 };
 
-use crate::theme::{self, ButtonTone, Palette};
+use stage_ui::{self as theme, ButtonTone, Palette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorTab {
@@ -134,105 +134,165 @@ fn ui_camera_section(
         ui.add_space(3.0);
 
         ui.add_enabled_ui(!track.locked, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            for mode in CameraInterpolation::ALL {
-                let tone = if track.interpolation == mode {
-                    ButtonTone::Focus
-                } else {
-                    ButtonTone::Subtle
-                };
-                if theme::term_button_compact(ui, palette, mode.label(), tone).clicked() {
-                    track.interpolation = mode;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for mode in CameraInterpolation::ALL {
+                    let tone = if track.interpolation == mode {
+                        ButtonTone::Focus
+                    } else {
+                        ButtonTone::Subtle
+                    };
+                    if theme::term_button_compact(ui, palette, mode.label(), tone).clicked() {
+                        track.interpolation = mode;
+                    }
                 }
+            });
+
+            if track.keyframes.is_empty() {
+                return;
             }
-        });
+            if *selected_keyframe_idx >= track.keyframes.len() {
+                *selected_keyframe_idx = track.keyframes.len() - 1;
+            }
 
-        if track.keyframes.is_empty() {
-            return;
-        }
-        if *selected_keyframe_idx >= track.keyframes.len() {
-            *selected_keyframe_idx = track.keyframes.len() - 1;
-        }
-
-        ui.add_space(4.0);
-        // Keyframe selector strip
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("KF:")
-                    .monospace()
-                    .size(10.0)
-                    .color(palette.ink_muted),
-            );
-            ui.spacing_mut().item_spacing.x = 3.0;
-            for i in 0..track.keyframes.len() {
-                let tone = if *selected_keyframe_idx == i {
-                    ButtonTone::Player
-                } else {
-                    ButtonTone::Subtle
-                };
-                if theme::term_button_compact(ui, palette, &format!("#{}", i + 1), tone).clicked() {
-                    *selected_keyframe_idx = i;
+            ui.add_space(4.0);
+            // Keyframe selector strip
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("KF:")
+                        .monospace()
+                        .size(10.0)
+                        .color(palette.ink_muted),
+                );
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for i in 0..track.keyframes.len() {
+                    let tone = if *selected_keyframe_idx == i {
+                        ButtonTone::Player
+                    } else {
+                        ButtonTone::Subtle
+                    };
+                    if theme::term_button_compact(ui, palette, &format!("#{}", i + 1), tone)
+                        .clicked()
+                    {
+                        *selected_keyframe_idx = i;
+                    }
                 }
-            }
-        });
+            });
 
-        let kf = &mut track.keyframes[*selected_keyframe_idx];
-        ui.add_space(4.0);
+            let kf = &mut track.keyframes[*selected_keyframe_idx];
+            ui.add_space(4.0);
 
-        // XYZ Transform row
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new("X").monospace().size(10.0).color(palette.danger));
-            ui.add(egui::DragValue::new(&mut kf.position.x).speed(1.0).max_decimals(1));
-            ui.label(RichText::new("Y").monospace().size(10.0).color(palette.mr));
-            ui.add(egui::DragValue::new(&mut kf.position.y).speed(1.0).max_decimals(1));
-            ui.label(RichText::new("Z").monospace().size(10.0).color(palette.player));
-            ui.add(egui::DragValue::new(&mut kf.position.z).speed(1.0).max_decimals(1));
-        });
+            // XYZ Transform row
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    RichText::new("X")
+                        .monospace()
+                        .size(10.0)
+                        .color(palette.danger),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut kf.position.x)
+                        .speed(1.0)
+                        .max_decimals(1),
+                );
+                ui.label(RichText::new("Y").monospace().size(10.0).color(palette.mr));
+                ui.add(
+                    egui::DragValue::new(&mut kf.position.y)
+                        .speed(1.0)
+                        .max_decimals(1),
+                );
+                ui.label(
+                    RichText::new("Z")
+                        .monospace()
+                        .size(10.0)
+                        .color(palette.player),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut kf.position.z)
+                        .speed(1.0)
+                        .max_decimals(1),
+                );
+            });
 
-        // Rotation row
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new("YAW").monospace().size(10.0).color(palette.ink_muted));
-            ui.add(egui::DragValue::new(&mut kf.yaw_deg).speed(0.5).suffix("°").max_decimals(1));
-            ui.label(RichText::new("PIT").monospace().size(10.0).color(palette.ink_muted));
-            ui.add(
-                egui::DragValue::new(&mut kf.pitch_deg)
-                    .range(-89.0..=89.0)
-                    .speed(0.5)
-                    .suffix("°")
-                    .max_decimals(1),
+            // Rotation row
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    RichText::new("YAW")
+                        .monospace()
+                        .size(10.0)
+                        .color(palette.ink_muted),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut kf.yaw_deg)
+                        .speed(0.5)
+                        .suffix("°")
+                        .max_decimals(1),
+                );
+                ui.label(
+                    RichText::new("PIT")
+                        .monospace()
+                        .size(10.0)
+                        .color(palette.ink_muted),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut kf.pitch_deg)
+                        .range(-89.0..=89.0)
+                        .speed(0.5)
+                        .suffix("°")
+                        .max_decimals(1),
+                );
+            });
+
+            prop_slider(
+                ui,
+                palette,
+                "ROLL",
+                &mut kf.roll_deg,
+                -180.0..=180.0,
+                " deg",
             );
-        });
 
-        prop_slider(ui, palette, "ROLL", &mut kf.roll_deg, -180.0..=180.0, " deg");
-
-        // Lens / FOV / DOF
-        prop_slider(ui, palette, "FOV", &mut kf.fov_deg, 24.0..=110.0, "°");
-        prop_slider(ui, palette, "FOCUS", &mut kf.focus_distance, 10.0..=400.0, "m");
-        prop_slider(ui, palette, "APERT", &mut kf.aperture_fstop, 1.4..=16.0, "f/");
-
-        ui.add_space(3.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-            ui.label(
-                RichText::new("EASE")
-                    .monospace()
-                    .size(10.0)
-                    .color(palette.ink_muted),
+            // Lens / FOV / DOF
+            prop_slider(ui, palette, "FOV", &mut kf.fov_deg, 24.0..=110.0, "°");
+            prop_slider(
+                ui,
+                palette,
+                "FOCUS",
+                &mut kf.focus_distance,
+                10.0..=400.0,
+                "m",
             );
-            for ease in EasingKind::ALL {
-                let tone = if kf.easing == ease {
-                    ButtonTone::Bot
-                } else {
-                    ButtonTone::Subtle
-                };
-                if theme::term_button_compact(ui, palette, ease.label(), tone).clicked() {
-                    kf.easing = ease;
+            prop_slider(
+                ui,
+                palette,
+                "APERT",
+                &mut kf.aperture_fstop,
+                1.4..=16.0,
+                "f/",
+            );
+
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                ui.label(
+                    RichText::new("EASE")
+                        .monospace()
+                        .size(10.0)
+                        .color(palette.ink_muted),
+                );
+                for ease in EasingKind::ALL {
+                    let tone = if kf.easing == ease {
+                        ButtonTone::Bot
+                    } else {
+                        ButtonTone::Subtle
+                    };
+                    if theme::term_button_compact(ui, palette, ease.label(), tone).clicked() {
+                        kf.easing = ease;
+                    }
                 }
-            }
-        });
+            });
         });
     });
 }
@@ -565,20 +625,34 @@ fn ui_world_section(ui: &mut egui::Ui, palette: &Palette, project: &mut StagePro
 
         ui.horizontal(|ui| {
             ui.label("Render distance");
-            if ui.add(egui::DragValue::new(&mut project.world.render_distance_chunks)
-                .range(1..=u32::MAX).suffix(" ch")).changed()
+            if ui
+                .add(
+                    egui::DragValue::new(&mut project.world.render_distance_chunks)
+                        .range(1..=u32::MAX)
+                        .suffix(" ch"),
+                )
+                .changed()
             {
-                project.world.near_detail_chunks =
-                    project.world.near_detail_chunks.min(project.world.render_distance_chunks);
+                project.world.near_detail_chunks = project
+                    .world
+                    .near_detail_chunks
+                    .min(project.world.render_distance_chunks);
             }
         });
         ui.horizontal(|ui| {
             ui.label("Full-detail distance");
-            if ui.add(egui::DragValue::new(&mut project.world.near_detail_chunks)
-                .range(1..=u32::MAX).suffix(" ch")).changed()
+            if ui
+                .add(
+                    egui::DragValue::new(&mut project.world.near_detail_chunks)
+                        .range(1..=u32::MAX)
+                        .suffix(" ch"),
+                )
+                .changed()
             {
-                project.world.render_distance_chunks =
-                    project.world.render_distance_chunks.max(project.world.near_detail_chunks);
+                project.world.render_distance_chunks = project
+                    .world
+                    .render_distance_chunks
+                    .max(project.world.near_detail_chunks);
             }
         });
         ui.add_space(3.0);

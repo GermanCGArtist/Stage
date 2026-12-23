@@ -12,8 +12,8 @@ use stage_types::{
     evaluate_camera_track,
 };
 
-use crate::session::SessionEngine;
-use crate::theme::{self, Palette, rgba, with_alpha};
+use stage_session::session::SessionEngine;
+use stage_ui::{self as theme, Palette, rgba, with_alpha};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafeFrameMode {
@@ -473,6 +473,7 @@ impl ViewportState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_viewport(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -609,7 +610,10 @@ pub fn show_viewport(
     // 2. Render live 3D wgpu HDR scene via `egui_wgpu::CallbackTrait`!
     if let Some(eng) = session {
         if frozen {
-            painter.add(stage_render::paint_frozen_callback(rect, Arc::clone(&eng.renderer)));
+            painter.add(stage_render::paint_frozen_callback(
+                rect,
+                Arc::clone(&eng.renderer),
+            ));
         } else {
             let frame_params = eng.prepare_viewport_frame(
                 project,
@@ -775,7 +779,11 @@ pub fn show_viewport(
         } else {
             " · WGPU DEMO"
         },
-        if playing && !frozen { " · ● PLAY" } else { "" }
+        if playing && !frozen {
+            " · ● PLAY"
+        } else {
+            ""
+        }
     );
     paint_hud_plate(
         &painter,
@@ -1076,7 +1084,10 @@ mod tests {
         let pose = state.current_camera_pose(&project);
         assert!((pose.position - original.position).dot(original.forward()) > 0.0);
         let key = project.capture_camera_key(0, pose).unwrap();
-        assert_eq!(project.camera_tracks[0].keyframes[key].position, pose.position);
+        assert_eq!(
+            project.camera_tracks[0].keyframes[key].position,
+            pose.position
+        );
     }
 
     #[test]

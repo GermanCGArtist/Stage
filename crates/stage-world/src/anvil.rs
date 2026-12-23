@@ -322,7 +322,7 @@ impl Iterator for Nearby<'_> {
                 tracing::warn!(%error, path = %path.display(), "Could not read Minecraft region index");
                 continue;
             }
-            for (slot, word) in locations.chunks_exact(4).enumerate() {
+            for (slot, word) in locations.as_chunks::<4>().0.iter().enumerate() {
                 let sector = u32::from_be_bytes([0, word[0], word[1], word[2]]);
                 let sectors = word[3];
                 if sector < 2 || sectors == 0 {
@@ -618,8 +618,10 @@ fn decode_chunk(
                 "Invalid packed block array length"
             );
             (
-                raw.chunks_exact(8)
-                    .map(|w| u64::from_be_bytes(w.try_into().unwrap()))
+                raw.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|w| u64::from_be_bytes(*w))
                     .collect(),
                 count == padded_count,
             )
@@ -688,16 +690,17 @@ fn read_metadata(path: &Path) -> Result<(String, Option<Vec3>)> {
         .unwrap_or("26.3")
         .to_owned();
     let spawn = (|| {
-        if let Some(position) = data.get("spawn").and_then(|spawn| spawn.get("pos")) {
-            if let Nbt::Ints(bytes) = position
-                && bytes.len() == 12
-            {
-                let xyz: Vec<_> = bytes
-                    .chunks_exact(4)
-                    .map(|v| i32::from_be_bytes(v.try_into().unwrap()) as f32)
-                    .collect();
-                return Some(Vec3::new(xyz[0], xyz[1], xyz[2]));
-            }
+        if let Some(position) = data.get("spawn").and_then(|spawn| spawn.get("pos"))
+            && let Nbt::Ints(bytes) = position
+            && bytes.len() == 12
+        {
+            let xyz: Vec<_> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| i32::from_be_bytes(*v) as f32)
+                .collect();
+            return Some(Vec3::new(xyz[0], xyz[1], xyz[2]));
         }
         Some(Vec3::new(
             data.get("SpawnX")?.int()? as f32,

@@ -28,8 +28,8 @@ pub use packs::{
 };
 pub use skins::{
     PlayerSkinBank, PlayerSkinTexture, SKIN_RGBA_BYTES, SKIN_SIZE, decode_and_normalize_skin,
-    default_skin_cache_roots, load_player_skins, load_player_skins_from_packs,
-    normalize_skin_hash, normalize_skin_image, procedural_default_skin, upgrade_legacy_64x32,
+    default_skin_cache_roots, load_player_skins, load_player_skins_from_packs, normalize_skin_hash,
+    normalize_skin_image, procedural_default_skin, upgrade_legacy_64x32,
 };
 
 /// Discovers the best matching vanilla Minecraft JAR on disk, layers `extra_pack_paths`
@@ -63,7 +63,8 @@ mod tests {
 
     fn encode_png(img: &RgbaImage) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
-        img.write_to(&mut buf, ImageFormat::Png).expect("encode png");
+        img.write_to(&mut buf, ImageFormat::Png)
+            .expect("encode png");
         buf.into_inner()
     }
 
@@ -217,7 +218,10 @@ state_id\tblock_name\tproperties
         assert_eq!(poppy_vis.render_layer, RenderLayer::Cutout);
         assert!(!poppy_vis.is_full_cube());
         assert_eq!(registry.baked_quads(poppy_vis).len(), 2);
-        assert_eq!(registry.baked_quads(poppy_vis)[0].normal_id, NORMAL_UP_FOLIAGE);
+        assert_eq!(
+            registry.baked_quads(poppy_vis)[0].normal_id,
+            NORMAL_UP_FOLIAGE
+        );
 
         // Glowstone is emissive
         assert_eq!(registry.get(4).emissive, 255);
@@ -319,7 +323,11 @@ state_id\tblock_name\tproperties
                     let start = (row * atlas.width as usize + x) * 4;
                     let end = start + atlas.tile_size as usize * 4;
                     assert!(
-                        atlas.albedo_rgba[start..end].chunks_exact(4).all(|px| px[3] == 255),
+                        atlas.albedo_rgba[start..end]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|px| px[3] == 255),
                         "transparent pixels in state {sid}, face {}, tile {}",
                         quad.normal_id,
                         quad.tile_id
@@ -357,7 +365,11 @@ state_id\tblock_name\tproperties
             build_assets_for_version(&stack, "26.3", &AssetBuildConfig::default());
 
         assert_eq!(registry.len(), 35_723);
-        assert!(atlas.tile_count >= 900, "expected >= 900 packed block tiles, got {}", atlas.tile_count);
+        assert!(
+            atlas.tile_count >= 900,
+            "expected >= 900 packed block tiles, got {}",
+            atlas.tile_count
+        );
         assert_eq!(
             atlas.albedo_rgba.len(),
             (atlas.width as usize) * (atlas.height as usize) * 4
@@ -373,19 +385,30 @@ state_id\tblock_name\tproperties
         assert_eq!(registry.get(10).render_layer, RenderLayer::Opaque);
         assert!(registry.total_baked_quads() > 10_000);
         let states = parse_blockstates_tsv(include_str!("../../../data/mc_26_3_blockstates.tsv"));
-        for block in ["minecraft:pink_stained_glass", "minecraft:pink_stained_glass_pane"] {
-            let entry = states.iter().find(|state| state.block_name == block).expect(block);
+        for block in [
+            "minecraft:pink_stained_glass",
+            "minecraft:pink_stained_glass_pane",
+        ] {
+            let entry = states
+                .iter()
+                .find(|state| state.block_name == block)
+                .expect(block);
             let visual = registry.get(entry.state_id);
             assert_eq!(visual.render_layer, RenderLayer::Translucent, "{block}");
             if visual.is_full_cube() {
-                assert!(visual.face_textures.iter().all(|tile| *tile > TILE_MISSING), "{block}");
+                assert!(
+                    visual.face_textures.iter().all(|tile| *tile > TILE_MISSING),
+                    "{block}"
+                );
             } else {
                 let quads = registry.baked_quads(visual);
                 assert!(!quads.is_empty(), "{block}");
-                assert!(quads.iter().all(|face| face.tile_id > TILE_MISSING), "{block}");
+                assert!(
+                    quads.iter().all(|face| face.tile_id > TILE_MISSING),
+                    "{block}"
+                );
             }
         }
-
     }
 
     #[test]
@@ -445,7 +468,11 @@ state_id\tblock_name\tproperties
             return;
         };
         let bank = load_player_skins(Some(&jar.path));
-        assert!(bank.len() >= 9, "expected steve + alex + 7 vanilla skins, got {}", bank.len());
+        assert!(
+            bank.len() >= 9,
+            "expected steve + alex + 7 vanilla skins, got {}",
+            bank.len()
+        );
         assert_eq!(bank.skins[0].key, "steve");
         assert_eq!(bank.skins[1].key, "alex");
         assert_eq!(bank.skins[0].rgba64x64.len(), SKIN_RGBA_BYTES);
@@ -474,7 +501,8 @@ state_id\tblock_name\tproperties
         );
         let mut stack = AssetPackStack::new();
         stack.push_memory_layer("Modern glass", files, true);
-        let entries = parse_blockstates_tsv("0\tminecraft:air\t\n1\tminecraft:pink_stained_glass\t\n");
+        let entries =
+            parse_blockstates_tsv("0\tminecraft:air\t\n1\tminecraft:pink_stained_glass\t\n");
         let (_, registry) = build_assets(&stack, &entries, &AssetBuildConfig::default());
         let glass = registry.get(1);
         assert!(glass.is_glass());
@@ -513,18 +541,29 @@ state_id\tblock_name\tproperties
         assert_eq!(skin_bank.skins[0].key, "steve");
         assert_eq!(skin_bank.skins[1].key, "alex");
         let states = parse_blockstates_tsv(include_str!("../../../data/mc_26_1_1_blockstates.tsv"));
-        for block in ["minecraft:pink_stained_glass", "minecraft:pink_stained_glass_pane"] {
-            let entry = states.iter().find(|state| state.block_name == block).expect(block);
+        for block in [
+            "minecraft:pink_stained_glass",
+            "minecraft:pink_stained_glass_pane",
+        ] {
+            let entry = states
+                .iter()
+                .find(|state| state.block_name == block)
+                .expect(block);
             let visual = registry.get(entry.state_id);
             assert_eq!(visual.render_layer, RenderLayer::Translucent, "{block}");
             if visual.is_full_cube() {
-                assert!(visual.face_textures.iter().all(|tile| *tile > TILE_MISSING), "{block}");
+                assert!(
+                    visual.face_textures.iter().all(|tile| *tile > TILE_MISSING),
+                    "{block}"
+                );
             } else {
                 let quads = registry.baked_quads(visual);
                 assert!(!quads.is_empty(), "{block}");
-                assert!(quads.iter().all(|face| face.tile_id > TILE_MISSING), "{block}");
+                assert!(
+                    quads.iter().all(|face| face.tile_id > TILE_MISSING),
+                    "{block}"
+                );
             }
         }
-
     }
 }

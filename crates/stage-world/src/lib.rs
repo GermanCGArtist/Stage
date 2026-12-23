@@ -10,17 +10,19 @@ pub mod mesher;
 mod saved_terrain;
 pub mod store;
 
+pub use anvil::SavedWorld;
 pub use dh_lod::{
     DistantHorizonsDb, DistantHorizonsInfo, discover_distant_horizons,
     discover_distant_horizons_for_replay,
 };
 pub use lod::{mesh_chunk_lod, normalize_lod_step};
-pub use anvil::SavedWorld;
 pub use manager::{WorldMeshManager, WorldMeshUpdates, WorldStats};
 pub use mesher::{
     ChunkMeshUpload, MeshBufferData, MeshKind, TerrainVertex, VERTEX_FLAG_LOD, mesh_chunk_full,
 };
-pub use store::{ChunkColumn, ChunkNeighborhood, PreparedChunk, WorldStore, compute_chunk_content_hash};
+pub use store::{
+    ChunkColumn, ChunkNeighborhood, PreparedChunk, WorldStore, compute_chunk_content_hash,
+};
 
 #[cfg(test)]
 mod tests {
@@ -175,7 +177,10 @@ mod tests {
             .map(|v| v.ao_byte())
             .min()
             .unwrap();
-        assert!(min_ao < 255, "expected darkened AO corners, got min_ao={min_ao}");
+        assert!(
+            min_ao < 255,
+            "expected darkened AO corners, got min_ao={min_ao}"
+        );
 
         // Verify cutout torch and translucent water landed in their own buffers
         assert_eq!(mesh_ao.cutout.vertices.len(), 4);
@@ -623,7 +628,9 @@ mod tests {
         assert!(missing.status_summary.contains("built-in"));
 
         let tmp = std::env::temp_dir().join("stage_world_dh_lod_test");
-        let dh_dir = tmp.join("Distant_Horizons_server_data").join("minecraft_overworld");
+        let dh_dir = tmp
+            .join("Distant_Horizons_server_data")
+            .join("minecraft_overworld");
         let _ = std::fs::create_dir_all(&dh_dir);
         let db_path = dh_dir.join("DistantHorizons.sqlite");
         let mut fake_sqlite = b"SQLite format 3\0".to_vec();
@@ -654,7 +661,8 @@ mod tests {
 
     #[test]
     fn changing_clips_keeps_shared_terrain_and_its_meshes() {
-        let row = |xs: std::ops::Range<i32>| xs.map(|cx| flat_chunk(cx, 0, 3, 1)).collect::<Vec<_>>();
+        let row =
+            |xs: std::ops::Range<i32>| xs.map(|cx| flat_chunk(cx, 0, 3, 1)).collect::<Vec<_>>();
         let clip = |tick, loaded_chunks| stage_replay::ReplayFrameDelta {
             tick,
             full_reset: true,
@@ -687,7 +695,10 @@ mod tests {
             assert_eq!(mgr.store().get_block(7 * 16, 4, 0), 1);
             let uploads = mgr.flush_sync(cam).uploads;
             assert!(uploads.iter().any(|u| u.cx == 7));
-            assert!(uploads.iter().all(|u| ![3, 4, 9, 10].contains(&u.cx)), "unchanged terrain was rebuilt");
+            assert!(
+                uploads.iter().all(|u| ![3, 4, 9, 10].contains(&u.cx)),
+                "unchanged terrain was rebuilt"
+            );
 
             // Going back must not show terrain that was only recorded later.
             mgr.apply_frame_delta(&clip(10, row(0..12)));

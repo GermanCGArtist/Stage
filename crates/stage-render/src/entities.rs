@@ -106,7 +106,18 @@ fn generate_procedural_skin(is_alex: bool) -> Vec<u8> {
     set_px(&mut img, 13, 11, eye_col);
     set_px(&mut img, 14, 11, [245, 245, 250, 255]);
     fill_rect(&mut img, 11, 12, 2, 1, skin_shade);
-    fill_rect(&mut img, 10, 13, 4, 2, if is_alex { [214, 146, 122, 255] } else { [112, 74, 54, 255] });
+    fill_rect(
+        &mut img,
+        10,
+        13,
+        4,
+        2,
+        if is_alex {
+            [214, 146, 122, 255]
+        } else {
+            [112, 74, 54, 255]
+        },
+    );
 
     // Subtle 3D Hat overlay accent (32,0 -> 32x16)
     fill_rect(&mut img, 40, 0, 8, 8, [hair[0], hair[1], hair[2], 220]);
@@ -128,8 +139,22 @@ fn generate_procedural_skin(is_alex: bool) -> Vec<u8> {
     fill_rect(&mut img, 32, 48, 16, 16, skin);
     fill_rect(&mut img, 32, 48, 16, 8, shirt);
     // Sleeve cuff overlay
-    fill_rect(&mut img, 44, 39, arm_w, 2, [shirt_dark[0], shirt_dark[1], shirt_dark[2], 230]);
-    fill_rect(&mut img, 52, 55, arm_w, 2, [shirt_dark[0], shirt_dark[1], shirt_dark[2], 230]);
+    fill_rect(
+        &mut img,
+        44,
+        39,
+        arm_w,
+        2,
+        [shirt_dark[0], shirt_dark[1], shirt_dark[2], 230],
+    );
+    fill_rect(
+        &mut img,
+        52,
+        55,
+        arm_w,
+        2,
+        [shirt_dark[0], shirt_dark[1], shirt_dark[2], 230],
+    );
 
     // Right Leg (0,16) + Left Leg (16,48)
     fill_rect(&mut img, 0, 16, 16, 16, pants);
@@ -372,34 +397,74 @@ pub fn build_entity_geometry(
                 // 1. Head (8x8x8) @ (0, 0) + Hat overlay (+0.5px) @ (32, 0)
                 let head_pivot = Vec3::new(0.0, 24.0 * px + crouch_y, 0.0);
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, head_pivot, head_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    head_pivot,
+                    head_rot,
                     Vec3::new(-4.0 * px, 0.0, -4.0 * px),
                     Vec3::new(4.0 * px, 8.0 * px, 4.0 * px),
-                    0.0, 0.0, 8.0, 8.0, 8.0, skin_layer,
+                    0.0,
+                    0.0,
+                    8.0,
+                    8.0,
+                    8.0,
+                    skin_layer,
                 );
                 let hat_inf = 0.5 * px;
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, head_pivot, head_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    head_pivot,
+                    head_rot,
                     Vec3::new(-4.0 * px - hat_inf, -hat_inf, -4.0 * px - hat_inf),
                     Vec3::new(4.0 * px + hat_inf, 8.0 * px + hat_inf, 4.0 * px + hat_inf),
-                    32.0, 0.0, 8.0, 8.0, 8.0, skin_layer,
+                    32.0,
+                    0.0,
+                    8.0,
+                    8.0,
+                    8.0,
+                    skin_layer,
                 );
 
                 // 2. Body (8x12x4) @ (16, 16) + Jacket overlay (+0.25px) @ (16, 32)
                 let body_pivot = Vec3::new(0.0, 12.0 * px + crouch_y, 0.0);
                 let torso_rot = Mat3::from_rotation_x(torso_tilt);
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, body_pivot, torso_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    body_pivot,
+                    torso_rot,
                     Vec3::new(-4.0 * px, 0.0, -2.0 * px),
                     Vec3::new(4.0 * px, 12.0 * px, 2.0 * px),
-                    16.0, 16.0, 8.0, 12.0, 4.0, skin_layer,
+                    16.0,
+                    16.0,
+                    8.0,
+                    12.0,
+                    4.0,
+                    skin_layer,
                 );
                 let ov = 0.25 * px;
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, body_pivot, torso_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    body_pivot,
+                    torso_rot,
                     Vec3::new(-4.0 * px - ov, -ov, -2.0 * px - ov),
                     Vec3::new(4.0 * px + ov, 12.0 * px + ov, 2.0 * px + ov),
-                    16.0, 32.0, 8.0, 12.0, 4.0, skin_layer,
+                    16.0,
+                    32.0,
+                    8.0,
+                    12.0,
+                    4.0,
+                    skin_layer,
                 );
 
                 // 3. Arms: wide 4px or slim 3px + 3D Sleeves
@@ -413,16 +478,36 @@ pub fn build_entity_geometry(
                 let arm_r_rot = Mat3::from_rotation_x(-swing * 0.85 + torso_tilt * 0.5)
                     * Mat3::from_rotation_z(-0.04);
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, arm_r_pivot, arm_r_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    arm_r_pivot,
+                    arm_r_rot,
                     Vec3::new(-arm_hw, -10.0 * px, -2.0 * px),
                     Vec3::new(arm_hw, 2.0 * px, 2.0 * px),
-                    40.0, 16.0, arm_tw, 12.0, 4.0, skin_layer,
+                    40.0,
+                    16.0,
+                    arm_tw,
+                    12.0,
+                    4.0,
+                    skin_layer,
                 );
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, arm_r_pivot, arm_r_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    arm_r_pivot,
+                    arm_r_rot,
                     Vec3::new(-arm_hw - ov, -10.0 * px - ov, -2.0 * px - ov),
                     Vec3::new(arm_hw + ov, 2.0 * px + ov, 2.0 * px + ov),
-                    40.0, 32.0, arm_tw, 12.0, 4.0, skin_layer,
+                    40.0,
+                    32.0,
+                    arm_tw,
+                    12.0,
+                    4.0,
+                    skin_layer,
                 );
 
                 // Left Arm (+X in entity space) @ (32, 48) + Left Sleeve @ (48, 48)
@@ -430,16 +515,36 @@ pub fn build_entity_geometry(
                 let arm_l_rot = Mat3::from_rotation_x(swing * 0.85 + torso_tilt * 0.5)
                     * Mat3::from_rotation_z(0.04);
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, arm_l_pivot, arm_l_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    arm_l_pivot,
+                    arm_l_rot,
                     Vec3::new(-arm_hw, -10.0 * px, -2.0 * px),
                     Vec3::new(arm_hw, 2.0 * px, 2.0 * px),
-                    32.0, 48.0, arm_tw, 12.0, 4.0, skin_layer,
+                    32.0,
+                    48.0,
+                    arm_tw,
+                    12.0,
+                    4.0,
+                    skin_layer,
                 );
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, arm_l_pivot, arm_l_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    arm_l_pivot,
+                    arm_l_rot,
                     Vec3::new(-arm_hw - ov, -10.0 * px - ov, -2.0 * px - ov),
                     Vec3::new(arm_hw + ov, 2.0 * px + ov, 2.0 * px + ov),
-                    48.0, 48.0, arm_tw, 12.0, 4.0, skin_layer,
+                    48.0,
+                    48.0,
+                    arm_tw,
+                    12.0,
+                    4.0,
+                    skin_layer,
                 );
 
                 // 4. Right Leg (-X) @ (0, 16) + Right Pants @ (0, 32)
@@ -447,32 +552,72 @@ pub fn build_entity_geometry(
                 let leg_r_pivot = Vec3::new(-2.0 * px, 12.0 * px, leg_z);
                 let leg_r_rot = Mat3::from_rotation_x(swing);
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, leg_r_pivot, leg_r_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    leg_r_pivot,
+                    leg_r_rot,
                     Vec3::new(-2.0 * px, -12.0 * px, -2.0 * px),
                     Vec3::new(2.0 * px, 0.0, 2.0 * px),
-                    0.0, 16.0, 4.0, 12.0, 4.0, skin_layer,
+                    0.0,
+                    16.0,
+                    4.0,
+                    12.0,
+                    4.0,
+                    skin_layer,
                 );
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, leg_r_pivot, leg_r_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    leg_r_pivot,
+                    leg_r_rot,
                     Vec3::new(-2.0 * px - ov, -12.0 * px - ov, -2.0 * px - ov),
                     Vec3::new(2.0 * px + ov, ov, 2.0 * px + ov),
-                    0.0, 32.0, 4.0, 12.0, 4.0, skin_layer,
+                    0.0,
+                    32.0,
+                    4.0,
+                    12.0,
+                    4.0,
+                    skin_layer,
                 );
 
                 // 5. Left Leg (+X) @ (16, 48) + Left Pants @ (0, 48)
                 let leg_l_pivot = Vec3::new(2.0 * px, 12.0 * px, leg_z);
                 let leg_l_rot = Mat3::from_rotation_x(-swing);
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, leg_l_pivot, leg_l_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    leg_l_pivot,
+                    leg_l_rot,
                     Vec3::new(-2.0 * px, -12.0 * px, -2.0 * px),
                     Vec3::new(2.0 * px, 0.0, 2.0 * px),
-                    16.0, 48.0, 4.0, 12.0, 4.0, skin_layer,
+                    16.0,
+                    48.0,
+                    4.0,
+                    12.0,
+                    4.0,
+                    skin_layer,
                 );
                 append_mc_uv_box(
-                    &mut verts, &mut indices, origin, body_rot, leg_l_pivot, leg_l_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    leg_l_pivot,
+                    leg_l_rot,
                     Vec3::new(-2.0 * px - ov, -12.0 * px - ov, -2.0 * px - ov),
                     Vec3::new(2.0 * px + ov, ov, 2.0 * px + ov),
-                    0.0, 48.0, 4.0, 12.0, 4.0, skin_layer,
+                    0.0,
+                    48.0,
+                    4.0,
+                    12.0,
+                    4.0,
+                    skin_layer,
                 );
             }
             EntityVisualKind::Villager => {
@@ -492,29 +637,47 @@ pub fn build_entity_geometry(
                 // Tall Villager Head (8x10x8 px) + Iconic Nose (2x4x2 px)
                 let head_pivot = Vec3::new(0.0, 24.0 * px, 0.0);
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, head_pivot, head_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    head_pivot,
+                    head_rot,
                     Vec3::new(-4.0 * px, 0.0, -4.0 * px),
                     Vec3::new(4.0 * px, 10.0 * px, 4.0 * px),
                     skin,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, head_pivot, head_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    head_pivot,
+                    head_rot,
                     Vec3::new(-px, -px, 4.0 * px),
                     Vec3::new(1.0 * px, 3.0 * px, 6.0 * px),
                     nose_col,
                 );
                 // Long Robe Coat (8x18x6 px)
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(0.0, 6.0 * px, 0.0), Mat3::IDENTITY,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(0.0, 6.0 * px, 0.0),
+                    Mat3::IDENTITY,
                     Vec3::new(-4.5 * px, 0.0, -3.0 * px),
                     Vec3::new(4.5 * px, 18.0 * px, 3.0 * px),
                     robe,
                 );
                 // Crossed folded villager arms across chest
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(0.0, 17.0 * px, 3.0 * px), Mat3::from_rotation_x(-0.65),
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(0.0, 17.0 * px, 3.0 * px),
+                    Mat3::from_rotation_x(-0.65),
                     Vec3::new(-6.0 * px, -2.0 * px, -2.0 * px),
                     Vec3::new(6.0 * px, 2.0 * px, 2.0 * px),
                     robe_dark,
@@ -522,8 +685,12 @@ pub fn build_entity_geometry(
                 // Lower legs beneath robe
                 for (lx, sw) in [(-2.0 * px, swing * 0.75), (2.0 * px, -swing * 0.75)] {
                     append_solid_box(
-                        &mut verts, &mut indices, origin, body_rot,
-                        Vec3::new(lx, 12.0 * px, 0.0), Mat3::from_rotation_x(sw),
+                        &mut verts,
+                        &mut indices,
+                        origin,
+                        body_rot,
+                        Vec3::new(lx, 12.0 * px, 0.0),
+                        Mat3::from_rotation_x(sw),
                         Vec3::new(-1.9 * px, -12.0 * px, -1.9 * px),
                         Vec3::new(1.9 * px, 0.0, 1.9 * px),
                         robe_dark,
@@ -541,16 +708,24 @@ pub fn build_entity_geometry(
 
                 // Head
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(0.0, 24.0 * px, 0.0), head_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(0.0, 24.0 * px, 0.0),
+                    head_rot,
                     Vec3::new(-4.0 * px, 0.0, -4.0 * px),
                     Vec3::new(4.0 * px, 8.0 * px, 4.0 * px),
                     z_skin,
                 );
                 // Torso
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(0.0, 12.0 * px, 0.0), Mat3::IDENTITY,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(0.0, 12.0 * px, 0.0),
+                    Mat3::IDENTITY,
                     Vec3::new(-4.0 * px, 0.0, -2.0 * px),
                     Vec3::new(4.0 * px, 12.0 * px, 2.0 * px),
                     z_shirt,
@@ -560,8 +735,12 @@ pub fn build_entity_geometry(
                 let raised_r = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2 - arm_bob);
                 for (ax, rot) in [(-6.0 * px, raised_r), (6.0 * px, raised_l)] {
                     append_solid_box(
-                        &mut verts, &mut indices, origin, body_rot,
-                        Vec3::new(ax, 22.0 * px, 0.0), rot,
+                        &mut verts,
+                        &mut indices,
+                        origin,
+                        body_rot,
+                        Vec3::new(ax, 22.0 * px, 0.0),
+                        rot,
                         Vec3::new(-2.0 * px, -10.0 * px, -2.0 * px),
                         Vec3::new(2.0 * px, 2.0 * px, 2.0 * px),
                         z_skin,
@@ -570,8 +749,12 @@ pub fn build_entity_geometry(
                 // Legs
                 for (lx, sw) in [(-2.0 * px, swing), (2.0 * px, -swing)] {
                     append_solid_box(
-                        &mut verts, &mut indices, origin, body_rot,
-                        Vec3::new(lx, 12.0 * px, 0.0), Mat3::from_rotation_x(sw),
+                        &mut verts,
+                        &mut indices,
+                        origin,
+                        body_rot,
+                        Vec3::new(lx, 12.0 * px, 0.0),
+                        Mat3::from_rotation_x(sw),
                         Vec3::new(-2.0 * px, -12.0 * px, -2.0 * px),
                         Vec3::new(2.0 * px, 0.0, 2.0 * px),
                         z_pants,
@@ -587,25 +770,40 @@ pub fn build_entity_geometry(
 
                 // Skull
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(0.0, 24.0 * px, 0.0), head_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(0.0, 24.0 * px, 0.0),
+                    head_rot,
                     Vec3::new(-4.0 * px, 0.0, -4.0 * px),
                     Vec3::new(4.0 * px, 8.0 * px, 4.0 * px),
                     bone,
                 );
                 // Narrow ribcage torso
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(0.0, 12.0 * px, 0.0), Mat3::IDENTITY,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(0.0, 12.0 * px, 0.0),
+                    Mat3::IDENTITY,
                     Vec3::new(-3.8 * px, 0.0, -1.8 * px),
                     Vec3::new(3.8 * px, 12.0 * px, 1.8 * px),
                     bone_dark,
                 );
                 // Thin 2px skeletal arms (2x12x2 px)
-                for (ax, sw) in [(-5.0 * px, -0.35 - swing * 0.5), (5.0 * px, -0.35 + swing * 0.5)] {
+                for (ax, sw) in [
+                    (-5.0 * px, -0.35 - swing * 0.5),
+                    (5.0 * px, -0.35 + swing * 0.5),
+                ] {
                     append_solid_box(
-                        &mut verts, &mut indices, origin, body_rot,
-                        Vec3::new(ax, 22.0 * px, 0.0), Mat3::from_rotation_x(sw),
+                        &mut verts,
+                        &mut indices,
+                        origin,
+                        body_rot,
+                        Vec3::new(ax, 22.0 * px, 0.0),
+                        Mat3::from_rotation_x(sw),
                         Vec3::new(-px, -10.0 * px, -px),
                         Vec3::new(1.0 * px, 2.0 * px, 1.0 * px),
                         bone,
@@ -614,8 +812,12 @@ pub fn build_entity_geometry(
                 // Thin 2px skeletal legs (2x12x2 px)
                 for (lx, sw) in [(-2.0 * px, swing), (2.0 * px, -swing)] {
                     append_solid_box(
-                        &mut verts, &mut indices, origin, body_rot,
-                        Vec3::new(lx, 12.0 * px, 0.0), Mat3::from_rotation_x(sw),
+                        &mut verts,
+                        &mut indices,
+                        origin,
+                        body_rot,
+                        Vec3::new(lx, 12.0 * px, 0.0),
+                        Mat3::from_rotation_x(sw),
                         Vec3::new(-px, -12.0 * px, -px),
                         Vec3::new(1.0 * px, 0.0, 1.0 * px),
                         bone,
@@ -633,33 +835,57 @@ pub fn build_entity_geometry(
                 // Head (8x8x8) @ y = 18px + iconic dark Creeper face detail
                 let head_pivot = Vec3::new(0.0, 18.0 * px, 0.0);
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, head_pivot, head_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    head_pivot,
+                    head_rot,
                     Vec3::new(-4.0 * px, 0.0, -4.0 * px),
                     Vec3::new(4.0 * px, 8.0 * px, 4.0 * px),
                     c_green,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, head_pivot, head_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    head_pivot,
+                    head_rot,
                     Vec3::new(-2.8 * px, 4.0 * px, 3.9 * px),
                     Vec3::new(-px, 5.8 * px, 4.2 * px),
                     c_face,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, head_pivot, head_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    head_pivot,
+                    head_rot,
                     Vec3::new(1.0 * px, 4.0 * px, 3.9 * px),
                     Vec3::new(2.8 * px, 5.8 * px, 4.2 * px),
                     c_face,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, head_pivot, head_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    head_pivot,
+                    head_rot,
                     Vec3::new(-1.5 * px, 1.5 * px, 3.9 * px),
                     Vec3::new(1.5 * px, 3.8 * px, 4.2 * px),
                     c_face,
                 );
                 // Tall narrow upright body (8x12x4) @ y = 6..18px
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(0.0, 6.0 * px, 0.0), Mat3::IDENTITY,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(0.0, 6.0 * px, 0.0),
+                    Mat3::IDENTITY,
                     Vec3::new(-4.0 * px, 0.0, -2.0 * px),
                     Vec3::new(4.0 * px, 12.0 * px, 2.0 * px),
                     c_green,
@@ -672,8 +898,12 @@ pub fn build_entity_geometry(
                     (2.0 * px, -4.0 * px, swing * 1.15),
                 ] {
                     append_solid_box(
-                        &mut verts, &mut indices, origin, body_rot,
-                        Vec3::new(lx, 6.0 * px, lz), Mat3::from_rotation_x(phase),
+                        &mut verts,
+                        &mut indices,
+                        origin,
+                        body_rot,
+                        Vec3::new(lx, 6.0 * px, lz),
+                        Mat3::from_rotation_x(phase),
                         Vec3::new(-2.0 * px, -6.0 * px, -2.0 * px),
                         Vec3::new(2.0 * px, 0.0, 2.0 * px),
                         c_dark,
@@ -690,26 +920,61 @@ pub fn build_entity_geometry(
                 let wall = 1.6 * px;
                 // Bottom floor plate
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, Vec3::ZERO, Mat3::IDENTITY,
-                    Vec3::new(-hw, 0.0, -hd), Vec3::new(hw, wall, hd), metal_dark,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::ZERO,
+                    Mat3::IDENTITY,
+                    Vec3::new(-hw, 0.0, -hd),
+                    Vec3::new(hw, wall, hd),
+                    metal_dark,
                 );
                 // Left & Right walls
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, Vec3::ZERO, Mat3::IDENTITY,
-                    Vec3::new(-hw, wall, -hd), Vec3::new(-hw + wall, h, hd), metal,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::ZERO,
+                    Mat3::IDENTITY,
+                    Vec3::new(-hw, wall, -hd),
+                    Vec3::new(-hw + wall, h, hd),
+                    metal,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, Vec3::ZERO, Mat3::IDENTITY,
-                    Vec3::new(hw - wall, wall, -hd), Vec3::new(hw, h, hd), metal,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::ZERO,
+                    Mat3::IDENTITY,
+                    Vec3::new(hw - wall, wall, -hd),
+                    Vec3::new(hw, h, hd),
+                    metal,
                 );
                 // Front & Back walls
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, Vec3::ZERO, Mat3::IDENTITY,
-                    Vec3::new(-hw + wall, wall, hd - wall), Vec3::new(hw - wall, h, hd), metal,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::ZERO,
+                    Mat3::IDENTITY,
+                    Vec3::new(-hw + wall, wall, hd - wall),
+                    Vec3::new(hw - wall, h, hd),
+                    metal,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, Vec3::ZERO, Mat3::IDENTITY,
-                    Vec3::new(-hw + wall, wall, -hd), Vec3::new(hw - wall, h, -hd + wall), metal,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::ZERO,
+                    Mat3::IDENTITY,
+                    Vec3::new(-hw + wall, wall, -hd),
+                    Vec3::new(hw - wall, h, -hd + wall),
+                    metal,
                 );
             }
             EntityVisualKind::Boat => {
@@ -722,38 +987,83 @@ pub fn build_entity_geometry(
                 let wall = 1.8 * px;
                 // Keel floor
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, Vec3::ZERO, Mat3::IDENTITY,
-                    Vec3::new(-hw, 0.0, -hd), Vec3::new(hw, wall, hd), wood_dark,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::ZERO,
+                    Mat3::IDENTITY,
+                    Vec3::new(-hw, 0.0, -hd),
+                    Vec3::new(hw, wall, hd),
+                    wood_dark,
                 );
                 // 4 Hollow side planks
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, Vec3::ZERO, Mat3::IDENTITY,
-                    Vec3::new(-hw, wall, -hd), Vec3::new(-hw + wall, h, hd), wood,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::ZERO,
+                    Mat3::IDENTITY,
+                    Vec3::new(-hw, wall, -hd),
+                    Vec3::new(-hw + wall, h, hd),
+                    wood,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, Vec3::ZERO, Mat3::IDENTITY,
-                    Vec3::new(hw - wall, wall, -hd), Vec3::new(hw, h, hd), wood,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::ZERO,
+                    Mat3::IDENTITY,
+                    Vec3::new(hw - wall, wall, -hd),
+                    Vec3::new(hw, h, hd),
+                    wood,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, Vec3::ZERO, Mat3::IDENTITY,
-                    Vec3::new(-hw + wall, wall, hd - wall), Vec3::new(hw - wall, h, hd), wood,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::ZERO,
+                    Mat3::IDENTITY,
+                    Vec3::new(-hw + wall, wall, hd - wall),
+                    Vec3::new(hw - wall, h, hd),
+                    wood,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot, Vec3::ZERO, Mat3::IDENTITY,
-                    Vec3::new(-hw + wall, wall, -hd), Vec3::new(hw - wall, h, -hd + wall), wood,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::ZERO,
+                    Mat3::IDENTITY,
+                    Vec3::new(-hw + wall, wall, -hd),
+                    Vec3::new(hw - wall, h, -hd + wall),
+                    wood,
                 );
                 // Left & Right rowing oars
-                let oar_sweep = (ent.limb_swing * 0.8 + time_secs * 1.4).sin() * 0.45 * ent.limb_swing_amount.max(0.15);
+                let oar_sweep = (ent.limb_swing * 0.8 + time_secs * 1.4).sin()
+                    * 0.45
+                    * ent.limb_swing_amount.max(0.15);
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(-hw, h, 0.0), Mat3::from_rotation_y(oar_sweep) * Mat3::from_rotation_z(0.35),
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(-hw, h, 0.0),
+                    Mat3::from_rotation_y(oar_sweep) * Mat3::from_rotation_z(0.35),
                     Vec3::new(-12.0 * px, -px, -px),
                     Vec3::new(0.0, 1.0 * px, 1.0 * px),
                     wood_dark,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(hw, h, 0.0), Mat3::from_rotation_y(-oar_sweep) * Mat3::from_rotation_z(-0.35),
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(hw, h, 0.0),
+                    Mat3::from_rotation_y(-oar_sweep) * Mat3::from_rotation_z(-0.35),
                     Vec3::new(0.0, -px, -px),
                     Vec3::new(12.0 * px, 1.0 * px, 1.0 * px),
                     wood_dark,
@@ -765,26 +1075,43 @@ pub fn build_entity_geometry(
                 let head_rot = Mat3::from_rotation_y(head_rel_yaw)
                     * Mat3::from_rotation_x(ent.pitch_rad.clamp(-1.3, 1.3));
                 let shirt = [base_rgb[0], base_rgb[1], base_rgb[2], alpha];
-                let pants = [base_rgb[0] * 0.65, base_rgb[1] * 0.65, base_rgb[2] * 0.72, alpha];
+                let pants = [
+                    base_rgb[0] * 0.65,
+                    base_rgb[1] * 0.65,
+                    base_rgb[2] * 0.72,
+                    alpha,
+                ];
 
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(0.0, 1.5 * s + crouch_y, 0.0), head_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(0.0, 1.5 * s + crouch_y, 0.0),
+                    head_rot,
                     Vec3::new(-0.25 * s, 0.0, -0.25 * s),
                     Vec3::new(0.25 * s, 0.50 * s, 0.25 * s),
                     shirt,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(0.0, 0.75 * s + crouch_y, 0.0), Mat3::IDENTITY,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(0.0, 0.75 * s + crouch_y, 0.0),
+                    Mat3::IDENTITY,
                     Vec3::new(-0.25 * s, 0.0, -0.125 * s),
                     Vec3::new(0.25 * s, 0.75 * s, 0.125 * s),
                     shirt,
                 );
                 for (ax, sw) in [(-0.375 * s, -swing * 0.8), (0.375 * s, swing * 0.8)] {
                     append_solid_box(
-                        &mut verts, &mut indices, origin, body_rot,
-                        Vec3::new(ax, 1.42 * s + crouch_y, 0.0), Mat3::from_rotation_x(sw),
+                        &mut verts,
+                        &mut indices,
+                        origin,
+                        body_rot,
+                        Vec3::new(ax, 1.42 * s + crouch_y, 0.0),
+                        Mat3::from_rotation_x(sw),
                         Vec3::new(-0.125 * s, -0.67 * s, -0.125 * s),
                         Vec3::new(0.125 * s, 0.08 * s, 0.125 * s),
                         shirt,
@@ -792,8 +1119,12 @@ pub fn build_entity_geometry(
                 }
                 for (lx, sw) in [(-0.125 * s, swing), (0.125 * s, -swing)] {
                     append_solid_box(
-                        &mut verts, &mut indices, origin, body_rot,
-                        Vec3::new(lx, 0.75 * s, 0.0), Mat3::from_rotation_x(sw),
+                        &mut verts,
+                        &mut indices,
+                        origin,
+                        body_rot,
+                        Vec3::new(lx, 0.75 * s, 0.0),
+                        Mat3::from_rotation_x(sw),
                         Vec3::new(-0.12 * s, -0.75 * s, -0.12 * s),
                         Vec3::new(0.12 * s, 0.0, 0.12 * s),
                         pants,
@@ -802,16 +1133,28 @@ pub fn build_entity_geometry(
             }
             EntityVisualKind::Quadruped => {
                 let col = [base_rgb[0], base_rgb[1], base_rgb[2], alpha];
-                let leg_col = [base_rgb[0] * 0.78, base_rgb[1] * 0.78, base_rgb[2] * 0.78, alpha];
+                let leg_col = [
+                    base_rgb[0] * 0.78,
+                    base_rgb[1] * 0.78,
+                    base_rgb[2] * 0.78,
+                    alpha,
+                ];
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::new(0.0, 0.65 * s, 0.0), Mat3::IDENTITY,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::new(0.0, 0.65 * s, 0.0),
+                    Mat3::IDENTITY,
                     Vec3::new(-0.32 * s, -0.22 * s, -0.52 * s),
                     Vec3::new(0.32 * s, 0.22 * s, 0.52 * s),
                     col,
                 );
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
                     Vec3::new(0.0, 0.80 * s, 0.60 * s),
                     Mat3::from_rotation_x(ent.pitch_rad.clamp(-0.8, 0.8)),
                     Vec3::new(-0.22 * s, -0.20 * s, -0.16 * s),
@@ -825,8 +1168,12 @@ pub fn build_entity_geometry(
                     (0.20 * s, -0.34 * s, swing),
                 ] {
                     append_solid_box(
-                        &mut verts, &mut indices, origin, body_rot,
-                        Vec3::new(lx, 0.45 * s, lz), Mat3::from_rotation_x(phase),
+                        &mut verts,
+                        &mut indices,
+                        origin,
+                        body_rot,
+                        Vec3::new(lx, 0.45 * s, lz),
+                        Mat3::from_rotation_x(phase),
                         Vec3::new(-0.09 * s, -0.45 * s, -0.09 * s),
                         Vec3::new(0.09 * s, 0.0, 0.09 * s),
                         leg_col,
@@ -838,16 +1185,26 @@ pub fn build_entity_geometry(
                 let spin = Mat3::from_rotation_y(time_secs * 1.6 + ent.id as f32 * 0.7);
                 let col = [base_rgb[0], base_rgb[1], base_rgb[2], alpha];
                 append_solid_box(
-                    &mut verts, &mut indices, origin, Mat3::IDENTITY,
-                    Vec3::new(0.0, 0.28 * s + bob, 0.0), spin,
-                    Vec3::splat(-0.15 * s), Vec3::splat(0.15 * s), col,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    Mat3::IDENTITY,
+                    Vec3::new(0.0, 0.28 * s + bob, 0.0),
+                    spin,
+                    Vec3::splat(-0.15 * s),
+                    Vec3::splat(0.15 * s),
+                    col,
                 );
             }
             EntityVisualKind::GenericBox => {
                 let col = [base_rgb[0], base_rgb[1], base_rgb[2], alpha];
                 append_solid_box(
-                    &mut verts, &mut indices, origin, body_rot,
-                    Vec3::ZERO, Mat3::IDENTITY,
+                    &mut verts,
+                    &mut indices,
+                    origin,
+                    body_rot,
+                    Vec3::ZERO,
+                    Mat3::IDENTITY,
                     Vec3::new(-0.35 * s, 0.0, -0.35 * s),
                     Vec3::new(0.35 * s, 0.9 * s, 0.35 * s),
                     col,

@@ -96,7 +96,8 @@ impl AtlasBuilder {
         };
 
         // Tile 0: solid white
-        let white_img = RgbaImage::from_pixel(tile_size, tile_size, image::Rgba([255, 255, 255, 255]));
+        let white_img =
+            RgbaImage::from_pixel(tile_size, tile_size, image::Rgba([255, 255, 255, 255]));
         builder.tiles.push(PendingTile {
             meta: AtlasTileMeta {
                 tile_id: TILE_WHITE,
@@ -267,7 +268,9 @@ impl AtlasBuilder {
             let dest_y = dest_y * scale;
             if sheet_y < h && dest_y < ch {
                 let underlay_height = (ch - dest_y).min(h - sheet_y);
-                let base = dyn_img.crop_imm(sx, sheet_y, cw, underlay_height).to_rgba8();
+                let base = dyn_img
+                    .crop_imm(sx, sheet_y, cw, underlay_height)
+                    .to_rgba8();
                 let mut composite = RgbaImage::new(cw, ch);
                 image::imageops::overlay(&mut composite, &base, 0, i64::from(dest_y));
                 image::imageops::overlay(&mut composite, &cropped, 0, 0);

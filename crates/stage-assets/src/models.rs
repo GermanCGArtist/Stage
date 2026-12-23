@@ -8,7 +8,9 @@ use std::collections::HashMap as StdHashMap;
 use hashbrown::HashMap;
 use serde::Deserialize;
 
-use crate::atlas::{AtlasBuilder, AtlasTileMeta, TILE_MISSING, TILE_WHITE, TextureAtlas, TileAlphaClass};
+use crate::atlas::{
+    AtlasBuilder, AtlasTileMeta, TILE_MISSING, TILE_WHITE, TextureAtlas, TileAlphaClass,
+};
 use crate::packs::{
     AssetPackStack, blockstate_id_to_asset_path, model_id_to_asset_path, split_namespace,
     texture_id_to_asset_path,
@@ -321,7 +323,10 @@ impl BlockRegistryVisuals {
 
     #[inline]
     pub fn light_source(&self, state_id: u32) -> SceneLight {
-        self.light_sources.get(state_id as usize).copied().unwrap_or(SceneLight::Other)
+        self.light_sources
+            .get(state_id as usize)
+            .copied()
+            .unwrap_or(SceneLight::Other)
     }
 
     /// Returns the custom baked quads for a [`BlockVisual`].
@@ -436,7 +441,8 @@ pub fn build_assets(
     entries: &[BlockStateEntry],
     config: &AssetBuildConfig,
 ) -> (TextureAtlas, BlockRegistryVisuals) {
-    let mut atlas_builder = AtlasBuilder::new(config.tile_size, config.tile_padding, packs.has_lab_pbr());
+    let mut atlas_builder =
+        AtlasBuilder::new(config.tile_size, config.tile_padding, packs.has_lab_pbr());
     let mut baker = ModelBaker::new(packs, &mut atlas_builder);
 
     let max_id = entries.iter().map(|e| e.state_id).max().unwrap_or(0) as usize;
@@ -453,7 +459,10 @@ pub fn build_assets(
     }
 
     let (atlas, tile_metas) = atlas_builder.build();
-    let light_sources = block_names.iter().map(|name| scene_light_source(split_namespace(name).1)).collect();
+    let light_sources = block_names
+        .iter()
+        .map(|name| scene_light_source(split_namespace(name).1))
+        .collect();
     let registry = BlockRegistryVisuals {
         visuals,
         baked_quads,
@@ -637,7 +646,8 @@ impl<'a> ModelBaker<'a> {
                 continue;
             };
             if fallback_particle_tile.is_none()
-                && let Some((particle_tex, _)) = resolve_texture_var("#particle", &resolved.textures)
+                && let Some((particle_tex, _)) =
+                    resolve_texture_var("#particle", &resolved.textures)
             {
                 let path = texture_id_to_asset_path(particle_tex);
                 let tid = self.atlas.register_texture(&path, self.packs);
@@ -657,7 +667,11 @@ impl<'a> ModelBaker<'a> {
                     0.0
                 };
                 force_translucent |= self.emit_element_quads(
-                    elem, &resolved.textures, variant, overlay_bias, &mut all_quads,
+                    elem,
+                    &resolved.textures,
+                    variant,
+                    overlay_bias,
+                    &mut all_quads,
                 );
             }
         }
@@ -792,7 +806,11 @@ impl<'a> ModelBaker<'a> {
     fn bake_water(&mut self, _entry: &BlockStateEntry) -> BlockVisual {
         let path = texture_id_to_asset_path("minecraft:block/water_still");
         let tile = self.atlas.register_texture(&path, self.packs);
-        let tile = if tile != TILE_MISSING { tile } else { TILE_WHITE };
+        let tile = if tile != TILE_MISSING {
+            tile
+        } else {
+            TILE_WHITE
+        };
         let tint = TintKind::Water;
         let rgb = tint.default_rgb();
         BlockVisual {
@@ -811,7 +829,11 @@ impl<'a> ModelBaker<'a> {
     fn bake_lava(&mut self) -> BlockVisual {
         let path = texture_id_to_asset_path("minecraft:block/lava_still");
         let tile = self.atlas.register_texture(&path, self.packs);
-        let tile = if tile != TILE_MISSING { tile } else { TILE_WHITE };
+        let tile = if tile != TILE_MISSING {
+            tile
+        } else {
+            TILE_WHITE
+        };
         let lod_color = self
             .atlas
             .tile_meta(tile)
@@ -868,18 +890,58 @@ impl<'a> ModelBaker<'a> {
             let rotation = [0, (facing_y + 180) % 360];
             let width = (x1 - x0) as u32;
             let mut quads = Vec::with_capacity(15);
-            let tile = self.push_container_part(&mut quads, &sheet, &format!("{key}/lid"), fallback,
-                [x0, 9.0, 1.0], [x1, 14.0, 15.0], [0, 0], [width, 14],
-                [0, 5], seam | 1 << FaceDir::Down as u8, rotation, None, false);
-            self.push_container_part(&mut quads, &sheet, &format!("{key}/base"), fallback,
-                [x0, 0.0, 1.0], [x1, 9.0, 15.0], [0, 19], [width, 14],
-                [0, 9], seam | 1 << FaceDir::Up as u8, rotation, None, false);
-            self.push_container_part(&mut quads, &sheet, &format!("{key}/lock"), fallback,
-                [lock_min, 7.0, 15.0], [lock_max, 11.0, 16.0], [0, 0],
-                [(lock_max - lock_min) as u32, 1], [0, 4],
-                seam | 1 << FaceDir::North as u8, rotation, None, false);
+            let tile = self.push_container_part(
+                &mut quads,
+                &sheet,
+                &format!("{key}/lid"),
+                fallback,
+                [x0, 9.0, 1.0],
+                [x1, 14.0, 15.0],
+                [0, 0],
+                [width, 14],
+                [0, 5],
+                seam | 1 << FaceDir::Down as u8,
+                rotation,
+                None,
+                false,
+            );
+            self.push_container_part(
+                &mut quads,
+                &sheet,
+                &format!("{key}/base"),
+                fallback,
+                [x0, 0.0, 1.0],
+                [x1, 9.0, 15.0],
+                [0, 19],
+                [width, 14],
+                [0, 9],
+                seam | 1 << FaceDir::Up as u8,
+                rotation,
+                None,
+                false,
+            );
+            self.push_container_part(
+                &mut quads,
+                &sheet,
+                &format!("{key}/lock"),
+                fallback,
+                [lock_min, 7.0, 15.0],
+                [lock_max, 11.0, 16.0],
+                [0, 0],
+                [(lock_max - lock_min) as u32, 1],
+                [0, 4],
+                seam | 1 << FaceDir::North as u8,
+                rotation,
+                None,
+                false,
+            );
             return Some(self.finalize_block_entity(
-                quads, tile, tint_kind, emissive, extra_flags, quad_pool,
+                quads,
+                tile,
+                tint_kind,
+                emissive,
+                extra_flags,
+                quad_pool,
             ));
         }
 
@@ -905,14 +967,43 @@ impl<'a> ModelBaker<'a> {
             };
             let key = format!("__be__/shulker/{short_name}");
             let mut quads = Vec::with_capacity(10);
-            let lid_top = self.push_container_part(&mut quads, &sheet, &format!("{key}/lid"), fallback,
-                [0.0, 0.0, 0.0], [16.0, 12.0, 16.0], [0, 0], [16, 16],
-                [0, 12], 1 << FaceDir::Up as u8, rotation, Some([44, 8]), true);
-            self.push_container_part(&mut quads, &sheet, &format!("{key}/base"), fallback,
-                [0.0, 12.0, 0.0], [16.0, 16.0, 16.0], [0, 28], [16, 16],
-                [4, 4], 1 << FaceDir::Down as u8, rotation, None, true);
+            let lid_top = self.push_container_part(
+                &mut quads,
+                &sheet,
+                &format!("{key}/lid"),
+                fallback,
+                [0.0, 0.0, 0.0],
+                [16.0, 12.0, 16.0],
+                [0, 0],
+                [16, 16],
+                [0, 12],
+                1 << FaceDir::Up as u8,
+                rotation,
+                Some([44, 8]),
+                true,
+            );
+            self.push_container_part(
+                &mut quads,
+                &sheet,
+                &format!("{key}/base"),
+                fallback,
+                [0.0, 12.0, 0.0],
+                [16.0, 16.0, 16.0],
+                [0, 28],
+                [16, 16],
+                [4, 4],
+                1 << FaceDir::Down as u8,
+                rotation,
+                None,
+                true,
+            );
             return Some(self.finalize_block_entity(
-                quads, lid_top, tint_kind, emissive, extra_flags | BLOCK_FLAG_OCCLUDES, quad_pool,
+                quads,
+                lid_top,
+                tint_kind,
+                emissive,
+                extra_flags | BLOCK_FLAG_OCCLUDES,
+                quad_pool,
             ));
         }
 
@@ -1154,16 +1245,40 @@ impl<'a> ModelBaker<'a> {
     ) -> u16 {
         let [x0, y0, z0] = min.map(|v| v / 16.0);
         let [x1, y1, z1] = max.map(|v| v / 16.0);
-        let vertices = [[x0,y0,z0], [x1,y0,z0], [x1,y1,z0], [x0,y1,z0],
-                        [x0,y0,z1], [x1,y0,z1], [x1,y1,z1], [x0,y1,z1]];
+        let vertices = [
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x0, y1, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y1, z1],
+            [x0, y1, z1],
+        ];
         let sv = v + depth + side_start;
         let faces = [
-            (FaceDir::Up, [2,3,7,6], [u + depth + width, v, width, depth]),
-            (FaceDir::Down, [5,4,0,1], [u + depth, v, width, depth]),
-            (FaceDir::East, [5,1,2,6], [u + depth + width, sv, depth, side_height]),
-            (FaceDir::West, [0,4,7,3], [u, sv, depth, side_height]),
-            (FaceDir::South, [4,5,6,7], [u + depth * 2 + width, sv, width, side_height]),
-            (FaceDir::North, [1,0,3,2], [u + depth, sv, width, side_height]),
+            (
+                FaceDir::Up,
+                [2, 3, 7, 6],
+                [u + depth + width, v, width, depth],
+            ),
+            (FaceDir::Down, [5, 4, 0, 1], [u + depth, v, width, depth]),
+            (
+                FaceDir::East,
+                [5, 1, 2, 6],
+                [u + depth + width, sv, depth, side_height],
+            ),
+            (FaceDir::West, [0, 4, 7, 3], [u, sv, depth, side_height]),
+            (
+                FaceDir::South,
+                [4, 5, 6, 7],
+                [u + depth * 2 + width, sv, width, side_height],
+            ),
+            (
+                FaceDir::North,
+                [1, 0, 3, 2],
+                [u + depth, sv, width, side_height],
+            ),
         ];
         let mut representative = fallback;
         for (dir, corners, rect) in faces {
@@ -1173,7 +1288,11 @@ impl<'a> ModelBaker<'a> {
             let is_cap = matches!(dir, FaceDir::Up | FaceDir::Down);
             let underlay = if is_cap { None } else { side_underlay };
             let tile = self.atlas.register_cropped_texture(
-                &format!("{key}/{}", dir as u8), sheet, rect, underlay, self.packs,
+                &format!("{key}/{}", dir as u8),
+                sheet,
+                rect,
+                underlay,
+                self.packs,
             );
             let tile = if tile == TILE_MISSING { fallback } else { tile };
             if is_cap {
@@ -1182,16 +1301,24 @@ impl<'a> ModelBaker<'a> {
             let positions = corners.map(|i| apply_blockstate_rotation(vertices[i], pitch, yaw));
             let normal = dir.rotate_xy(pitch, yaw);
             let [x, y, z] = normal.offset();
-            let boundary = cull_boundaries && positions.iter().all(|[px, py, pz]|
-                px * x as f32 + py * y as f32 + pz * z as f32 == if x + y + z > 0 { 1.0 } else { 0.0 });
+            let boundary = cull_boundaries
+                && positions.iter().all(|[px, py, pz]| {
+                    px * x as f32 + py * y as f32 + pz * z as f32
+                        == if x + y + z > 0 { 1.0 } else { 0.0 }
+                });
             let uvs = if dir == FaceDir::Up {
-                [[1.0,1.0], [0.0,1.0], [0.0,0.0], [1.0,0.0]]
+                [[1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0]]
             } else {
-                [[1.0,0.0], [0.0,0.0], [0.0,1.0], [1.0,1.0]]
+                [[1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
             };
             quads.push(BakedQuad {
-                positions, uvs, tile_id: tile, normal_id: normal as u8,
-                cull_face: boundary.then_some(normal as u8), tint_index: -1, shade: true,
+                positions,
+                uvs,
+                tile_id: tile,
+                normal_id: normal as u8,
+                cull_face: boundary.then_some(normal as u8),
+                tint_index: -1,
+                shade: true,
             });
         }
         representative
@@ -1381,9 +1508,7 @@ impl<'a> ModelBaker<'a> {
                     None => true,
                     Some(cond) => eval_multipart_when(cond, props),
                 };
-                if matches
-                    && let Some(vref) = case.apply.first()
-                {
+                if matches && let Some(vref) = case.apply.first() {
                     out.push(vref.clone());
                 }
             }
@@ -1456,10 +1581,7 @@ impl<'a> ModelBaker<'a> {
             elem.from[2] / 16.0,
         ];
         let max = [elem.to[0] / 16.0, elem.to[1] / 16.0, elem.to[2] / 16.0];
-        let has_elem_rot = elem
-            .rotation
-            .as_ref()
-            .is_some_and(|r| r.angle.abs() > 1e-3);
+        let has_elem_rot = elem.rotation.as_ref().is_some_and(|r| r.angle.abs() > 1e-3);
         let force_up_normal = elem
             .shade_direction_override
             .as_deref()
@@ -1480,7 +1602,9 @@ impl<'a> ModelBaker<'a> {
             let mut positions = make_box_face_positions(min, max, dir);
 
             // Derive UVs in [0..16] pixel space, then convert to [0..1].
-            let uv16 = face.uv.unwrap_or_else(|| default_face_uv(elem.from, elem.to, dir));
+            let uv16 = face
+                .uv
+                .unwrap_or_else(|| default_face_uv(elem.from, elem.to, dir));
             let mut uvs = [
                 [uv16[0] / 16.0, uv16[1] / 16.0],
                 [uv16[0] / 16.0, uv16[3] / 16.0],
@@ -1662,7 +1786,10 @@ impl<'a> ModelBaker<'a> {
 }
 
 fn prop_value<'a>(props: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    props.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    props
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
 }
 
 fn facing_prop_to_y_deg(props: &[(String, String)]) -> i32 {
@@ -1777,7 +1904,10 @@ fn resolve_texture_var<'a>(
         };
         match textures.get(variable)? {
             ModelTexture::Reference(reference) => texture = reference,
-            ModelTexture::Sprite { sprite, force_translucent } => {
+            ModelTexture::Sprite {
+                sprite,
+                force_translucent,
+            } => {
                 texture = sprite;
                 translucent |= force_translucent;
             }
@@ -1803,7 +1933,10 @@ fn eval_multipart_when(cond: &serde_json::Value, props: &[(String, String)]) -> 
             serde_json::Value::Number(n) => n.to_string(),
             _ => continue,
         };
-        let actual = props.iter().find(|(pk, _)| pk == k).map(|(_, pv)| pv.as_str());
+        let actual = props
+            .iter()
+            .find(|(pk, _)| pk == k)
+            .map(|(_, pv)| pv.as_str());
         let Some(actual) = actual else {
             return false;
         };
@@ -1819,42 +1952,12 @@ fn make_box_face_positions(min: [f32; 3], max: [f32; 3], dir: FaceDir) -> [[f32;
     let [x0, y0, z0] = min;
     let [x1, y1, z1] = max;
     match dir {
-        FaceDir::Up => [
-            [x0, y1, z0],
-            [x0, y1, z1],
-            [x1, y1, z1],
-            [x1, y1, z0],
-        ],
-        FaceDir::Down => [
-            [x0, y0, z1],
-            [x0, y0, z0],
-            [x1, y0, z0],
-            [x1, y0, z1],
-        ],
-        FaceDir::East => [
-            [x1, y1, z1],
-            [x1, y0, z1],
-            [x1, y0, z0],
-            [x1, y1, z0],
-        ],
-        FaceDir::West => [
-            [x0, y1, z0],
-            [x0, y0, z0],
-            [x0, y0, z1],
-            [x0, y1, z1],
-        ],
-        FaceDir::South => [
-            [x0, y1, z1],
-            [x0, y0, z1],
-            [x1, y0, z1],
-            [x1, y1, z1],
-        ],
-        FaceDir::North => [
-            [x1, y1, z0],
-            [x1, y0, z0],
-            [x0, y0, z0],
-            [x0, y1, z0],
-        ],
+        FaceDir::Up => [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
+        FaceDir::Down => [[x0, y0, z1], [x0, y0, z0], [x1, y0, z0], [x1, y0, z1]],
+        FaceDir::East => [[x1, y1, z1], [x1, y0, z1], [x1, y0, z0], [x1, y1, z0]],
+        FaceDir::West => [[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]],
+        FaceDir::South => [[x0, y1, z1], [x0, y0, z1], [x1, y0, z1], [x1, y1, z1]],
+        FaceDir::North => [[x1, y1, z0], [x1, y0, z0], [x0, y0, z0], [x0, y1, z0]],
     }
 }
 
@@ -2048,9 +2151,15 @@ fn scene_light_source(name: &str) -> SceneLight {
     match name {
         "torch" | "wall_torch" | "copper_torch" | "copper_wall_torch" => SceneLight::Torch,
         "soul_torch" | "soul_wall_torch" => SceneLight::SoulTorch,
-        "lantern" | "copper_lantern" | "exposed_copper_lantern" | "weathered_copper_lantern"
-        | "oxidized_copper_lantern" | "waxed_copper_lantern" | "waxed_exposed_copper_lantern"
-        | "waxed_weathered_copper_lantern" | "waxed_oxidized_copper_lantern" => SceneLight::Lantern,
+        "lantern"
+        | "copper_lantern"
+        | "exposed_copper_lantern"
+        | "weathered_copper_lantern"
+        | "oxidized_copper_lantern"
+        | "waxed_copper_lantern"
+        | "waxed_exposed_copper_lantern"
+        | "waxed_weathered_copper_lantern"
+        | "waxed_oxidized_copper_lantern" => SceneLight::Lantern,
         "soul_lantern" => SceneLight::SoulLantern,
         "sea_lantern" => SceneLight::SeaLantern,
         "glowstone" => SceneLight::Glowstone,
@@ -2058,7 +2167,9 @@ fn scene_light_source(name: &str) -> SceneLight {
         "ochre_froglight" | "verdant_froglight" | "pearlescent_froglight" => SceneLight::Froglight,
         "shroomlight" => SceneLight::Shroomlight,
         "end_rod" => SceneLight::EndRod,
-        "fire" | "soul_fire" | "campfire" | "soul_campfire" | "lava" | "lava_cauldron" => SceneLight::Fire,
+        "fire" | "soul_fire" | "campfire" | "soul_campfire" | "lava" | "lava_cauldron" => {
+            SceneLight::Fire
+        }
         _ => SceneLight::Other,
     }
 }
@@ -2094,9 +2205,16 @@ fn classify_emissive(short_name: &str, props: &[(String, String)]) -> u8 {
         | "end_portal"
         | "nether_portal"
         | "lava_cauldron" => 255,
-        "redstone_lamp" | "campfire" | "soul_campfire" | "copper_bulb" | "exposed_copper_bulb"
-        | "weathered_copper_bulb" | "oxidized_copper_bulb" | "waxed_copper_bulb"
-        | "waxed_exposed_copper_bulb" | "waxed_weathered_copper_bulb"
+        "redstone_lamp"
+        | "campfire"
+        | "soul_campfire"
+        | "copper_bulb"
+        | "exposed_copper_bulb"
+        | "weathered_copper_bulb"
+        | "oxidized_copper_bulb"
+        | "waxed_copper_bulb"
+        | "waxed_exposed_copper_bulb"
+        | "waxed_weathered_copper_bulb"
         | "waxed_oxidized_copper_bulb" => {
             if is_lit {
                 255
@@ -2118,8 +2236,8 @@ fn classify_emissive(short_name: &str, props: &[(String, String)]) -> u8 {
                 180
             }
         }
-        "magma_block" | "crying_obsidian" | "amethyst_cluster" | "glow_lichen"
-        | "firefly_bush" | "enchanting_table" | "ender_chest" | "sculk_catalyst" => 150,
+        "magma_block" | "crying_obsidian" | "amethyst_cluster" | "glow_lichen" | "firefly_bush"
+        | "enchanting_table" | "ender_chest" | "sculk_catalyst" => 150,
         _ if short_name.ends_with("_copper_lantern") || short_name == "copper_lantern" => 255,
         _ if short_name.contains("candle") && is_lit => 210,
         _ if short_name.ends_with("redstone_ore") && is_lit => 140,

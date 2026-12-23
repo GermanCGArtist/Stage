@@ -2,12 +2,10 @@
 //! Lists discovered ModsUndBots Flashback replay sessions (raw & spliced) with
 //! 1-click virtual stitching import plus manual `.zip` / folder file pickers.
 
-use eframe::egui::{
-    self, Align2, CornerRadius, Id, Margin, Order, RichText, Sense, Stroke, Vec2,
-};
+use eframe::egui::{self, Align2, CornerRadius, Id, Margin, Order, RichText, Sense, Stroke, Vec2};
 use stage_types::{MubSessionSummary, format_bytes, format_replay_hms};
 
-use crate::theme::{self, ButtonTone, Palette, rgba};
+use stage_ui::{self as theme, ButtonTone, Palette, rgba};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MubImportFilter {

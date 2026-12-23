@@ -181,12 +181,7 @@ impl ChunkGpuArena {
     }
 
     /// Uploads (or replaces) a chunk mesh into the GPU arena and evicts distant chunks if over VRAM budget.
-    pub fn upload_chunk(
-        &mut self,
-        device: &wgpu::Device,
-        upload: ChunkMeshUpload,
-        cam_pos: Vec3,
-    ) {
+    pub fn upload_chunk(&mut self, device: &wgpu::Device, upload: ChunkMeshUpload, cam_pos: Vec3) {
         let key = (upload.cx, upload.cz);
         let tag = match upload.kind {
             MeshKind::Full => format!("chunk_{}_{}", upload.cx, upload.cz),
@@ -286,7 +281,8 @@ impl ChunkGpuArena {
             let d2 = (x - cam_pos.x).powi(2) + (z - cam_pos.z).powi(2);
             self.evict_scratch.push((false, key, d2 * 0.5));
         }
-        self.evict_scratch.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
+        self.evict_scratch
+            .sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
 
         for &(is_full, key, _) in &self.evict_scratch {
             if self.vram_bytes <= target {
@@ -335,7 +331,10 @@ impl ChunkGpuArena {
             }
             entry.last_used_frame = frame;
             drawn_chunks += 1;
-            let draw_ref = ChunkDrawRef { key, is_full: false };
+            let draw_ref = ChunkDrawRef {
+                key,
+                is_full: false,
+            };
             if entry.opaque.is_some() || entry.cutout.is_some() {
                 self.opaque_scratch.push((d2, draw_ref));
             }
@@ -372,7 +371,8 @@ impl ChunkGpuArena {
         }
 
         // Front-to-back for opaque/cutout (early-Z efficiency)
-        self.opaque_scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        self.opaque_scratch
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         // Back-to-front for translucent water/glass
         self.trans_scratch
             .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.key.cmp(&b.1.key)));
@@ -387,7 +387,10 @@ impl ChunkGpuArena {
     /// Includes off-camera casters whose bounds intersect the light volume.
     pub fn collect_shadow_casters_into_scratch(&mut self, light_frustum: &Frustum) {
         self.shadow_scratch.clear();
-        let full = self.full_chunks.iter().map(|(key, entry)| (key, entry, true));
+        let full = self
+            .full_chunks
+            .iter()
+            .map(|(key, entry)| (key, entry, true));
         let lod = self
             .lod_chunks
             .iter()

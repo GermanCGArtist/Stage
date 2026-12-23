@@ -350,7 +350,10 @@ impl GpuReadbackRing {
         slot: usize,
         dst: &mut Vec<u8>,
     ) -> Result<()> {
-        ensure!(slot < 2 && self.in_flight[slot], "Staging slot {slot} is not in flight");
+        ensure!(
+            slot < 2 && self.in_flight[slot],
+            "Staging slot {slot} is not in flight"
+        );
         let slice = self.staging[slot].slice(0..self.frame_bytes as u64);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {

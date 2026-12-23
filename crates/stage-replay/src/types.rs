@@ -213,7 +213,10 @@ impl BlockUpdate {
 
     #[inline]
     pub fn local_xz(&self) -> (usize, usize) {
-        (self.x.rem_euclid(16) as usize, self.z.rem_euclid(16) as usize)
+        (
+            self.x.rem_euclid(16) as usize,
+            self.z.rem_euclid(16) as usize,
+        )
     }
 }
 

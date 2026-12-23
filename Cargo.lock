@@ -3447,7 +3447,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stage-assets"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "hashbrown 0.15.5",
@@ -3456,13 +3456,12 @@ dependencies = [
  "serde_json",
  "stage-types",
  "thiserror 2.0.21",
- "tracing",
  "zip",
 ]
 
 [[package]]
 name = "stage-encode"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3473,23 +3472,19 @@ dependencies = [
  "stage-render",
  "stage-types",
  "thiserror 2.0.21",
- "tracing",
  "wgpu",
 ]
 
 [[package]]
 name = "stage-gui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
- "bytemuck",
- "crossbeam-channel",
  "eframe",
  "egui",
  "egui-wgpu",
  "glam",
  "image",
- "parking_lot",
  "reqwest",
  "rfd",
  "self-replace",
@@ -3497,12 +3492,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "stage-assets",
  "stage-encode",
  "stage-render",
  "stage-replay",
+ "stage-session",
  "stage-types",
- "stage-world",
+ "stage-ui",
+ "stage-ui-inspector",
+ "stage-ui-left-rail",
+ "stage-ui-modals",
+ "stage-ui-timeline",
+ "stage-ui-viewport",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "stage-render"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3530,9 +3530,8 @@ dependencies = [
 
 [[package]]
 name = "stage-replay"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
- "anyhow",
  "crossbeam-channel",
  "flate2",
  "glam",
@@ -3548,18 +3547,121 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-resolve-worker"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "glam",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stage-assets",
+ "stage-encode",
+ "stage-render",
+ "stage-replay",
+ "stage-session",
+ "stage-types",
+ "stage-world",
+]
+
+[[package]]
+name = "stage-session"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "crossbeam-channel",
+ "glam",
+ "parking_lot",
+ "sha2",
+ "stage-assets",
+ "stage-encode",
+ "stage-render",
+ "stage-replay",
+ "stage-types",
+ "stage-world",
+ "tempfile",
+ "tracing",
+ "wgpu",
+]
+
+[[package]]
 name = "stage-types"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "glam",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+]
+
+[[package]]
+name = "stage-ui"
+version = "0.0.0"
+dependencies = [
+ "eframe",
+ "egui",
+]
+
+[[package]]
+name = "stage-ui-inspector"
+version = "0.0.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "stage-types",
+ "stage-ui",
+]
+
+[[package]]
+name = "stage-ui-left-rail"
+version = "0.0.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "stage-types",
+ "stage-ui",
+]
+
+[[package]]
+name = "stage-ui-modals"
+version = "0.0.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "rfd",
+ "stage-encode",
+ "stage-types",
+ "stage-ui",
+]
+
+[[package]]
+name = "stage-ui-timeline"
+version = "0.0.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "stage-types",
+ "stage-ui",
+]
+
+[[package]]
+name = "stage-ui-viewport"
+version = "0.0.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "glam",
+ "stage-render",
+ "stage-session",
+ "stage-types",
+ "stage-ui",
 ]
 
 [[package]]
 name = "stage-world"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",

@@ -206,7 +206,10 @@ impl ProtocolTable {
                 .get("minecraft:entity_position_sync")
                 .copied()
                 .unwrap_or(-1),
-            player_info_update: cb.get("minecraft:player_info_update").copied().unwrap_or(-1),
+            player_info_update: cb
+                .get("minecraft:player_info_update")
+                .copied()
+                .unwrap_or(-1),
         };
 
         let player_entity_type_id = raw
@@ -653,7 +656,9 @@ impl<'a> BinReader<'a> {
     pub fn read_string(&mut self) -> Result<String> {
         let len = self.read_varint()?;
         if !(0..=1_048_576).contains(&len) {
-            return Err(ReplayError::Protocol(format!("Invalid string length {len}")));
+            return Err(ReplayError::Protocol(format!(
+                "Invalid string length {len}"
+            )));
         }
         let bytes = self.read_bytes(len as usize)?;
         String::from_utf8(bytes.to_vec())
@@ -734,7 +739,9 @@ impl<'a> BinReader<'a> {
                 }
                 self.skip((len as usize) * 8)
             }
-            other => Err(ReplayError::Protocol(format!("Unknown NBT tag type {other}"))),
+            other => Err(ReplayError::Protocol(format!(
+                "Unknown NBT tag type {other}"
+            ))),
         }
     }
 
@@ -1100,11 +1107,7 @@ pub fn decode_level_chunk_with_light_body(
     let mut sections = Vec::with_capacity(24);
     while sr.remaining() > 0 {
         let non_empty = sr.read_i16_be()?;
-        let fluid_count = if modern_chunk {
-            sr.read_i16_be()?
-        } else {
-            0
-        };
+        let fluid_count = if modern_chunk { sr.read_i16_be()? } else { 0 };
         let mut block_states = Box::new([0u32; 4096]);
         read_paletted_container(&mut sr, &mut *block_states, 8, modern_chunk)?;
 

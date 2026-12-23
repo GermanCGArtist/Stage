@@ -2,8 +2,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Align2, Margin, RichText, Vec2};
 
-use crate::theme::{self, Palette, ThemePreset};
 use crate::{CliArgs, StageApp};
+use stage_ui::{self as theme, Palette, ThemePreset};
 
 struct StartupJob {
     render_state: Option<egui_wgpu::RenderState>,
@@ -17,7 +17,7 @@ enum StartupMessage {
 
 enum State {
     Waiting {
-        job: Option<StartupJob>,
+        job: Option<Box<StartupJob>>,
         painted: bool,
     },
     Loading {
@@ -39,10 +39,10 @@ impl StartupApp {
         Self {
             theme: cli.theme,
             state: State::Waiting {
-                job: Some(StartupJob {
+                job: Some(Box::new(StartupJob {
                     render_state: cc.wgpu_render_state.clone(),
                     cli,
-                }),
+                })),
                 painted: false,
             },
         }
@@ -85,7 +85,7 @@ impl eframe::App for StartupApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let State::Waiting { job, painted } = &mut self.state {
             if *painted {
-                self.state = Self::start(job.take().expect("startup has a job"), ctx.clone());
+                self.state = Self::start(*job.take().expect("startup has a job"), ctx.clone());
             } else {
                 *painted = true;
                 ctx.request_repaint();

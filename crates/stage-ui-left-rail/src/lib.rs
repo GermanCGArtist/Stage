@@ -1,13 +1,13 @@
 //! Collapsible terminal left rail with 4 studio tabs:
 //! `01 CLIPS`, `02 CAMERAS`, `03 PACKS`, and `04 LOOKS`.
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
-use stage_types::{
-
-    LookPresetKind, LookSettings, StageProject, format_bytes, format_replay_hms,
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    Vec2,
 };
+use stage_types::{LookPresetKind, LookSettings, StageProject, format_bytes, format_replay_hms};
 
-use crate::theme::{self, ButtonTone, Palette};
+use stage_ui::{self as theme, ButtonTone, Palette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
@@ -118,7 +118,11 @@ fn ui_clips_tab(
     for (idx, clip) in project.clips.iter_mut().enumerate() {
         let selected = *selected_clip_idx == idx;
         let (slot_fg, slot_bg) = palette.slot_color(clip.color_slot);
-        let bg = if selected { palette.raised } else { palette.surface };
+        let bg = if selected {
+            palette.raised
+        } else {
+            palette.surface
+        };
         let border = if selected { slot_fg } else { palette.border };
 
         let resp = theme::term_box(ui, bg, border, Margin::same(7), |ui| {
@@ -133,7 +137,11 @@ fn ui_clips_tab(
                             .monospace()
                             .size(11.0)
                             .strong()
-                            .color(if clip.enabled { palette.ink } else { palette.ink_muted }),
+                            .color(if clip.enabled {
+                                palette.ink
+                            } else {
+                                palette.ink_muted
+                            }),
                     )
                     .truncate(),
                 );
@@ -169,21 +177,31 @@ fn ui_clips_tab(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     let on_lbl = if clip.enabled { "ON" } else { "OFF" };
-                    let on_tone = if clip.enabled { ButtonTone::Mr } else { ButtonTone::Subtle };
-                    if theme::term_button_compact(ui, palette, on_lbl, on_tone).clicked() {
-                        if !clip.enabled || enabled_count > 1 {
-                            clip.enabled = !clip.enabled;
-                            enabled_count = if clip.enabled { enabled_count + 1 } else { enabled_count - 1 };
-                            clips_changed = true;
-                        }
+                    let on_tone = if clip.enabled {
+                        ButtonTone::Mr
+                    } else {
+                        ButtonTone::Subtle
+                    };
+                    if theme::term_button_compact(ui, palette, on_lbl, on_tone).clicked()
+                        && (!clip.enabled || enabled_count > 1)
+                    {
+                        clip.enabled = !clip.enabled;
+                        enabled_count = if clip.enabled {
+                            enabled_count + 1
+                        } else {
+                            enabled_count - 1
+                        };
+                        clips_changed = true;
                     }
                     if idx + 1 < total_clips
-                        && theme::term_button_compact(ui, palette, "v", ButtonTone::Subtle).clicked()
+                        && theme::term_button_compact(ui, palette, "v", ButtonTone::Subtle)
+                            .clicked()
                     {
                         swap_req = Some((idx, idx + 1));
                     }
                     if idx > 0
-                        && theme::term_button_compact(ui, palette, "^", ButtonTone::Subtle).clicked()
+                        && theme::term_button_compact(ui, palette, "^", ButtonTone::Subtle)
+                            .clicked()
                     {
                         swap_req = Some((idx, idx - 1));
                     }
@@ -227,9 +245,12 @@ fn ui_clips_tab(
                 );
                 let max_in = clip.trim_out_ticks.saturating_sub(1);
                 let response = ui.add(
-                    egui::DragValue::new(&mut clip.trim_in_ticks).range(0..=max_in).speed(20),
+                    egui::DragValue::new(&mut clip.trim_in_ticks)
+                        .range(0..=max_in)
+                        .speed(20),
                 );
-                clips_changed |= response.drag_stopped() || response.changed() && !response.dragged();
+                clips_changed |=
+                    response.drag_stopped() || response.changed() && !response.dragged();
             });
             ui.horizontal(|ui| {
                 ui.label(
@@ -240,9 +261,12 @@ fn ui_clips_tab(
                 );
                 let min_out = clip.trim_in_ticks.saturating_add(1).min(clip.total_ticks);
                 let response = ui.add(
-                    egui::DragValue::new(&mut clip.trim_out_ticks).range(min_out..=clip.total_ticks).speed(20),
+                    egui::DragValue::new(&mut clip.trim_out_ticks)
+                        .range(min_out..=clip.total_ticks)
+                        .speed(20),
                 );
-                clips_changed |= response.drag_stopped() || response.changed() && !response.dragged();
+                clips_changed |=
+                    response.drag_stopped() || response.changed() && !response.dragged();
             });
             ui.label(
                 RichText::new(format!(
@@ -258,7 +282,6 @@ fn ui_clips_tab(
     if clips_changed {
         actions.push(LeftRailAction::ClipsChanged);
     }
-
 }
 
 fn ui_cameras_tab(
@@ -283,7 +306,11 @@ fn ui_cameras_tab(
     for (idx, track) in project.camera_tracks.iter_mut().enumerate() {
         let selected = *selected_camera_idx == idx;
         let (fg, bg_tint) = palette.slot_color(track.color_slot);
-        let bg = if selected { palette.raised } else { palette.surface };
+        let bg = if selected {
+            palette.raised
+        } else {
+            palette.surface
+        };
         let border = if selected { fg } else { palette.border };
 
         let resp = theme::term_box(ui, bg, border, Margin::same(7), |ui| {
@@ -300,7 +327,11 @@ fn ui_cameras_tab(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let vis_lbl = if track.visible { "VIS" } else { "HID" };
-                    let vis_tone = if track.visible { ButtonTone::Mr } else { ButtonTone::Subtle };
+                    let vis_tone = if track.visible {
+                        ButtonTone::Mr
+                    } else {
+                        ButtonTone::Subtle
+                    };
                     if theme::term_button_compact(ui, palette, vis_lbl, vis_tone).clicked() {
                         track.visible = !track.visible;
                     }
@@ -332,25 +363,31 @@ fn ui_cameras_tab(
     theme::section_header(ui, "DIRECTOR CUTS", palette.warn);
     ui.add_space(3.0);
     for cut in &project.camera_cuts {
-        theme::term_box(ui, palette.bg, palette.border, Margin::symmetric(7, 5), |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&cut.label)
-                        .monospace()
-                        .size(10.5)
-                        .color(palette.ink),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        theme::term_box(
+            ui,
+            palette.bg,
+            palette.border,
+            Margin::symmetric(7, 5),
+            |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("{:.0}s–{:.0}s", cut.start_secs, cut.end_secs))
+                        RichText::new(&cut.label)
                             .monospace()
-                            .size(10.0)
-                            .color(palette.ink_muted),
+                            .size(10.5)
+                            .color(palette.ink),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.0}s–{:.0}s", cut.start_secs, cut.end_secs))
+                                .monospace()
+                                .size(10.0)
+                                .color(palette.ink_muted),
+                        );
+                    });
                 });
-            });
-        });
+            },
+        );
         ui.add_space(3.0);
     }
 }
@@ -381,7 +418,11 @@ fn ui_packs_tab(
 
     for (idx, pack) in project.resource_packs.iter_mut().enumerate() {
         let border = if pack.enabled {
-            if pack.lab_pbr { palette.mr } else { palette.border_hi }
+            if pack.lab_pbr {
+                palette.mr
+            } else {
+                palette.border_hi
+            }
         } else {
             palette.border
         };
@@ -394,7 +435,11 @@ fn ui_packs_tab(
                             .monospace()
                             .size(11.0)
                             .strong()
-                            .color(if pack.enabled { palette.ink } else { palette.ink_muted }),
+                            .color(if pack.enabled {
+                                palette.ink
+                            } else {
+                                palette.ink_muted
+                            }),
                     )
                     .truncate(),
                 );
@@ -436,12 +481,14 @@ fn ui_packs_tab(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         if idx + 1 < pack_count
-                            && theme::term_button_compact(ui, palette, "v", ButtonTone::Subtle).clicked()
+                            && theme::term_button_compact(ui, palette, "v", ButtonTone::Subtle)
+                                .clicked()
                         {
                             swap_req = Some((idx, idx + 1));
                         }
                         if idx > 0
-                            && theme::term_button_compact(ui, palette, "^", ButtonTone::Subtle).clicked()
+                            && theme::term_button_compact(ui, palette, "^", ButtonTone::Subtle)
+                                .clicked()
                         {
                             swap_req = Some((idx, idx - 1));
                         }
@@ -541,7 +588,12 @@ fn ui_looks_tab(
                 palette.bg
             };
             p.rect_filled(rect, CornerRadius::ZERO, fill);
-            p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+            p.rect_stroke(
+                rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            );
 
             // 5-color HDR grade swatch bar
             let pad = 8.0;
@@ -560,14 +612,22 @@ fn ui_looks_tab(
                 FontId::monospace(11.0),
                 palette.ink,
             );
-            p.galley(Pos2::new(rect.left() + pad, rect.top() + 24.0), name_g, palette.ink);
+            p.galley(
+                Pos2::new(rect.left() + pad, rect.top() + 24.0),
+                name_g,
+                palette.ink,
+            );
 
             let right_tag = if selected {
                 "[x] ACTIVE".to_string()
             } else {
                 format!("{:.0}N", sample.peak_nits)
             };
-            let right_col = if selected { palette.focus } else { palette.warn };
+            let right_col = if selected {
+                palette.focus
+            } else {
+                palette.warn
+            };
             let tag_g = p.layout_no_wrap(right_tag, FontId::monospace(10.0), right_col);
             p.galley(
                 Pos2::new(rect.right() - pad - tag_g.size().x, rect.top() + 25.0),
@@ -580,7 +640,11 @@ fn ui_looks_tab(
                 FontId::monospace(9.5),
                 palette.ink_muted,
             );
-            p.galley(Pos2::new(rect.left() + pad, rect.top() + 43.0), sub_g, palette.ink_muted);
+            p.galley(
+                Pos2::new(rect.left() + pad, rect.top() + 43.0),
+                sub_g,
+                palette.ink_muted,
+            );
         }
 
         if resp.clicked() {

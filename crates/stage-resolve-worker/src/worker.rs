@@ -34,8 +34,10 @@ use stage_types::{
 };
 use stage_world::SavedWorld;
 
-use crate::offscreen_scene::{FrameAdjustments, FrameSampling, LoadedAssets, OffscreenScene};
-use crate::session::enabled_extra_pack_paths;
+use stage_session::offscreen_scene::{
+    FrameAdjustments, FrameSampling, LoadedAssets, OffscreenScene,
+};
+use stage_session::session::enabled_extra_pack_paths;
 
 const MAX_REQUEST: u64 = 64 * 1024;
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
@@ -735,8 +737,7 @@ impl IdleExit {
     }
 
     fn set_waiting(&self, waiting: bool) {
-        *self.0.lock().unwrap_or_else(|error| error.into_inner()) =
-            waiting.then(Instant::now);
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = waiting.then(Instant::now);
     }
 }
 

@@ -20,15 +20,17 @@ use stage_encode::{
     VideoExporter,
 };
 use stage_render::{
-    AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind,
-    MeshBufferData, MeshKind, PlayerSkinUpload, RenderFrameParams, StageRenderer,
-    build_camera_gizmos, build_demo_citadel_chunks,
+    AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, MeshBufferData, MeshKind,
+    PlayerSkinUpload, RenderFrameParams, StageRenderer, build_camera_gizmos,
+    build_demo_citadel_chunks,
 };
 use stage_replay::{
     AsyncReplayEvent, AsyncReplayStream, EntityKind, EntitySnapshot, LocalPlayerPov,
     VirtualTimelinePlayer,
 };
-use stage_types::{CameraPose, ClipSourceKind, SceneVisibility, StageProject, output_time_to_replay_tick};
+use stage_types::{
+    CameraPose, ClipSourceKind, SceneVisibility, StageProject, output_time_to_replay_tick,
+};
 use stage_world::{SavedWorld, WorldMeshManager, WorldMeshUpdates};
 use tracing::{info, warn};
 
@@ -148,8 +150,12 @@ pub fn convert_entities(
             }
             match entity.kind {
                 EntityKind::Player => visibility.players,
-                EntityKind::Villager | EntityKind::Zombie | EntityKind::Skeleton |
-                EntityKind::Creeper | EntityKind::Quadruped | EntityKind::GenericMob => visibility.mobs,
+                EntityKind::Villager
+                | EntityKind::Zombie
+                | EntityKind::Skeleton
+                | EntityKind::Creeper
+                | EntityKind::Quadruped
+                | EntityKind::GenericMob => visibility.mobs,
                 _ => visibility.other_entities,
             }
         })
@@ -184,21 +190,21 @@ pub(crate) fn demo_entities(project: &StageProject, anim_secs: f32) -> Vec<Entit
         return Vec::new();
     }
     vec![EntityRenderInstance {
-                id: 1,
-                kind: EntityVisualKind::Player,
-                position: [0.0, 68.0, 26.0],
-                yaw_rad: 0.0,
-                pitch_rad: 0.0,
-                body_yaw_rad: 0.0,
-                limb_swing: anim_secs * 4.0,
-                limb_swing_amount: 0.45,
-                scale: 1.0,
-                color_rgba: [56, 189, 248, 255],
-                sneaking: false,
-                skin_hash: None,
-                slim_arms: false,
-                username: Some("Steve".into()),
-            }]
+        id: 1,
+        kind: EntityVisualKind::Player,
+        position: [0.0, 68.0, 26.0],
+        yaw_rad: 0.0,
+        pitch_rad: 0.0,
+        body_yaw_rad: 0.0,
+        limb_swing: anim_secs * 4.0,
+        limb_swing_amount: 0.45,
+        scale: 1.0,
+        color_rgba: [56, 189, 248, 255],
+        sneaking: false,
+        skin_hash: None,
+        slim_arms: false,
+        username: Some("Steve".into()),
+    }]
 }
 
 pub struct ActiveExportJob {
@@ -304,14 +310,18 @@ impl SessionEngine {
         if !self.pending_gpu_uploads.is_empty() {
             return true;
         }
-        self.world.as_ref().is_some_and(WorldMeshManager::has_pending_work)
+        self.world
+            .as_ref()
+            .is_some_and(WorldMeshManager::has_pending_work)
     }
 
     pub fn is_exporting(&self) -> bool {
-        self.active_export.as_ref().is_some_and(|job| matches!(
-            job.last_progress.status,
-            ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
-        ))
+        self.active_export.as_ref().is_some_and(|job| {
+            matches!(
+                job.last_progress.status,
+                ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
+            )
+        })
     }
 
     pub fn reprobe_encoders(&mut self, custom_ffmpeg_path: Option<&str>) {
@@ -331,18 +341,29 @@ impl SessionEngine {
         if let Some(lp) = &self.live_local_player {
             targets.push((
                 "LocalPlayer".into(),
-                Vec3::new(lp.position.x as f32, lp.position.y as f32, lp.position.z as f32),
+                Vec3::new(
+                    lp.position.x as f32,
+                    lp.position.y as f32,
+                    lp.position.z as f32,
+                ),
             ));
         }
         for e in &self.live_entities {
             if e.is_player || e.is_local_player {
-                let p = Vec3::new(e.position.x as f32, e.position.y as f32, e.position.z as f32);
+                let p = Vec3::new(
+                    e.position.x as f32,
+                    e.position.y as f32,
+                    e.position.z as f32,
+                );
                 let display_name = e
                     .username
                     .clone()
                     .or_else(|| e.name.clone())
                     .unwrap_or_else(|| format!("Player#{}", e.entity_id));
-                if targets.iter().any(|(_, tp)| (*tp - p).length_squared() < 1.0) {
+                if targets
+                    .iter()
+                    .any(|(_, tp)| (*tp - p).length_squared() < 1.0)
+                {
                     if let Some(first) = targets.first_mut()
                         && first.0 == "LocalPlayer"
                     {
@@ -385,7 +406,11 @@ impl SessionEngine {
 
     pub fn world_spawn_or_center(&self) -> Vec3 {
         if let Some(lp) = &self.live_local_player {
-            return Vec3::new(lp.position.x as f32, lp.position.y as f32, lp.position.z as f32);
+            return Vec3::new(
+                lp.position.x as f32,
+                lp.position.y as f32,
+                lp.position.z as f32,
+            );
         }
         if let Some(w) = &self.world
             && let Some(c) = w.saved_spawn().or_else(|| w.store().world_center())
@@ -431,9 +456,12 @@ impl SessionEngine {
             mc_version,
             extra_pack_paths.len()
         );
-        let (atlas, visuals, stack) =
-            load_default_assets(Some(mc_version), extra_pack_paths, &AssetBuildConfig::default())
-                .with_context(|| format!("Failed to load Minecraft assets for {mc_version}"))?;
+        let (atlas, visuals, stack) = load_default_assets(
+            Some(mc_version),
+            extra_pack_paths,
+            &AssetBuildConfig::default(),
+        )
+        .with_context(|| format!("Failed to load Minecraft assets for {mc_version}"))?;
         let atlas = Arc::new(atlas);
         let visuals = Arc::new(visuals);
         let upload = atlas_to_upload(&atlas);
@@ -486,8 +514,15 @@ impl SessionEngine {
         initialize_cameras: bool,
     ) -> Result<String> {
         let has_enabled_clips = project.clips.iter().any(|clip| clip.enabled);
-        let has_replay = project.clips.iter().any(|clip| clip.enabled && clip.source_kind != ClipSourceKind::Demo);
-        let saved = project.saved_world.as_deref().map(SavedWorld::open).transpose()?;
+        let has_replay = project
+            .clips
+            .iter()
+            .any(|clip| clip.enabled && clip.source_kind != ClipSourceKind::Demo);
+        let saved = project
+            .saved_world
+            .as_deref()
+            .map(SavedWorld::open)
+            .transpose()?;
         if !has_replay {
             let saved_world = if let Some(saved) = saved {
                 let version = saved.version.clone();
@@ -497,7 +532,9 @@ impl SessionEngine {
                 let mut world = WorldMeshManager::new(visuals, project.world.clone());
                 world.attach_saved_world(saved, &version);
                 project.mc_version = version;
-                if initialize_cameras { recenter_cameras_around(project, anchor); }
+                if initialize_cameras {
+                    recenter_cameras_around(project, anchor);
+                }
                 world.load_saved_world_sync(anchor, 12, || false);
                 Some((world, anchor))
             } else {
@@ -520,16 +557,24 @@ impl SessionEngine {
                 }
                 self.apply_mesh_updates_immediate(updates, anchor);
                 self.world = Some(world);
-                return Ok(format!("Opened Minecraft world · MC {}", project.mc_version));
+                return Ok(format!(
+                    "Opened Minecraft world · MC {}",
+                    project.mc_version
+                ));
             }
             let mut r = self.renderer.lock();
             r.clear_chunks();
             if has_enabled_clips {
-            for chunk in build_demo_citadel_chunks() {
-                r.upload_chunk(&self.device, chunk, Vec3::new(0.0, 90.0, 90.0));
+                for chunk in build_demo_citadel_chunks() {
+                    r.upload_chunk(&self.device, chunk, Vec3::new(0.0, 90.0, 90.0));
+                }
             }
+            return Ok(if has_enabled_clips {
+                "Loaded Demo Citadel 3D scene"
+            } else {
+                "Timeline has no enabled clips"
             }
-            return Ok(if has_enabled_clips { "Loaded Demo Citadel 3D scene" } else { "Timeline has no enabled clips" }.into());
+            .into());
         }
 
         let mut player = VirtualTimelinePlayer::from_clip_refs(&project.clips)
@@ -544,7 +589,10 @@ impl SessionEngine {
             if !clip_ref.enabled || clip_ref.source_kind == ClipSourceKind::Demo {
                 continue;
             }
-            if !accepted.peek().is_some_and(|clip| clip.source_ref_idx == Some(index)) {
+            if !accepted
+                .peek()
+                .is_some_and(|clip| clip.source_ref_idx == Some(index))
+            {
                 clip_ref.enabled = false;
                 skipped += 1;
                 continue;
@@ -592,7 +640,13 @@ impl SessionEngine {
 
         let anchor = delta
             .local_player
-            .map(|p| Vec3::new(p.position.x as f32, p.position.y as f32, p.position.z as f32))
+            .map(|p| {
+                Vec3::new(
+                    p.position.x as f32,
+                    p.position.y as f32,
+                    p.position.z as f32,
+                )
+            })
             .or_else(|| world.store().world_center())
             .or_else(|| world.saved_spawn())
             .unwrap_or(Vec3::new(0.0, 68.0, 0.0));
@@ -753,7 +807,6 @@ impl SessionEngine {
                     }
                 }
             }
-
         }
         if let Some(world) = &mut self.world {
             let updates = world.schedule_and_poll(camera.position, 32);
@@ -762,13 +815,16 @@ impl SessionEngine {
                     let mut r = self.renderer.lock();
                     for (cx, cz, kind) in updates.removals {
                         let kind = convert_mesh_kind(kind);
-                        self.pending_gpu_uploads.retain(|entry| (entry.cx, entry.cz, entry.kind) != (cx, cz, kind));
+                        self.pending_gpu_uploads
+                            .retain(|entry| (entry.cx, entry.cz, entry.kind) != (cx, cz, kind));
                         r.remove_chunk_kind(cx, cz, kind);
                     }
                 }
                 for up in updates.uploads {
                     let upload = convert_chunk_upload(up);
-                    self.pending_gpu_uploads.retain(|entry| (entry.cx, entry.cz, entry.kind) != (upload.cx, upload.cz, upload.kind));
+                    self.pending_gpu_uploads.retain(|entry| {
+                        (entry.cx, entry.cz, entry.kind) != (upload.cx, upload.cz, upload.kind)
+                    });
                     self.pending_gpu_uploads.push(upload);
                 }
             }
@@ -793,8 +849,7 @@ impl SessionEngine {
             project.telemetry.frame_time_ms = 1000.0 / self.smoothed_fps.max(1.0);
             project.telemetry.chunks_full = r_stats.chunks_full;
             project.telemetry.chunks_lod = r_stats.chunks_lod;
-            project.telemetry.vram_used_mb =
-                ((r_stats.vram_bytes / (1024 * 1024)) as u32).max(16);
+            project.telemetry.vram_used_mb = ((r_stats.vram_bytes / (1024 * 1024)) as u32).max(16);
             project.telemetry.vram_budget_mb = project.world.vram_budget_mb;
             project.telemetry.ram_budget_mb = project.world.ram_budget_mb;
         }
@@ -805,10 +860,16 @@ impl SessionEngine {
 
         let eff_look = project.effective_look_at(
             project.timeline.playhead_secs,
-            self.live_world_tod_hours.map(|tod| (tod, self.live_rain_level)),
+            self.live_world_tod_hours
+                .map(|tod| (tod, self.live_rain_level)),
         );
         let entities = if self.is_real_replay_loaded() {
-            convert_entities(&self.live_entities, elapsed_secs, sub_tick_alpha, project.visibility)
+            convert_entities(
+                &self.live_entities,
+                elapsed_secs,
+                sub_tick_alpha,
+                project.visibility,
+            )
         } else if project.is_demo_project() {
             demo_entities(project, elapsed_secs)
         } else {
@@ -861,9 +922,10 @@ impl SessionEngine {
     ) -> Result<()> {
         let project_clone = project.clone();
         let caps_clone = self.capabilities.clone();
-        let cached_assets = self.cached_assets.as_ref().map(|(_, atlas, visuals)| {
-            (Arc::clone(atlas), Arc::clone(visuals))
-        });
+        let cached_assets = self
+            .cached_assets
+            .as_ref()
+            .map(|(_, atlas, visuals)| (Arc::clone(atlas), Arc::clone(visuals)));
         let skins = self.skin_bank.clone();
 
         let total_frames = (project.timeline.target_duration_secs
@@ -923,7 +985,8 @@ impl SessionEngine {
                             FrameAdjustments::default(),
                             sampling,
                             cancelled,
-                        )? else {
+                        )?
+                        else {
                             break;
                         };
                         let hdr_tex = scene.renderer.render_offscreen_hdr(
@@ -970,7 +1033,7 @@ impl SessionEngine {
     }
 }
 
-pub(crate) fn enabled_extra_pack_paths(project: &StageProject) -> Vec<PathBuf> {
+pub fn enabled_extra_pack_paths(project: &StageProject) -> Vec<PathBuf> {
     project
         .resource_packs
         .iter()

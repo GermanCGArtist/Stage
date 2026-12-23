@@ -59,7 +59,9 @@ pub fn default_version_search_roots() -> Vec<(String, PathBuf)> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            let app_support = PathBuf::from(&home).join("Library").join("Application Support");
+            let app_support = PathBuf::from(&home)
+                .join("Library")
+                .join("Application Support");
             roots.push((
                 "ModsUndBots".to_string(),
                 app_support
@@ -224,10 +226,9 @@ pub fn select_best_jar(
             if let Some(exact) = jars.iter().find(|j| j.version == pref_trimmed) {
                 return Some(exact.clone());
             }
-            if let Some(prefix) = jars
-                .iter()
-                .find(|j| j.version.starts_with(pref_trimmed) || pref_trimmed.starts_with(&j.version))
-            {
+            if let Some(prefix) = jars.iter().find(|j| {
+                j.version.starts_with(pref_trimmed) || pref_trimmed.starts_with(&j.version)
+            }) {
                 return Some(prefix.clone());
             }
         }

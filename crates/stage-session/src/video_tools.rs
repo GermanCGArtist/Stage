@@ -5,7 +5,7 @@ pub(crate) fn probe(custom_path: Option<&str>) -> EncoderCapabilityReport {
         return probe_capabilities(Some(path));
     }
 
-    #[cfg(stage_bundled_ffmpeg)]
+    #[cfg(all(stage_bundled_ffmpeg, feature = "bundled-ffmpeg"))]
     match bundled_ffmpeg() {
         Ok(path) => {
             let report = probe_capabilities(Some(&path.to_string_lossy()));
@@ -20,7 +20,7 @@ pub(crate) fn probe(custom_path: Option<&str>) -> EncoderCapabilityReport {
     probe_capabilities(None)
 }
 
-#[cfg(stage_bundled_ffmpeg)]
+#[cfg(all(stage_bundled_ffmpeg, feature = "bundled-ffmpeg"))]
 fn bundled_ffmpeg() -> anyhow::Result<std::path::PathBuf> {
     use std::{fs, io::Write as _, path::PathBuf};
 

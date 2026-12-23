@@ -229,9 +229,11 @@ impl StageProject {
 
     /// Returns true if all clips in this project are synthetic demo placeholders.
     pub fn is_demo_project(&self) -> bool {
-        self.saved_world.is_none() && self.clips
-            .iter()
-            .all(|c| c.source_kind == ClipSourceKind::Demo)
+        self.saved_world.is_none()
+            && self
+                .clips
+                .iter()
+                .all(|c| c.source_kind == ClipSourceKind::Demo)
     }
 
     /// Creates a real Stage project from discovered or user-selected Flashback clips,
@@ -399,9 +401,14 @@ impl StageProject {
 
     /// Evaluates which camera track is live at `time_secs` (using director cuts, falling back to track 0).
     pub fn active_camera_at(&self, time_secs: f64) -> Option<(&CameraTrack, EvaluatedCamera)> {
-        let track = self.camera_cut_index_at(time_secs)
+        let track = self
+            .camera_cut_index_at(time_secs)
             .map(|index| &self.camera_cuts[index].track_id)
-            .and_then(|id| self.camera_tracks.iter().find(|t| &t.id == id && !t.keyframes.is_empty()))
+            .and_then(|id| {
+                self.camera_tracks
+                    .iter()
+                    .find(|t| &t.id == id && !t.keyframes.is_empty())
+            })
             .or_else(|| self.camera_tracks.iter().find(|t| !t.keyframes.is_empty()))?;
         Some((track, evaluate_camera_track(track, time_secs)?))
     }
@@ -440,7 +447,11 @@ impl StageProject {
                 return (tod, rain, preset);
             }
         }
-        (self.look.time_of_day, self.look.weather_rain, self.look.preset)
+        (
+            self.look.time_of_day,
+            self.look.weather_rain,
+            self.look.preset,
+        )
     }
 
     pub fn effective_look_at(&self, time: f64, replay_sky: Option<(f32, f32)>) -> LookSettings {
@@ -463,8 +474,15 @@ impl StageProject {
         let time_secs = self.timeline.snap_time(self.timeline.playhead_secs);
         let tolerance = self.timeline.frame_duration() * 0.5;
         let time_of_day = clock.rem_euclid(24.0);
-        let label = format!("{:02}:{:02}", time_of_day.floor() as u32, (time_of_day.fract() * 60.0).floor() as u32);
-        if let Some((index, key)) = self.look_keyframes.iter_mut().enumerate()
+        let label = format!(
+            "{:02}:{:02}",
+            time_of_day.floor() as u32,
+            (time_of_day.fract() * 60.0).floor() as u32
+        );
+        if let Some((index, key)) = self
+            .look_keyframes
+            .iter_mut()
+            .enumerate()
             .find(|(_, key)| (key.time_secs - time_secs).abs() < tolerance)
         {
             key.time_of_day = time_of_day;
@@ -472,12 +490,28 @@ impl StageProject {
             key.label = label;
             return index;
         }
-        let number = (1..).find(|n| !self.look_keyframes.iter().any(|k| k.id == format!("sky_{n}"))).unwrap();
-        let index = self.look_keyframes.partition_point(|key| key.time_secs < time_secs);
-        self.look_keyframes.insert(index, LookKeyframe {
-            id: format!("sky_{number}"), time_secs, label, preset: self.look.preset,
-            time_of_day, weather_rain: rain,
-        });
+        let number = (1..)
+            .find(|n| {
+                !self
+                    .look_keyframes
+                    .iter()
+                    .any(|k| k.id == format!("sky_{n}"))
+            })
+            .unwrap();
+        let index = self
+            .look_keyframes
+            .partition_point(|key| key.time_secs < time_secs);
+        self.look_keyframes.insert(
+            index,
+            LookKeyframe {
+                id: format!("sky_{number}"),
+                time_secs,
+                label,
+                preset: self.look.preset,
+                time_of_day,
+                weather_rain: rain,
+            },
+        );
         index
     }
 
@@ -1174,7 +1208,11 @@ pub struct SceneVisibility {
 
 impl Default for SceneVisibility {
     fn default() -> Self {
-        Self { players: true, mobs: true, other_entities: true }
+        Self {
+            players: true,
+            mobs: true,
+            other_entities: true,
+        }
     }
 }
 
@@ -1221,7 +1259,9 @@ pub struct SceneLightMix {
 
 impl Default for SceneLightMix {
     fn default() -> Self {
-        Self { strength: [1.0; 12] }
+        Self {
+            strength: [1.0; 12],
+        }
     }
 }
 
@@ -1269,7 +1309,11 @@ pub enum RenderMode {
 
 impl LookSettings {
     pub fn clock_source(&self) -> ClockSource {
-        self.clock.unwrap_or(if self.override_time_of_day { ClockSource::Manual } else { ClockSource::Replay })
+        self.clock.unwrap_or(if self.override_time_of_day {
+            ClockSource::Manual
+        } else {
+            ClockSource::Replay
+        })
     }
 
     pub fn from_preset(preset: LookPresetKind) -> Self {
@@ -1859,11 +1903,8 @@ mod tests {
         assert!(total > 100_000);
 
         let start = output_time_to_replay_tick(0.0, &proj.timeline, total);
-        let end = output_time_to_replay_tick(
-            proj.timeline.target_duration_secs,
-            &proj.timeline,
-            total,
-        );
+        let end =
+            output_time_to_replay_tick(proj.timeline.target_duration_secs, &proj.timeline, total);
         assert!((start - 0.0).abs() < 1e-6);
         assert!((end - total as f64).abs() < 1e-3);
 
@@ -1984,7 +2025,10 @@ mod tests {
         proj.save_to_file(&tmp).expect("save_to_file");
         let loaded = StageProject::load_from_file(&tmp).expect("load_from_file");
         assert_eq!(loaded.name, proj.name);
-        assert_eq!(loaded.timeline.time_remap.len(), proj.timeline.time_remap.len());
+        assert_eq!(
+            loaded.timeline.time_remap.len(),
+            proj.timeline.time_remap.len()
+        );
         let _ = std::fs::remove_file(&tmp);
     }
 

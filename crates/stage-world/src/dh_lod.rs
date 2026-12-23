@@ -39,8 +39,7 @@ impl DistantHorizonsInfo {
             .iter()
             .filter(|db| db.sqlite_header_valid)
             .max_by_key(|db| {
-                let overworld_bonus =
-                    u8::from(db.dimension_hint.as_deref() == Some("overworld"));
+                let overworld_bonus = u8::from(db.dimension_hint.as_deref() == Some("overworld"));
                 (overworld_bonus, db.size_bytes)
             })
     }

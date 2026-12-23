@@ -440,7 +440,9 @@ impl VirtualTimelinePlayer {
         }
         let clamped = global_tick.min(self.total_ticks);
         for (idx, clip) in self.clips.iter().enumerate() {
-            let end = clip.global_start_tick.saturating_add(clip.effective_ticks());
+            let end = clip
+                .global_start_tick
+                .saturating_add(clip.effective_ticks());
             if clamped < end || idx + 1 == self.clips.len() {
                 let offset_in_clip = clamped.saturating_sub(clip.global_start_tick);
                 let local = clip
@@ -640,7 +642,8 @@ impl VirtualTimelinePlayer {
         }
 
         // 3. Materialize coalesced chunk loads in parallel via Rayon, skipping already-loaded cache_idx!
-        let (loaded_chunks, deduped) = self.materialize_seek_batch(target_clip_idx, full_reset, &mut batch);
+        let (loaded_chunks, deduped) =
+            self.materialize_seek_batch(target_clip_idx, full_reset, &mut batch);
         self.last_seek_deduped_chunks = deduped;
         let previous_tick = self.current_global_tick.replace(clamped_global);
         self.keep_clip_warm(target_clip_idx);
@@ -1374,7 +1377,10 @@ impl VirtualTimelinePlayer {
             .map(|p| p.username.clone())
             .filter(|s| !s.is_empty())
             .or(if name.is_empty() { None } else { Some(name) });
-        let resolved_skin = prof.as_ref().and_then(|p| p.skin_hash.clone()).or(skin_hash);
+        let resolved_skin = prof
+            .as_ref()
+            .and_then(|p| p.skin_hash.clone())
+            .or(skin_hash);
         let resolved_slim = prof.as_ref().map(|p| p.slim_arms).unwrap_or(slim_arms);
 
         let entity_id = self.local_player_entity_id.unwrap_or(-1);
@@ -1537,8 +1543,7 @@ impl VirtualTimelinePlayer {
         let ckey = bu.chunk_pos();
         self.loaded_cache_by_coord.remove(&ckey);
         if let Some(ops) = undo_ops {
-            let restore_state =
-                self.lookup_current_block_state(clip_idx, bu.x, bu.y, bu.z, batch);
+            let restore_state = self.lookup_current_block_state(clip_idx, bu.x, bu.y, bu.z, batch);
             let prev_override = self
                 .block_overrides
                 .entry(ckey)
@@ -1947,7 +1952,8 @@ mod tests {
 
     #[test]
     fn real_replay_26_1_1_large_archive_fast_open_decode_and_backward_seek() {
-        let large_zip = PathBuf::from(r"F:\bestes_projekt_1.19\flashback\data\2026-08-05T21_33.zip");
+        let large_zip =
+            PathBuf::from(r"F:\bestes_projekt_1.19\flashback\data\2026-08-05T21_33.zip");
         if !large_zip.is_file() {
             eprintln!("Skipping 2.15GB MC 26.1.1 test (file not present)");
             return;
@@ -1970,7 +1976,11 @@ mod tests {
             (pov0.position.x - 1583.93).abs() < 10.0 && (pov0.position.z - 4931.59).abs() < 10.0
         );
         let players = player.player_entities();
-        assert!(players.iter().any(|p| p.username.as_deref() == Some("rablco")));
+        assert!(
+            players
+                .iter()
+                .any(|p| p.username.as_deref() == Some("rablco"))
+        );
 
         let d60 = player.seek_to_tick(60).expect("seek(60)");
         assert!(!d60.full_reset);
@@ -2015,8 +2025,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads a local 2 GB replay; run with --ignored"]
     fn bench_timelapse_60_steps_across_2gb_replay() {
-        let large_zip = PathBuf::from(r"F:\bestes_projekt_1.19\flashback\data\2026-08-05T21_33.zip");
+        let large_zip =
+            PathBuf::from(r"F:\bestes_projekt_1.19\flashback\data\2026-08-05T21_33.zip");
         if !large_zip.is_file() {
             eprintln!("Skipping 60-step 2.15GB playback benchmark (file not present)");
             return;
@@ -2049,7 +2061,10 @@ mod tests {
             step_times_ms.push(ms);
             total_decoded += delta.loaded_chunks.len();
             total_deduped += player.last_seek_deduped_chunks();
-            assert!(!delta.full_reset, "same-clip timelapse step must not full_reset");
+            assert!(
+                !delta.full_reset,
+                "same-clip timelapse step must not full_reset"
+            );
         }
 
         let total_ms = t_bench.elapsed().as_secs_f64() * 1000.0;
@@ -2059,7 +2074,10 @@ mod tests {
         let p95 = sorted[(sorted.len() * 95) / 100];
         let max_ms = sorted.last().copied().unwrap_or(0.0);
 
-        assert!(total_deduped > 0, "expected cross-segment cache_idx dedup savings");
+        assert!(
+            total_deduped > 0,
+            "expected cross-segment cache_idx dedup savings"
+        );
 
         eprintln!(
             "BENCH 60-STEP TIMELAPSE (2.15GB, {} ticks): open={}ms, total={:.1}ms, avg={:.1}ms/step, p50={:.1}ms, p95={:.1}ms, max={:.1}ms, decoded_chunks={}, deduped_chunks={}",

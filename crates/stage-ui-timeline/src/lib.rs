@@ -11,8 +11,10 @@ use stage_types::{
     format_replay_hms, format_timecode, output_time_to_replay_tick,
 };
 
-use crate::theme::{self, ButtonTone, Palette, with_alpha};
-use crate::timeline_history::TimelineHistory;
+pub mod timeline_history;
+
+use stage_ui::{self as theme, ButtonTone, Palette, with_alpha};
+use timeline_history::TimelineHistory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineSelection {

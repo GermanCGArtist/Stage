@@ -378,16 +378,20 @@ impl FlashbackArchive {
                 bucket_entries.insert(0, name);
             } else if let Some(rest) = name.strip_prefix("level_chunk_caches/") {
                 if !rest.is_empty()
-                    && let Ok(idx) = rest.parse::<u32>() {
-                        bucket_entries.insert(idx, name);
-                    }
+                    && let Ok(idx) = rest.parse::<u32>()
+                {
+                    bucket_entries.insert(idx, name);
+                }
             } else if parse_segment_index(&name).is_some() {
                 discovered_segments.push(name);
             }
         }
 
         // If `level_chunk_caches/*` exists alongside legacy, prefer numbered buckets.
-        if bucket_entries.values().any(|v| v.starts_with("level_chunk_caches/")) {
+        if bucket_entries
+            .values()
+            .any(|v| v.starts_with("level_chunk_caches/"))
+        {
             is_legacy_cache = false;
         }
 
@@ -429,9 +433,10 @@ impl FlashbackArchive {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if let Ok(m) = entry.metadata()
-                    && m.is_file() {
-                        file_size_bytes = file_size_bytes.saturating_add(m.len());
-                    }
+                    && m.is_file()
+                {
+                    file_size_bytes = file_size_bytes.saturating_add(m.len());
+                }
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
                     if p.is_file() && name == "level_chunk_cache" {
                         is_legacy_cache = true;
@@ -445,21 +450,23 @@ impl FlashbackArchive {
 
         let caches_dir = dir.join("level_chunk_caches");
         if caches_dir.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&caches_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        if let Ok(m) = entry.metadata() {
-                            file_size_bytes = file_size_bytes.saturating_add(m.len());
-                        }
-                        if let Some(name) = p.file_name().and_then(|s| s.to_str())
-                            && let Ok(idx) = name.parse::<u32>() {
-                                is_legacy_cache = false;
-                                bucket_entries.insert(idx, format!("level_chunk_caches/{name}"));
-                            }
+            && let Ok(entries) = std::fs::read_dir(&caches_dir)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Ok(m) = entry.metadata() {
+                        file_size_bytes = file_size_bytes.saturating_add(m.len());
+                    }
+                    if let Some(name) = p.file_name().and_then(|s| s.to_str())
+                        && let Ok(idx) = name.parse::<u32>()
+                    {
+                        is_legacy_cache = false;
+                        bucket_entries.insert(idx, format!("level_chunk_caches/{name}"));
                     }
                 }
             }
+        }
 
         let metadata = finalize_metadata(meta_raw, &discovered_segments);
 
@@ -536,7 +543,9 @@ impl FlashbackArchive {
 
         let raw = self.read_entry_bytes(&seg_info.file_name)?;
         let parsed = Arc::new(parse_flashback_segment(segment_idx, raw)?);
-        self.cache.lock().insert_segment(segment_idx, Arc::clone(&parsed));
+        self.cache
+            .lock()
+            .insert_segment(segment_idx, Arc::clone(&parsed));
         Ok(parsed)
     }
 
@@ -802,7 +811,9 @@ impl FlashbackArchive {
 
     /// Read optional `icon.png` bytes from the archive.
     pub fn read_icon_png(&self) -> Option<Vec<u8>> {
-        self.read_entry_bytes("icon.png").ok().filter(|b| !b.is_empty())
+        self.read_entry_bytes("icon.png")
+            .ok()
+            .filter(|b| !b.is_empty())
     }
 
     /// Current LRU bucket cache statistics.
@@ -850,7 +861,8 @@ fn index_bucket_in_memory(buf: &[u8]) -> Result<Vec<(u32, u32)>> {
                 "Truncated 4-byte length prefix in chunk cache bucket".into(),
             ));
         }
-        let pkt_len = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        let pkt_len =
+            u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
         pos += 4;
         if pkt_len > MAX_PACKET_BYTES {
             return Err(ReplayError::Format(format!(
@@ -1148,14 +1160,14 @@ fn finalize_metadata(
             .collect();
     }
 
-    entries.sort_by(|(a, _), (b, _)| {
-        match (parse_segment_index(a), parse_segment_index(b)) {
+    entries.sort_by(
+        |(a, _), (b, _)| match (parse_segment_index(a), parse_segment_index(b)) {
             (Some(ia), Some(ib)) => ia.cmp(&ib),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => a.cmp(b),
-        }
-    });
+        },
+    );
 
     let mut segments = Vec::with_capacity(entries.len());
     let mut cursor = 0u64;
@@ -1290,8 +1302,8 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Result<i32> {
 mod tests {
     use super::*;
     use std::io::Write;
-    use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
 
     fn write_varint(out: &mut Vec<u8>, value: i32) {
         let mut v = value as u32;
@@ -1360,7 +1372,10 @@ mod tests {
             }
         }"#;
         let seg0 = build_segment(
-            &["flashback:action/level_chunk_cached", "flashback:action/next_tick"],
+            &[
+                "flashback:action/level_chunk_cached",
+                "flashback:action/next_tick",
+            ],
             &[(0, &[0x00])],
             &[(1, &[])],
         );

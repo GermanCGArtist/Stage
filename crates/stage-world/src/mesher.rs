@@ -108,8 +108,14 @@ impl MeshBufferData {
         let base = self.vertices.len() as u32;
         self.vertices.extend_from_slice(&verts);
         if flip_diagonal {
-            self.indices
-                .extend_from_slice(&[base + 1, base + 2, base + 3, base + 1, base + 3, base]);
+            self.indices.extend_from_slice(&[
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 1,
+                base + 3,
+                base,
+            ]);
         } else {
             self.indices
                 .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -414,17 +420,8 @@ fn mesh_section_direction_greedy(
                 }
 
                 emit_greedy_quad(
-                    dir,
-                    d,
-                    u as i32,
-                    v as i32,
-                    w as i32,
-                    h as i32,
-                    origin_x,
-                    sec_base_y,
-                    origin_z,
-                    cell,
-                    upload,
+                    dir, d, u as i32, v as i32, w as i32, h as i32, origin_x, sec_base_y, origin_z,
+                    cell, upload,
                 );
 
                 u += w;
@@ -438,9 +435,9 @@ fn mesh_section_direction_greedy(
 #[inline]
 fn slice_to_local(dir: FaceDir, d: i32, u: i32, v: i32) -> (i32, i32, i32) {
     match dir {
-        FaceDir::Up => (u, d, v),            // +U=+X, +V=+Z
-        FaceDir::Down => (u, d, 15 - v),     // +U=+X, +V=-Z
-        FaceDir::South => (u, 15 - v, d),    // +U=+X, +V=-Y
+        FaceDir::Up => (u, d, v),              // +U=+X, +V=+Z
+        FaceDir::Down => (u, d, 15 - v),       // +U=+X, +V=-Z
+        FaceDir::South => (u, 15 - v, d),      // +U=+X, +V=-Y
         FaceDir::North => (15 - u, 15 - v, d), // +U=-X, +V=-Y
         FaceDir::East => (d, 15 - v, 15 - u),  // +U=-Z, +V=-Y
         FaceDir::West => (d, 15 - v, u),       // +U=+Z, +V=-Y
@@ -496,9 +493,9 @@ fn compute_face_ao4(
     let v_pos = occ(0, 1);
 
     let c0 = vertex_ao(u_neg, v_neg, occ(-1, -1)); // top-left (-u, -v)
-    let c1 = vertex_ao(u_neg, v_pos, occ(-1, 1));  // bottom-left (-u, +v)
-    let c2 = vertex_ao(u_pos, v_pos, occ(1, 1));   // bottom-right (+u, +v)
-    let c3 = vertex_ao(u_pos, v_neg, occ(1, -1));  // top-right (+u, -v)
+    let c1 = vertex_ao(u_neg, v_pos, occ(-1, 1)); // bottom-left (-u, +v)
+    let c2 = vertex_ao(u_pos, v_pos, occ(1, 1)); // bottom-right (+u, +v)
+    let c3 = vertex_ao(u_pos, v_neg, occ(1, -1)); // top-right (+u, -v)
 
     c0 | (c1 << 2) | (c2 << 4) | (c3 << 6)
 }
@@ -652,13 +649,17 @@ fn emit_greedy_quad(
     let normal_id = dir as u8;
     let verts = [0usize, 1, 2, 3].map(|i| TerrainVertex {
         pos: positions[i],
-        normal_ao_light: TerrainVertex::with_light_sources(TerrainVertex::pack_normal_ao_light(
-            normal_id,
-            AO_TABLE[ao_levels[i] as usize],
-            cell.block_light,
-            cell.sky_light,
-            cell.flags,
-        ), cell.emitter, cell.baked_source),
+        normal_ao_light: TerrainVertex::with_light_sources(
+            TerrainVertex::pack_normal_ao_light(
+                normal_id,
+                AO_TABLE[ao_levels[i] as usize],
+                cell.block_light,
+                cell.sky_light,
+                cell.flags,
+            ),
+            cell.emitter,
+            cell.baked_source,
+        ),
         uv_tile: [uvs[i][0], uvs[i][1], tile_f],
         tint_emissive: cell.tint_emissive,
     });
@@ -752,19 +753,17 @@ fn emit_custom_block_quads(
                 by + q.positions[i][1],
                 bz + q.positions[i][2],
             ],
-            normal_ao_light: TerrainVertex::with_light_sources(TerrainVertex::pack_normal_ao_light(
-                q.normal_id,
-                ao_bytes[i],
-                bl,
-                sl,
-                flags,
-            ), emitter, baked_source),
+            normal_ao_light: TerrainVertex::with_light_sources(
+                TerrainVertex::pack_normal_ao_light(q.normal_id, ao_bytes[i], bl, sl, flags),
+                emitter,
+                baked_source,
+            ),
             uv_tile: [q.uvs[i][0], q.uvs[i][1], tile_f],
             tint_emissive,
         });
 
-        let flip = (ao_bytes[0] as u16 + ao_bytes[2] as u16)
-            < (ao_bytes[1] as u16 + ao_bytes[3] as u16);
+        let flip =
+            (ao_bytes[0] as u16 + ao_bytes[2] as u16) < (ao_bytes[1] as u16 + ao_bytes[3] as u16);
         buf.push_quad(verts, flip);
     }
 }

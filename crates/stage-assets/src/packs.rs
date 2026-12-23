@@ -259,9 +259,18 @@ fn open_pack_layer(path: &Path, is_vanilla: bool) -> Result<PackLayer> {
         let mut has_lab_pbr = false;
         let mut block_texture_count = 0usize;
         let mut size_bytes = 0u64;
-        let tex_dir = path.join("assets").join("minecraft").join("textures").join("block");
+        let tex_dir = path
+            .join("assets")
+            .join("minecraft")
+            .join("textures")
+            .join("block");
         if tex_dir.is_dir() {
-            scan_dir_stats(&tex_dir, &mut has_lab_pbr, &mut block_texture_count, &mut size_bytes);
+            scan_dir_stats(
+                &tex_dir,
+                &mut has_lab_pbr,
+                &mut block_texture_count,
+                &mut size_bytes,
+            );
         }
         return Ok(PackLayer {
             info: PackLayerInfo {

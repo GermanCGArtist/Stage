@@ -2,16 +2,26 @@
 resolver = "2"
 members = [
     "crates/stage-types",
-    "crates/stage-gui",
     "crates/stage-replay",
     "crates/stage-assets",
     "crates/stage-world",
     "crates/stage-render",
     "crates/stage-encode",
+    "crates/stage-session",
+    "crates/stage-ui",
+    "crates/stage-ui-timeline",
+    "crates/stage-ui-viewport",
+    "crates/stage-ui-inspector",
+    "crates/stage-ui-left-rail",
+    "crates/stage-ui-modals",
+    "crates/stage-gui",
+    "crates/stage-resolve-worker",
 ]
 
 [workspace.package]
-version = "0.3.0"
+# The release number, used only by the binaries (stage-gui, stage-resolve-worker).
+# Library crates stay at 0.0.0 so a new release does not rebuild them.
+version = "0.3.1"
 edition = "2024"
 license = "MIT"
 
@@ -35,5 +45,9 @@ rayon = "1.10"
 hashbrown = "0.15"
 parking_lot = "0.12"
 rfd = "0.15"
-directories = "6.0"
 crossbeam-channel = "0.5"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+self-replace = "1"
+semver = "1"
+sha2 = "0.10"
+tempfile = "3"

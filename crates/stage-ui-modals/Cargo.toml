@@ -1,0 +1,14 @@
+[package]
+name = "stage-ui-modals"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+stage-types = { path = "../stage-types" }
+stage-encode = { path = "../stage-encode" }
+stage-ui = { path = "../stage-ui" }
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true

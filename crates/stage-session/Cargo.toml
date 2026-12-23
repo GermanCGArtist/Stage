@@ -1,0 +1,26 @@
+[package]
+name = "stage-session"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+bundled-ffmpeg = ["dep:sha2", "dep:tempfile"]
+
+[dependencies]
+stage-types = { path = "../stage-types" }
+stage-replay = { path = "../stage-replay" }
+stage-assets = { path = "../stage-assets" }
+stage-world = { path = "../stage-world" }
+stage-render = { path = "../stage-render" }
+stage-encode = { path = "../stage-encode" }
+anyhow.workspace = true
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+glam.workspace = true
+parking_lot.workspace = true
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+tracing.workspace = true
+wgpu.workspace = true

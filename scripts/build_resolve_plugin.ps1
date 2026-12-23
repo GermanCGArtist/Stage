@@ -68,7 +68,7 @@ if (!$Probe) {
     $env:STAGE_RESOLVE_VERSION = $version
     # Windows PowerShell treats cargo's progress on stderr as an error record.
     $ErrorActionPreference = 'Continue'
-    & cargo build --manifest-path (Join-Path $repo 'Cargo.toml') --target-dir (Join-Path $repo 'target') --locked --release -p stage-gui --features resolve-worker --bin stage-resolve-worker
+    & cargo build --manifest-path (Join-Path $repo 'Cargo.toml') --target-dir (Join-Path $repo 'target') --locked --release -p stage-resolve-worker --bin stage-resolve-worker
     $ErrorActionPreference = 'Stop'
     if ($LASTEXITCODE -ne 0) {
         throw "Stage worker build failed with exit code $LASTEXITCODE."

@@ -58,7 +58,15 @@ Vibrant Visuals includes adjustable bloom, directional light streaks, lens flare
 
 ## Update Stage
 
-Stage checks GitHub Releases on startup. Open **Updates** to check again or install an available build. The updater verifies the download against GitHub's SHA-256 digest and replaces the running executable for the next launch. Save your project and restart Stage after installation.
+Stage checks GitHub Releases on startup. Open **Updates** to check again or install an available build. The updater verifies the download against GitHub's SHA-256 digest and replaces the running executable for the next launch. Save your project and restart Stage after installation. Set `STAGE_GITHUB_TOKEN` (or `GITHUB_TOKEN`) if you hit GitHub's unauthenticated rate limit.
+
+## Architecture
+
+Stage is organized as 15 Rust crates in one workspace so editing a UI panel or bumping the release version only rebuilds what changed:
+
+- **Core libraries (`version = "0.0.0"`):** `stage-types`, `stage-replay`, `stage-assets`, `stage-world`, `stage-render`, `stage-encode`, `stage-session`.
+- **UI libraries (`version = "0.0.0"`):** `stage-ui` (theme & shared widgets), `stage-ui-timeline`, `stage-ui-viewport`, `stage-ui-inspector`, `stage-ui-left-rail`, `stage-ui-modals`.
+- **Binaries (`version.workspace = true`):** `stage-gui` (`stage`) and `stage-resolve-worker`.
 
 ## Build from source
 
@@ -68,6 +76,8 @@ Install stable Rust, then run:
 cargo build --locked --release -p stage-gui
 ```
 
-On Windows, run `target\release\stage.exe`. A regular Cargo build uses an FFmpeg already installed on your system. To reproduce the bundled build, run `bash scripts/build_ffmpeg.sh target/bundled-ffmpeg` with the native compiler, CMake, Ninja, GNU Make, NASM, and pkg-config, then set `STAGE_BUNDLED_FFMPEG` to the absolute path of the resulting executable before running Cargo.
+On Windows, run `target\release\stage.exe`. Windows release builds statically link the MSVC CRT (`.cargo/config.toml`). A regular Cargo build uses an FFmpeg already installed on your system. To reproduce the bundled build, run `bash scripts/build_ffmpeg.sh target/bundled-ffmpeg` with the native compiler, CMake, Ninja, GNU Make, NASM, and pkg-config, then set `STAGE_BUNDLED_FFMPEG` to the absolute path of the resulting executable and pass `--features stage-session/bundled-ffmpeg` to Cargo.
+
+CI checks (`fmt`, strict Clippy with `-D warnings`, and locked workspace tests) live in [ci.yml](.github/workflows/ci.yml). Tag releases reuse warmed dependency caches from [release-cache.yml](.github/workflows/release-cache.yml) and cached FFmpeg bundles in [release.yml](.github/workflows/release.yml).
 
 The binary is in `target/release/`. On Linux, install the desktop build dependencies used by [the release workflow](.github/workflows/release.yml).

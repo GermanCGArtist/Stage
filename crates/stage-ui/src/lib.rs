@@ -508,7 +508,8 @@ pub fn paint_dot_grid_backdrop(ctx: &egui::Context, palette: &Palette) {
         Pos2::ZERO,
         Pos2::new(rect.width() / 16.0, rect.height() / 16.0),
     );
-    let dot_rect = RectShape::filled(rect, CornerRadius::ZERO, palette.dot).with_texture(tex.id(), uv);
+    let dot_rect =
+        RectShape::filled(rect, CornerRadius::ZERO, palette.dot).with_texture(tex.id(), uv);
     painter.add(Shape::Rect(dot_rect));
 }
 
@@ -781,7 +782,11 @@ pub fn term_toggle(
     accent: Color32,
 ) -> Response {
     let text = if label.is_empty() {
-        if *on { "[x]".to_string() } else { "[ ]".to_string() }
+        if *on {
+            "[x]".to_string()
+        } else {
+            "[ ]".to_string()
+        }
     } else if *on {
         format!("[x] {label}")
     } else {
@@ -834,7 +839,11 @@ pub fn term_toggle(
         );
 
         let draw_text = if label.is_empty() {
-            if *on { "[x]".to_string() } else { "[ ]".to_string() }
+            if *on {
+                "[x]".to_string()
+            } else {
+                "[ ]".to_string()
+            }
         } else if *on {
             format!("[x] {label}")
         } else {
@@ -866,7 +875,8 @@ pub fn paint_pixel_meter_in_rect(
     let filled = ((frac.clamp(0.0, 1.0) * segs as f32).round() as usize).min(segs);
     for i in 0..segs {
         let x0 = rect.left() + i as f32 * (seg_w + gap);
-        let seg_rect = Rect::from_min_size(Pos2::new(x0, rect.top()), Vec2::new(seg_w, rect.height()));
+        let seg_rect =
+            Rect::from_min_size(Pos2::new(x0, rect.top()), Vec2::new(seg_w, rect.height()));
         let col = if i < filled { fill_col } else { empty_col };
         painter.rect_filled(seg_rect, CornerRadius::ZERO, col);
     }
@@ -929,7 +939,7 @@ pub fn paint_stage_emblem(ui: &mut egui::Ui, _palette: &Palette, size: f32) {
 
 /// The application mark used in the title area and for the native window.
 pub fn build_window_icon() -> IconData {
-    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+    eframe::icon_data::from_png_bytes(include_bytes!("../../stage-gui/assets/icon.png"))
         .expect("the application logo must be a valid PNG")
 }
 

@@ -191,10 +191,22 @@ fn client() -> Result<Client> {
         .build()?)
 }
 
+fn github_token() -> Option<String> {
+    std::env::var("STAGE_GITHUB_TOKEN")
+        .or_else(|_| std::env::var("GITHUB_TOKEN"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 fn check_release() -> Result<CheckResult> {
-    let response = client()?
+    let mut request = client()?
         .get(LATEST)
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", "application/vnd.github+json");
+    if let Some(token) = github_token() {
+        request = request.bearer_auth(token);
+    }
+    let response = request
         .send()
         .context("Could not check for Stage updates")?;
     if response.status() == StatusCode::NOT_FOUND {

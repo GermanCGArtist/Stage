@@ -97,7 +97,9 @@ impl ReplayFeed {
         let job = std::thread::Builder::new()
             .name("stage-next-frame".into())
             .spawn(move || {
-                let mut player = receive.recv().expect("the player is sent right after spawning");
+                let mut player = receive
+                    .recv()
+                    .expect("the player is sent right after spawning");
                 let step = read_step(&mut player, tick);
                 (player, step)
             });

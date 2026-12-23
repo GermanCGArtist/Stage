@@ -109,12 +109,7 @@ impl PlayerSkinBank {
     }
 
     /// Inserts or replaces a skin texture by normalized key. Returns its `u32` layer index.
-    pub fn insert_or_replace(
-        &mut self,
-        key: &str,
-        rgba64x64: Vec<u8>,
-        slim_default: bool,
-    ) -> u32 {
+    pub fn insert_or_replace(&mut self, key: &str, rgba64x64: Vec<u8>, slim_default: bool) -> u32 {
         debug_assert_eq!(rgba64x64.len(), SKIN_RGBA_BYTES);
         let norm = normalize_skin_hash(key);
         if let Some(&existing_id) = self.key_to_id.get(&norm) {
@@ -304,13 +299,41 @@ pub fn load_player_skins_from_packs(packs: &AssetPackStack) -> PlayerSkinBank {
 
     // Load other modern vanilla default skins (ari, efe, kai, makena, noor, sunny, zuri)
     const EXTRA_VANILLA: &[(&str, &str, bool)] = &[
-        ("ari", "assets/minecraft/textures/entity/player/wide/ari.png", false),
-        ("efe", "assets/minecraft/textures/entity/player/slim/efe.png", true),
-        ("kai", "assets/minecraft/textures/entity/player/wide/kai.png", false),
-        ("makena", "assets/minecraft/textures/entity/player/slim/makena.png", true),
-        ("noor", "assets/minecraft/textures/entity/player/slim/noor.png", true),
-        ("sunny", "assets/minecraft/textures/entity/player/wide/sunny.png", false),
-        ("zuri", "assets/minecraft/textures/entity/player/wide/zuri.png", false),
+        (
+            "ari",
+            "assets/minecraft/textures/entity/player/wide/ari.png",
+            false,
+        ),
+        (
+            "efe",
+            "assets/minecraft/textures/entity/player/slim/efe.png",
+            true,
+        ),
+        (
+            "kai",
+            "assets/minecraft/textures/entity/player/wide/kai.png",
+            false,
+        ),
+        (
+            "makena",
+            "assets/minecraft/textures/entity/player/slim/makena.png",
+            true,
+        ),
+        (
+            "noor",
+            "assets/minecraft/textures/entity/player/slim/noor.png",
+            true,
+        ),
+        (
+            "sunny",
+            "assets/minecraft/textures/entity/player/wide/sunny.png",
+            false,
+        ),
+        (
+            "zuri",
+            "assets/minecraft/textures/entity/player/wide/zuri.png",
+            false,
+        ),
     ];
     for &(name, rel_path, slim) in EXTRA_VANILLA {
         if let Some(bytes) = packs.read_bytes(rel_path)
@@ -354,7 +377,9 @@ pub fn default_skin_cache_roots() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            let app_support = PathBuf::from(&home).join("Library").join("Application Support");
+            let app_support = PathBuf::from(&home)
+                .join("Library")
+                .join("Application Support");
             roots.push(app_support.join("minecraft").join("assets").join("skins"));
             roots.push(
                 app_support

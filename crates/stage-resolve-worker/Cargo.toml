@@ -1,0 +1,25 @@
+[package]
+name = "stage-resolve-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stage-resolve-worker"
+path = "src/main.rs"
+
+[dependencies]
+stage-types = { path = "../stage-types" }
+stage-replay = { path = "../stage-replay" }
+stage-assets = { path = "../stage-assets" }
+stage-world = { path = "../stage-world" }
+stage-render = { path = "../stage-render" }
+stage-encode = { path = "../stage-encode" }
+stage-session = { path = "../stage-session" }
+anyhow.workspace = true
+glam.workspace = true
+reqwest.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

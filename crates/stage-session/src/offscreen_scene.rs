@@ -11,8 +11,8 @@ use stage_render::{
 };
 use stage_replay::{EntitySnapshot, VirtualTimelinePlayer};
 use stage_types::{
-    CameraPose, ClipSourceKind, ExportSettings, LensEffects, LookPresetKind, LookSettings, RenderMode,
-    SceneVisibility, StageProject, TonemapperKind, VisualStyle, evaluate_camera_track,
+    CameraPose, ClipSourceKind, ExportSettings, LensEffects, LookPresetKind, LookSettings,
+    RenderMode, SceneVisibility, StageProject, TonemapperKind, VisualStyle, evaluate_camera_track,
     output_time_to_replay_tick,
 };
 use stage_world::{SavedWorld, WorldMeshManager};
@@ -25,7 +25,7 @@ use crate::session::{
 
 /// Per-frame overrides applied on top of a Stage project. The defaults leave the project unchanged.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FrameAdjustments {
+pub struct FrameAdjustments {
     pub position: Vec3,
     pub yaw: f32,
     pub pitch: f32,
@@ -58,7 +58,7 @@ pub(crate) struct FrameAdjustments {
 
 /// Anti-aliasing and motion blur of one frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FrameSampling {
+pub struct FrameSampling {
     pub samples: u32,
     /// How long the shutter is open, in seconds of the project's timeline.
     pub shutter_secs: f64,
@@ -263,7 +263,7 @@ impl FrameAdjustments {
 }
 
 /// Minecraft assets that a caller loaded ahead of time, for example to reuse them across reloads.
-pub(crate) struct LoadedAssets {
+pub struct LoadedAssets {
     pub atlas: Arc<TextureAtlas>,
     pub visuals: Arc<BlockRegistryVisuals>,
     pub skins: PlayerSkinBank,
@@ -277,7 +277,7 @@ struct ReplayScene {
     sky: Option<(f32, f32)>,
 }
 
-pub(crate) struct OffscreenScene {
+pub struct OffscreenScene {
     pub gpu: HeadlessGpuContext,
     pub renderer: StageRenderer,
     replay: Option<ReplayScene>,
@@ -294,7 +294,7 @@ impl OffscreenScene {
         Self::with_replay(project, cached_assets, skins, None, || Ok(None))
     }
 
-    pub(crate) fn with_replay(
+    pub fn with_replay(
         project: &StageProject,
         cached_assets: Option<(Arc<TextureAtlas>, Arc<BlockRegistryVisuals>)>,
         mut skins: PlayerSkinBank,
@@ -515,7 +515,11 @@ mod tests {
         let mut project = StageProject::demo_citadel();
         project.camera_tracks.clear();
         let adjustments = FrameAdjustments::default();
-        assert!(adjustments.shutter_path(&project, 5.0, &blurred(4)).is_empty());
+        assert!(
+            adjustments
+                .shutter_path(&project, 5.0, &blurred(4))
+                .is_empty()
+        );
         let mut sampling = blurred(4);
         sampling.drift[0] = 8.0;
         let path = adjustments.shutter_path(&project, 5.0, &sampling);
@@ -532,9 +536,13 @@ mod tests {
             return;
         };
         let (width, height) = (320, 180);
-        let mut ring =
-            GpuReadbackRing::new(&scene.gpu.device, width, height, PixelOutputFormat::Rgba8Sdr)
-                .expect("readback");
+        let mut ring = GpuReadbackRing::new(
+            &scene.gpu.device,
+            width,
+            height,
+            PixelOutputFormat::Rgba8Sdr,
+        )
+        .expect("readback");
         let mut shoot = |sampling: FrameSampling| {
             let frame = scene
                 .prepare_frame(&project, 5.0, Default::default(), sampling, || false)
@@ -547,9 +555,8 @@ mod tests {
             ring.convert_and_read(device, queue, texture, ConversionParams::default())
                 .expect("pixels")
         };
-        let mean = |pixels: &[u8]| {
-            pixels.iter().map(|v| f64::from(*v)).sum::<f64>() / pixels.len() as f64
-        };
+        let mean =
+            |pixels: &[u8]| pixels.iter().map(|v| f64::from(*v)).sum::<f64>() / pixels.len() as f64;
         let roughness = |pixels: &[u8]| {
             pixels
                 .windows(5)

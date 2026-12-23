@@ -205,7 +205,12 @@ pub fn default_mub_replays_dir() -> Option<PathBuf> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(xdg).join("ModsUndBots").join("data").join("replays"));
+            return Some(
+                PathBuf::from(xdg)
+                    .join("ModsUndBots")
+                    .join("data")
+                    .join("replays"),
+            );
         }
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             return Some(
@@ -246,13 +251,7 @@ pub fn scan_mub_replays_dir(replays_root: &Path) -> Result<Vec<MubReplaySession>
     let mut seen_zips: HashSet<PathBuf> = HashSet::new();
 
     if raw_dir.is_dir() {
-        collect_sidecars(
-            &raw_dir,
-            0,
-            2,
-            &mut raw_clips_by_session,
-            &mut seen_zips,
-        );
+        collect_sidecars(&raw_dir, 0, 2, &mut raw_clips_by_session, &mut seen_zips);
         // Also pick up any standalone .zip inside raw/<session>/ without a sidecar
         collect_orphan_raw_zips(&raw_dir, &mut raw_clips_by_session, &mut seen_zips);
     } else {
@@ -349,65 +348,66 @@ pub fn scan_mub_replays_dir(replays_root: &Path) -> Result<Vec<MubReplaySession>
     // 2. Scan spliced/*.zip
     let spliced_dir = replays_root.join("spliced");
     if spliced_dir.is_dir()
-        && let Ok(entries) = std::fs::read_dir(&spliced_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let is_zip = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-                if !is_zip {
-                    continue;
-                }
-                if let Ok(archive) = FlashbackArchive::open(&path) {
-                    let meta = archive.metadata();
-                    let stem = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("spliced")
-                        .to_string();
-                    let name = if meta.name.is_empty() {
-                        stem.clone()
-                    } else {
-                        meta.name.clone()
-                    };
-                    let clip = MubClipSummary {
-                        clip_id: stem.clone(),
-                        zip_path: path.clone(),
-                        sidecar_path: None,
-                        segment_seq: 1,
-                        slot_id: "spliced".into(),
-                        bot_name: "spliced".into(),
-                        mc_version: meta.version_string.clone(),
-                        data_version: meta.data_version.max(0) as u32,
-                        dimension: String::new(),
-                        duration_ticks: meta.total_ticks,
-                        file_size_bytes: archive.file_size_bytes(),
-                        start_utc_ms: 0,
-                        end_utc_ms: 0,
-                        zip_exists: true,
-                    };
-                    sessions.push(MubReplaySession {
-                        session_id: format!("spliced:{stem}"),
-                        job_id: String::new(),
-                        project_name: name,
-                        mc_version: meta.version_string.clone(),
-                        dimension: String::new(),
-                        is_spliced: true,
-                        total_ticks: meta.total_ticks,
-                        total_bytes: archive.file_size_bytes(),
-                        bots: Vec::new(),
-                        start_utc_ms: 0,
-                        end_utc_ms: 0,
-                        raw_dir: Some(spliced_dir.clone()),
-                        clips: vec![clip],
-                    });
-                }
+        && let Ok(entries) = std::fs::read_dir(&spliced_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_zip = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+            if !is_zip {
+                continue;
+            }
+            if let Ok(archive) = FlashbackArchive::open(&path) {
+                let meta = archive.metadata();
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("spliced")
+                    .to_string();
+                let name = if meta.name.is_empty() {
+                    stem.clone()
+                } else {
+                    meta.name.clone()
+                };
+                let clip = MubClipSummary {
+                    clip_id: stem.clone(),
+                    zip_path: path.clone(),
+                    sidecar_path: None,
+                    segment_seq: 1,
+                    slot_id: "spliced".into(),
+                    bot_name: "spliced".into(),
+                    mc_version: meta.version_string.clone(),
+                    data_version: meta.data_version.max(0) as u32,
+                    dimension: String::new(),
+                    duration_ticks: meta.total_ticks,
+                    file_size_bytes: archive.file_size_bytes(),
+                    start_utc_ms: 0,
+                    end_utc_ms: 0,
+                    zip_exists: true,
+                };
+                sessions.push(MubReplaySession {
+                    session_id: format!("spliced:{stem}"),
+                    job_id: String::new(),
+                    project_name: name,
+                    mc_version: meta.version_string.clone(),
+                    dimension: String::new(),
+                    is_spliced: true,
+                    total_ticks: meta.total_ticks,
+                    total_bytes: archive.file_size_bytes(),
+                    bots: Vec::new(),
+                    start_utc_ms: 0,
+                    end_utc_ms: 0,
+                    raw_dir: Some(spliced_dir.clone()),
+                    clips: vec![clip],
+                });
             }
         }
+    }
 
     // Newest sessions first
     sessions.sort_by(|a, b| {
@@ -568,9 +568,11 @@ fn collect_orphan_raw_zips(
                 end_utc_ms: 0,
                 zip_exists: true,
             };
-            out.entry(session_id.clone())
-                .or_default()
-                .push((clip, String::new(), meta.name.clone()));
+            out.entry(session_id.clone()).or_default().push((
+                clip,
+                String::new(),
+                meta.name.clone(),
+            ));
         }
     }
 }
@@ -599,14 +601,18 @@ mod tests {
     fn scans_real_mub_replays_if_present() {
         let sessions = scan_default_mub_replays().unwrap();
         if let Some(dir) = default_mub_replays_dir()
-            && dir.is_dir() {
-                assert!(!sessions.is_empty(), "expected at least one MUB replay session");
-                let first = &sessions[0];
-                let summary = first.to_stage_summary();
-                assert_eq!(summary.session_id, first.session_id);
-                assert!(!summary.clips.is_empty());
-                let refs = first.to_clip_refs();
-                assert_eq!(refs.len(), summary.clips.len());
-            }
+            && dir.is_dir()
+        {
+            assert!(
+                !sessions.is_empty(),
+                "expected at least one MUB replay session"
+            );
+            let first = &sessions[0];
+            let summary = first.to_stage_summary();
+            assert_eq!(summary.session_id, first.session_id);
+            assert!(!summary.clips.is_empty());
+            let refs = first.to_clip_refs();
+            assert_eq!(refs.len(), summary.clips.len());
+        }
     }
 }
