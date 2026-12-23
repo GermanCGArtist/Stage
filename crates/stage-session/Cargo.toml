@@ -7,8 +7,10 @@ publish = false
 
 [features]
 bundled-ffmpeg = ["dep:sha2", "dep:tempfile"]
+optix-cuda = ["dep:stage-nvidia"]
 
 [dependencies]
+stage-nvidia = { path = "../stage-nvidia", optional = true }
 stage-types = { path = "../stage-types" }
 stage-replay = { path = "../stage-replay" }
 stage-assets = { path = "../stage-assets" }

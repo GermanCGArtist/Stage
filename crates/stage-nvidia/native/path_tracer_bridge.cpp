@@ -20,9 +20,23 @@
 extern "C" cudaError_t launch_accum_blend(
     const float4* src_beauty,
     float4* accum,
+    float4* accum_var,
     uint32_t prev_samples,
     uint32_t added_samples,
     uint32_t pixel_count,
+    cudaStream_t stream);
+
+extern "C" cudaError_t launch_bloom_and_half4(
+    const float4* src,
+    float4* bloom_a,
+    float4* bloom_b,
+    uint16_t* dst_rgba16f,
+    uint32_t out_w,
+    uint32_t out_h,
+    uint32_t bloom_w,
+    uint32_t bloom_h,
+    float bloom_threshold,
+    float bloom_intensity,
     cudaStream_t stream);
 
 extern "C" cudaError_t launch_float4_to_half4(
@@ -155,9 +169,11 @@ struct StageNvPtContext {
     size_t ent_skins_cap = 0;
     uint32_t ent_skin_count = 0;
 
-    // Emissive triangle list
+    // Emissive triangle list + power CDF
     CUdeviceptr d_emissives = 0;
+    CUdeviceptr d_emissive_cdf = 0;
     uint32_t emissive_count = 0;
+    float emissive_total_power = 0.0f;
     bool emissives_dirty = false;
 
     // Atlas (albedo + optional LabPBR 1.3 normal/specular texture objects)
@@ -184,6 +200,7 @@ struct StageNvPtContext {
     uint32_t out_h = 0;
     CUdeviceptr d_beauty = 0;
     CUdeviceptr d_accum = 0;
+    CUdeviceptr d_accum_var = 0;
     uint32_t accum_samples = 0;
     CUdeviceptr d_albedo = 0;
     CUdeviceptr d_normal = 0;
@@ -192,6 +209,10 @@ struct StageNvPtContext {
     CUdeviceptr d_prev_denoised = 0;
     CUdeviceptr d_internal_prev = 0;
     CUdeviceptr d_internal_curr = 0;
+    CUdeviceptr d_bloom_a = 0;
+    CUdeviceptr d_bloom_b = 0;
+    uint32_t bloom_w = 0;
+    uint32_t bloom_h = 0;
     CUdeviceptr d_out_half = 0;
     uint16_t* h_out_pinned = nullptr;
     size_t h_out_cap = 0;
@@ -229,12 +250,16 @@ struct StageNvPtContext {
     void free_targets() {
         if (d_beauty) { cudaFree((void*)d_beauty); d_beauty = 0; }
         if (d_accum)  { cudaFree((void*)d_accum);  d_accum = 0; }
+        if (d_accum_var) { cudaFree((void*)d_accum_var); d_accum_var = 0; }
         accum_samples = 0;
         if (d_albedo) { cudaFree((void*)d_albedo); d_albedo = 0; }
         if (d_normal) { cudaFree((void*)d_normal); d_normal = 0; }
         if (d_flow)   { cudaFree((void*)d_flow);   d_flow = 0; }
         if (d_denoised) { cudaFree((void*)d_denoised); d_denoised = 0; }
         if (d_prev_denoised) { cudaFree((void*)d_prev_denoised); d_prev_denoised = 0; }
+        if (d_bloom_a) { cudaFree((void*)d_bloom_a); d_bloom_a = 0; }
+        if (d_bloom_b) { cudaFree((void*)d_bloom_b); d_bloom_b = 0; }
+        bloom_w = bloom_h = 0;
         if (d_out_half) { cudaFree((void*)d_out_half); d_out_half = 0; }
         render_w = render_h = out_w = out_h = 0;
         has_prev_frame = false;
@@ -371,12 +396,19 @@ static int32_t ensure_targets_and_denoiser(
         const size_t opix = (size_t)ow * oh;
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_beauty, rpix * sizeof(float4)));
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_accum,  rpix * sizeof(float4)));
+        CHECK_CUDA(cudaMalloc((void**)&ctx->d_accum_var, rpix * sizeof(float4)));
+        CHECK_CUDA(cudaMemsetAsync((void*)ctx->d_accum_var, 0, rpix * sizeof(float4), ctx->stream));
         ctx->accum_samples = 0;
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_albedo, rpix * sizeof(float4)));
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_normal, rpix * sizeof(float4)));
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_flow,   rpix * sizeof(float2)));
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_denoised, opix * sizeof(float4)));
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_prev_denoised, opix * sizeof(float4)));
+        ctx->bloom_w = std::max(1u, (ow + 1u) / 2u);
+        ctx->bloom_h = std::max(1u, (oh + 1u) / 2u);
+        const size_t bpix = (size_t)ctx->bloom_w * ctx->bloom_h;
+        CHECK_CUDA(cudaMalloc((void**)&ctx->d_bloom_a, bpix * sizeof(float4)));
+        CHECK_CUDA(cudaMalloc((void**)&ctx->d_bloom_b, bpix * sizeof(float4)));
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_out_half, opix * 4 * sizeof(uint16_t)));
         ctx->render_w = rw;
         ctx->render_h = rh;
@@ -708,6 +740,7 @@ extern "C" void nv_pt_destroy(StageNvPtContext* ctx) {
     if (ctx->d_ent_gas_tmp) cudaFree((void*)ctx->d_ent_gas_tmp);
     if (ctx->d_ent_skins) cudaFree((void*)ctx->d_ent_skins);
     if (ctx->d_emissives) cudaFree((void*)ctx->d_emissives);
+    if (ctx->d_emissive_cdf) cudaFree((void*)ctx->d_emissive_cdf);
     if (ctx->d_atlas) cudaFree((void*)ctx->d_atlas);
     free_tex_object(ctx->d_normal_arr, ctx->atlas_normal_tex, ctx->has_normal_atlas);
     free_tex_object(ctx->d_specular_arr, ctx->atlas_specular_tex, ctx->has_specular_atlas);
@@ -902,13 +935,14 @@ extern "C" int32_t nv_pt_upsert_chunk(
     if (build_layer_gas(ctx, trans_verts, trans_vcount, trans_inds, trans_icount, 2, entry.layers[2], err_buf, err_cap) != 0)
         return -1;
 
-    // Extract emissive triangles from opaque layer for Next Event Estimation.
-    if (opaque_verts && opaque_inds && opaque_icount >= 3) {
-        const auto* v = reinterpret_cast<const PtTerrainVertex*>(opaque_verts);
-        for (uint32_t i = 0; i + 2 < opaque_icount; i += 3) {
-            const PtTerrainVertex& a = v[opaque_inds[i]];
-            const PtTerrainVertex& b = v[opaque_inds[i + 1]];
-            const PtTerrainVertex& c = v[opaque_inds[i + 2]];
+    // Extract emissive triangles from BOTH opaque and cutout layers (torches, lanterns, campfires, candles, glow lichen).
+    auto extract_layer_emissives = [&](const void* verts, const uint32_t* inds, uint32_t icount) {
+        if (!verts || !inds || icount < 3) return;
+        const auto* v = reinterpret_cast<const PtTerrainVertex*>(verts);
+        for (uint32_t i = 0; i + 2 < icount; i += 3) {
+            const PtTerrainVertex& a = v[inds[i]];
+            const PtTerrainVertex& b = v[inds[i + 1]];
+            const PtTerrainVertex& c = v[inds[i + 2]];
             uint32_t em_u = (a.tint_emissive >> 24) & 255u;
             if (em_u < 16u) continue;
             float em = float(em_u) / 255.0f;
@@ -934,9 +968,13 @@ extern "C" int32_t nv_pt_upsert_chunk(
             tri.normal[0] = nx / area2;
             tri.normal[1] = ny / area2;
             tri.normal[2] = nz / area2;
+            float lum = 0.2126f * tri.emission[0] + 0.7152f * tri.emission[1] + 0.0722f * tri.emission[2];
+            tri.power = std::max(tri.area * lum, 1e-5f);
             entry.emissives.push_back(tri);
         }
-    }
+    };
+    extract_layer_emissives(opaque_verts, opaque_inds, opaque_icount);
+    extract_layer_emissives(cutout_verts, cutout_inds, cutout_icount);
 
     ctx->ias_dirty = true;
     ctx->emissives_dirty = true;
@@ -964,7 +1002,9 @@ extern "C" void nv_pt_clear_chunks(StageNvPtContext* ctx) {
     ctx->ias_handle = 0;
     ctx->ias_dirty = false;
     if (ctx->d_emissives) { cudaFree((void*)ctx->d_emissives); ctx->d_emissives = 0; }
+    if (ctx->d_emissive_cdf) { cudaFree((void*)ctx->d_emissive_cdf); ctx->d_emissive_cdf = 0; }
     ctx->emissive_count = 0;
+    ctx->emissive_total_power = 0.0f;
     ctx->emissives_dirty = false;
     ctx->has_prev_frame = false;
     ctx->accum_samples = 0;
@@ -1080,11 +1120,23 @@ extern "C" int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t 
             all_em.insert(all_em.end(), kv.second.emissives.begin(), kv.second.emissives.end());
         }
         if (ctx->d_emissives) { cudaFree((void*)ctx->d_emissives); ctx->d_emissives = 0; }
+        if (ctx->d_emissive_cdf) { cudaFree((void*)ctx->d_emissive_cdf); ctx->d_emissive_cdf = 0; }
         ctx->emissive_count = (uint32_t)all_em.size();
+        ctx->emissive_total_power = 0.0f;
         if (!all_em.empty()) {
+            std::vector<float> cdf(all_em.size());
+            double running = 0.0;
+            for (size_t i = 0; i < all_em.size(); ++i) {
+                running += double(all_em[i].power);
+                cdf[i] = float(running);
+            }
+            ctx->emissive_total_power = float(std::max(running, 1e-6));
             const size_t eb = all_em.size() * sizeof(PtEmissiveTri);
+            const size_t cb = cdf.size() * sizeof(float);
             CHECK_CUDA(cudaMalloc((void**)&ctx->d_emissives, eb));
             CHECK_CUDA(cudaMemcpy((void*)ctx->d_emissives, all_em.data(), eb, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMalloc((void**)&ctx->d_emissive_cdf, cb));
+            CHECK_CUDA(cudaMemcpy((void*)ctx->d_emissive_cdf, cdf.data(), cb, cudaMemcpyHostToDevice));
         }
         ctx->emissives_dirty = false;
     }
@@ -1129,6 +1181,7 @@ extern "C" int32_t nv_pt_render(
     lp.albedo_out = reinterpret_cast<float4*>(ctx->d_albedo);
     lp.normal_out = reinterpret_cast<float4*>(ctx->d_normal);
     lp.flow_out = reinterpret_cast<float2*>(ctx->d_flow);
+    lp.accum_var = reinterpret_cast<float4*>(ctx->d_accum_var);
     lp.atlas_rgba = reinterpret_cast<const uchar4*>(ctx->d_atlas);
     lp.atlas_normal_tex = ctx->atlas_normal_tex;
     lp.atlas_specular_tex = ctx->atlas_specular_tex;
@@ -1142,22 +1195,49 @@ extern "C" int32_t nv_pt_render(
     lp.entity_skins_rgba = reinterpret_cast<const uchar4*>(ctx->d_ent_skins);
     lp.entity_skin_count = ctx->ent_skin_count;
     lp.emissives = reinterpret_cast<const PtEmissiveTri*>(ctx->d_emissives);
+    lp.emissive_cdf = reinterpret_cast<const float*>(ctx->d_emissive_cdf);
     lp.emissive_count = ctx->emissive_count;
+    lp.emissive_total_power = ctx->emissive_total_power;
     std::memcpy(lp.inv_view_proj, frame->inv_view_proj, sizeof(lp.inv_view_proj));
     std::memcpy(lp.prev_view_proj, frame->prev_view_proj, sizeof(lp.prev_view_proj));
+    std::memcpy(lp.prev_inv_view_proj, frame->prev_inv_view_proj, sizeof(lp.prev_inv_view_proj));
     std::memcpy(lp.camera_pos, frame->camera_pos, sizeof(lp.camera_pos));
     lp.time_secs = frame->time_secs;
-    std::memcpy(lp.sun_dir, frame->sun_dir, sizeof(lp.sun_dir));
+    std::memcpy(lp.prev_camera_pos, frame->prev_camera_pos, sizeof(lp.prev_camera_pos));
     lp.sun_intensity = frame->sun_intensity;
-    std::memcpy(lp.sun_color, frame->sun_color, sizeof(lp.sun_color));
+    std::memcpy(lp.sun_dir, frame->sun_dir, sizeof(lp.sun_dir));
     lp.weather_rain = frame->weather_rain;
-    std::memcpy(lp.sky_zenith, frame->sky_zenith, sizeof(lp.sky_zenith));
+    std::memcpy(lp.sun_color, frame->sun_color, sizeof(lp.sun_color));
     lp.fog_density = frame->fog_density;
-    std::memcpy(lp.sky_horizon, frame->sky_horizon, sizeof(lp.sky_horizon));
+    std::memcpy(lp.sky_zenith, frame->sky_zenith, sizeof(lp.sky_zenith));
     lp.exposure_ev = frame->exposure_ev;
+    std::memcpy(lp.sky_horizon, frame->sky_horizon, sizeof(lp.sky_horizon));
     lp.water_reflection = frame->water_reflection;
     lp.water_caustics = frame->water_caustics;
     lp.vanilla = frame->vanilla;
+    lp.cloud_coverage = frame->cloud_coverage;
+    lp.cloud_density = frame->cloud_density;
+    lp.caustics_strength = frame->caustics_strength;
+    lp.volumetric_fog_steps = std::min(frame->volumetric_fog_steps, 16u);
+    lp.dof_enabled = frame->dof_enabled;
+    lp.dof_f_stop = frame->dof_f_stop;
+    lp.dof_focal_distance = frame->dof_focal_distance;
+    lp.dof_aperture_blades = frame->dof_aperture_blades;
+    lp.adaptive_sampling = frame->adaptive_sampling;
+    lp.adaptive_threshold = frame->adaptive_threshold;
+    lp.motion_blur_shutter = frame->motion_blur_shutter;
+    lp.accum_samples = cfg->reset_history ? 0u : ctx->accum_samples;
+    lp.weather_kind = frame->weather_kind;
+    lp.weather_intensity = frame->weather_intensity;
+    lp.wetness = frame->wetness;
+    lp.puddle_coverage = frame->puddle_coverage;
+    lp.wave_height = frame->wave_height;
+    lp.wave_choppiness = frame->wave_choppiness;
+    lp.wave_speed = frame->wave_speed;
+    lp.wind_strength = frame->wind_strength;
+    lp.wind_direction_deg = frame->wind_direction_deg;
+    lp.wind_gustiness = frame->wind_gustiness;
+    std::memcpy(lp.light_mix, frame->light_mix, sizeof(lp.light_mix));
     lp.render_width = ctx->render_w;
     lp.render_height = ctx->render_h;
     lp.spp = std::max(1u, cfg->spp);
@@ -1189,6 +1269,7 @@ extern "C" int32_t nv_pt_render(
         CHECK_CUDA(launch_accum_blend(
             reinterpret_cast<const float4*>(ctx->d_beauty),
             reinterpret_cast<float4*>(ctx->d_accum),
+            reinterpret_cast<float4*>(ctx->d_accum_var),
             ctx->accum_samples,
             lp.spp,
             render_pixels,
@@ -1298,8 +1379,23 @@ extern "C" int32_t nv_pt_render(
     }
     CHECK_CUDA(cudaEventRecord(ctx->ev_after_denoise, ctx->stream));
 
-    const uint32_t out_pixels = ctx->out_w * ctx->out_h;
-    CHECK_CUDA(launch_float4_to_half4(final_hdr, reinterpret_cast<uint16_t*>(ctx->d_out_half), out_pixels, ctx->stream));
+    if (frame->bloom_intensity > 1e-4f && ctx->d_bloom_a && ctx->d_bloom_b) {
+        CHECK_CUDA(launch_bloom_and_half4(
+            final_hdr,
+            reinterpret_cast<float4*>(ctx->d_bloom_a),
+            reinterpret_cast<float4*>(ctx->d_bloom_b),
+            reinterpret_cast<uint16_t*>(ctx->d_out_half),
+            ctx->out_w,
+            ctx->out_h,
+            ctx->bloom_w,
+            ctx->bloom_h,
+            frame->bloom_threshold,
+            frame->bloom_intensity,
+            ctx->stream));
+    } else {
+        const uint32_t out_pixels = ctx->out_w * ctx->out_h;
+        CHECK_CUDA(launch_float4_to_half4(final_hdr, reinterpret_cast<uint16_t*>(ctx->d_out_half), out_pixels, ctx->stream));
+    }
     CHECK_CUDA(cudaMemcpyAsync(ctx->h_out_pinned, (void*)ctx->d_out_half, expected_u16 * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx->stream));
     CHECK_CUDA(cudaEventRecord(ctx->ev_end, ctx->stream));
     CHECK_CUDA(cudaStreamSynchronize(ctx->stream));

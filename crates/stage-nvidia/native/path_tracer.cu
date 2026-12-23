@@ -95,34 +95,170 @@ __device__ __forceinline__ float3 offset_ray(float3 p, float3 n) {
         (fabsf(p.z) < origin) ? (p.z + float_scale * n.z) : p_i.z);
 }
 
-// Multi-octave animated procedural water ripples matching Stage's look shader wave directions.
+// Multi-octave animated procedural water ripples driven by wave & wind uniforms.
 __device__ __forceinline__ float3 perturb_water_normal(float3 pos, float3 base_n, float time_secs) {
-    float t = time_secs;
+    float wave_h = clampf(pt_params.wave_height, 0.0f, 3.0f);
+    float chop = clampf(pt_params.wave_choppiness, 0.0f, 2.5f);
+    float speed = fmaxf(pt_params.wave_speed, 0.0f);
+    float wind_s = clampf(pt_params.wind_strength, 0.0f, 3.0f);
+    float wind_rad = pt_params.wind_direction_deg * (PT_PI / 180.0f);
+    float wx = cosf(wind_rad);
+    float wz = sinf(wind_rad);
+    float gust = 1.0f + pt_params.wind_gustiness * 0.25f * sinf(time_secs * 0.7f + (pos.x * wx + pos.z * wz) * 0.06f);
+    float amp = fmaxf(wave_h, 0.05f) * (1.0f + wind_s * 0.35f) * gust;
+    float freq = 0.75f + chop * 0.55f;
+    float t = time_secs * fmaxf(speed, 0.05f);
+
     float2 wp = make_float2(pos.x, pos.z);
     if (fabsf(base_n.y) > 0.5f) {
-        // 4 directional wave octaves (Gerstner-style analytical slopes)
-        float p0 = wp.x * 1.05f + wp.y * 0.42f + t * 1.60f;
-        float p1 = wp.x * -0.58f + wp.y * 1.48f - t * 1.30f;
-        float p2 = wp.x * 2.70f + wp.y * -2.05f + t * 2.25f;
-        float p3 = wp.x * 4.50f + wp.y * 5.20f - t * 2.80f;
+        // 4 directional wave octaves aligned with wind direction
+        float p0 = (wp.x * (1.05f * wx - 0.25f * wz) + wp.y * (1.05f * wz + 0.25f * wx)) * freq + t * 1.60f;
+        float p1 = (wp.x * (-0.58f * wx + 0.85f * wz) + wp.y * (-0.58f * wz - 0.85f * wx)) * freq - t * 1.30f;
+        float p2 = (wp.x * 2.70f + wp.y * -2.05f) * freq + t * 2.25f;
+        float p3 = (wp.x * 4.50f + wp.y * 5.20f) * freq - t * 2.80f;
 
-        float d0 = cosf(p0) * 0.038f;
-        float d1 = cosf(p1) * 0.025f;
-        float d2 = cosf(p2) * 0.012f;
-        float d3 = cosf(p3) * 0.006f;
+        float d0 = cosf(p0) * 0.038f * amp;
+        float d1 = cosf(p1) * 0.025f * amp;
+        float d2 = cosf(p2) * 0.012f * amp * (0.5f + 0.5f * chop);
+        float d3 = cosf(p3) * 0.006f * amp * (0.5f + 0.5f * chop);
 
-        float sx = d0 * 1.05f + d1 * -0.58f + d2 * 2.70f + d3 * 4.50f;
-        float sz = d0 * 0.42f + d1 * 1.48f + d2 * -2.05f + d3 * 5.20f;
+        float sx = (d0 * 1.05f + d1 * -0.58f + d2 * 2.70f + d3 * 4.50f) * freq;
+        float sz = (d0 * 0.42f + d1 * 1.48f + d2 * -2.05f + d3 * 5.20f) * freq;
         float sign_y = (base_n.y >= 0.0f) ? 1.0f : -1.0f;
         return normalize3(f3(-sx * sign_y, base_n.y, -sz * sign_y));
     } else {
         // Vertical flowing water side face
         float p0 = pos.y * 3.2f + (pos.x + pos.z) * 1.4f + t * 2.4f;
         float p1 = pos.y * 6.5f - (pos.x - pos.z) * 2.3f + t * 3.6f;
-        float ripple = cosf(p0) * 0.04f + cosf(p1) * 0.02f;
+        float ripple = (cosf(p0) * 0.04f + cosf(p1) * 0.02f) * amp;
         float3 side_t = normalize3(cross3(f3(0.0f, 1.0f, 0.0f), base_n));
         return normalize3(base_n + f3(0.0f, ripple, 0.0f) + side_t * (ripple * 0.5f));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Procedural noise helpers (clouds, rain puddles, ripples, water caustics)
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float hash21_f(float x, float y) {
+    float p = sinf(x * 127.1f + y * 311.7f) * 43758.5453123f;
+    return p - floorf(p);
+}
+
+__device__ __forceinline__ float value_noise2(float x, float y) {
+    float ix = floorf(x);
+    float iy = floorf(y);
+    float fx = x - ix;
+    float fy = y - iy;
+    float ux = fx * fx * (3.0f - 2.0f * fx);
+    float uy = fy * fy * (3.0f - 2.0f * fy);
+    float a = hash21_f(ix, iy);
+    float b = hash21_f(ix + 1.0f, iy);
+    float c = hash21_f(ix, iy + 1.0f);
+    float d = hash21_f(ix + 1.0f, iy + 1.0f);
+    return (a * (1.0f - ux) + b * ux) * (1.0f - uy) + (c * (1.0f - ux) + d * ux) * uy;
+}
+
+__device__ __forceinline__ float fbm_cloud(float x, float y) {
+    float v = 0.0f;
+    float a = 0.5f;
+    for (int i = 0; i < 4; ++i) {
+        v += a * value_noise2(x, y);
+        float nx = x * 2.03f - y * 0.37f + 13.7f;
+        float ny = x * 0.37f + y * 2.03f + 7.1f;
+        x = nx;
+        y = ny;
+        a *= 0.5f;
+    }
+    return v;
+}
+
+__device__ __forceinline__ float puddle_mask(float3 pos, float coverage) {
+    if (coverage <= 0.001f) return 0.0f;
+    float n = value_noise2(pos.x * 0.14f, pos.z * 0.14f) * 0.65f
+            + value_noise2(pos.x * 0.41f + 17.0f, pos.z * 0.41f - 9.0f) * 0.35f;
+    float thresh = 1.0f - clampf(coverage, 0.0f, 1.0f) * 0.85f;
+    return smoothstepf(thresh - 0.12f, thresh + 0.12f, n);
+}
+
+__device__ __forceinline__ float3 rain_ripple_normal(float3 pos, float3 base_n, float time_secs, float intensity) {
+    if (intensity <= 0.001f) return base_n;
+    float gx = floorf(pos.x * 2.2f);
+    float gz = floorf(pos.z * 2.2f);
+    float fx = (pos.x * 2.2f - gx) - 0.5f;
+    float fz = (pos.z * 2.2f - gz) - 0.5f;
+    float seed = hash21_f(gx, gz);
+    float phase = time_secs * 2.6f + seed * 12.566f;
+    float life = phase - floorf(phase);
+    float dist = sqrtf(fx * fx + fz * fz);
+    float radius = life * 0.48f;
+    float ring = expf(-fabsf(dist - radius) * 28.0f) * (1.0f - life) * sinf((dist - radius) * 55.0f);
+    float inv_d = (dist > 1e-4f) ? (1.0f / dist) : 0.0f;
+    float s = ring * 0.22f * clampf(intensity, 0.0f, 1.5f);
+    return normalize3(f3(base_n.x + fx * inv_d * s, base_n.y, base_n.z + fz * inv_d * s));
+}
+
+// Dual-layer animated Voronoi/wave caustics for submerged surfaces.
+__device__ __forceinline__ float eval_water_caustics(float3 pos, float time_secs) {
+    float speed = fmaxf(pt_params.wave_speed, 0.1f);
+    float t = time_secs * 0.9f * speed;
+    auto vor_layer = [](float x, float y) -> float {
+        float ix = floorf(x), iy = floorf(y);
+        float fx = x - ix, fy = y - iy;
+        float min_d = 1.0f;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                float rx = hash21_f(ix + float(dx), iy + float(dy));
+                float ry = hash21_f(ix + float(dx) + 37.2f, iy + float(dy) + 19.8f);
+                float px = float(dx) + rx - fx;
+                float py = float(dy) + ry - fy;
+                min_d = fminf(min_d, px * px + py * py);
+            }
+        }
+        return clampf(min_d, 0.0f, 1.0f);
+    };
+    float c1 = vor_layer(pos.x * 0.55f + t * 0.22f, pos.z * 0.55f - t * 0.18f);
+    float c2 = vor_layer(pos.x * 0.78f - t * 0.16f + 11.3f, pos.z * 0.78f + t * 0.24f - 5.1f);
+    float net = powf(fmaxf(c1, c2), 2.4f);
+    return clampf(net * 2.4f, 0.0f, 2.5f);
+}
+
+// Henyey-Greenstein phase function for volumetric single scattering.
+__device__ __forceinline__ float phase_hg(float cos_theta, float g) {
+    float g2 = g * g;
+    float denom = fmaxf(1.0f + g2 - 2.0f * g * cos_theta, 1e-4f);
+    return (1.0f - g2) / (4.0f * PT_PI * denom * sqrtf(denom));
+}
+
+// Power CDF binary search for emissive triangle importance sampling.
+__device__ __forceinline__ uint32_t sample_emissive_cdf(float u, const float* cdf, uint32_t count, float total_power) {
+    float target = clampf(u, 0.0f, 0.999999f) * total_power;
+    uint32_t lo = 0u;
+    uint32_t hi = (count > 0u) ? (count - 1u) : 0u;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        if (cdf[mid] < target) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Applies light_mix[12] sliders to emissive radiance buckets.
+__device__ __forceinline__ float3 apply_emissive_light_mix(float3 em) {
+    float max_c = fmaxf(em.x, fmaxf(em.y, em.z));
+    if (max_c < 1e-5f) return em;
+    // Bucket emissives into warm/green/cool/neutral groups across light_mix[2..5]
+    float mix_val = pt_params.light_mix[2];
+    if (em.z > em.x * 1.15f && em.z > em.y) {
+        mix_val = pt_params.light_mix[3];
+    } else if (em.y > em.x * 1.15f && em.y > em.z * 1.15f) {
+        mix_val = pt_params.light_mix[4];
+    } else if (fabsf(em.x - em.z) < max_c * 0.2f && fabsf(em.x - em.y) < max_c * 0.2f) {
+        mix_val = pt_params.light_mix[5];
+    }
+    return em * fmaxf(mix_val, 0.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -331,8 +467,43 @@ __device__ __forceinline__ float3 decode_vertex_normal(uint32_t packed) {
 }
 
 // ---------------------------------------------------------------------------
-// Physical Rayleigh/Mie Sky + Sun Disk matching Stage's Sky Dome
+// Physical Rayleigh/Mie Sky + Procedural/Vanilla Clouds + Sun Disk
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ float sample_cloud_density(float2 cloud_uv, bool vanilla) {
+    float cov = clampf(pt_params.cloud_coverage + clampf(pt_params.weather_rain, 0.0f, 1.0f) * 0.30f, 0.0f, 1.0f);
+    if (cov <= 0.01f || pt_params.cloud_density <= 0.001f) return 0.0f;
+    if (vanilla) {
+        // Blocky Minecraft-style flat cloud plane
+        float bx = floorf(cloud_uv.x * 2.2f);
+        float bz = floorf(cloud_uv.y * 2.2f);
+        float n = hash21_f(bx, bz) * 0.7f + value_noise2(bx * 0.25f, bz * 0.25f) * 0.3f;
+        float thresh = 1.0f - cov * 0.75f;
+        return (n > thresh) ? clampf(pt_params.cloud_density * 0.9f, 0.0f, 1.0f) : 0.0f;
+    }
+    float low = fbm_cloud(cloud_uv.x * 0.65f, cloud_uv.y * 0.65f);
+    float high = fbm_cloud(cloud_uv.x * 1.45f + 23.1f, cloud_uv.y * 1.45f - 11.7f) * 0.35f;
+    float base = low * 0.75f + high;
+    float thresh = 1.0f - cov * 0.88f;
+    float shape = smoothstepf(thresh - 0.14f, thresh + 0.18f, base);
+    return clampf(shape * pt_params.cloud_density, 0.0f, 1.0f);
+}
+
+__device__ __forceinline__ float eval_cloud_transmittance(float3 pos, float3 sun_dir) {
+    if (sun_dir.y <= 0.02f || pt_params.cloud_coverage <= 0.01f || pt_params.cloud_density <= 0.001f) {
+        return 1.0f;
+    }
+    float cloud_alt = pt_params.vanilla ? 192.0f : 260.0f;
+    float t_hit = (cloud_alt - pos.y) / fmaxf(sun_dir.y, 0.08f);
+    if (t_hit <= 0.0f) return 1.0f;
+    float wind_rad = pt_params.wind_direction_deg * (PT_PI / 180.0f);
+    float drift = pt_params.time_secs * (0.012f + pt_params.wind_strength * 0.018f);
+    float2 uv = make_float2(
+        (pos.x + sun_dir.x * t_hit) * 0.0022f + cosf(wind_rad) * drift,
+        (pos.z + sun_dir.z * t_hit) * 0.0022f + sinf(wind_rad) * drift);
+    float d = sample_cloud_density(uv, pt_params.vanilla != 0u);
+    return expf(-d * (pt_params.vanilla ? 0.85f : 1.15f));
+}
+
 __device__ __forceinline__ float3 eval_sky(float3 dir, bool include_sun_disk) {
     float3 d = normalize3(dir);
     float3 sun = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
@@ -341,11 +512,11 @@ __device__ __forceinline__ float3 eval_sky(float3 dir, bool include_sun_disk) {
     float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
 
     float elev = clampf(d.y, 0.0f, 1.0f);
-    float3 sky = lerp3(horizon, zenith, powf(elev, 0.52f));
+    float3 sky = lerp3(horizon, zenith, powf(elev, 0.52f)) * fmaxf(pt_params.light_mix[1], 0.0f);
 
     // Slightly darken ground hemisphere bounce so below-horizon rays stay physically grounded
     if (d.y < 0.0f) {
-        sky = horizon * (0.28f + 0.12f * (1.0f + clampf(d.y, -1.0f, 0.0f)));
+        sky = horizon * (0.28f + 0.12f * (1.0f + clampf(d.y, -1.0f, 0.0f))) * fmaxf(pt_params.light_mix[1], 0.0f);
     }
 
     // Subtle Mie glow around the sun
@@ -353,11 +524,36 @@ __device__ __forceinline__ float3 eval_sky(float3 dir, bool include_sun_disk) {
     float rain = clampf(pt_params.weather_rain, 0.0f, 1.0f);
     float day_vis = smoothstepf(-0.12f, 0.12f, sun.y);
     float mie = powf(cos_sun, 16.0f) * 0.45f * day_vis * (1.0f - 0.7f * rain);
-    sky = sky + sun_col * (mie * pt_params.sun_intensity * 0.25f);
+    sky = sky + sun_col * (mie * pt_params.sun_intensity * 0.25f * fmaxf(pt_params.light_mix[0], 0.0f));
 
     if (include_sun_disk && sun.y > -0.08f) {
         float disk = smoothstepf(0.99935f, 0.99975f, cos_sun);
-        sky = sky + sun_col * (disk * pt_params.sun_intensity * 9.0f * (1.0f - 0.85f * rain));
+        sky = sky + sun_col * (disk * pt_params.sun_intensity * 9.0f * (1.0f - 0.85f * rain) * fmaxf(pt_params.light_mix[0], 0.0f));
+    }
+
+    // Multi-layer procedural / blocky Vanilla clouds
+    if (d.y > 0.03f && pt_params.cloud_coverage > 0.01f && pt_params.cloud_density > 0.001f) {
+        float wind_rad = pt_params.wind_direction_deg * (PT_PI / 180.0f);
+        float drift = pt_params.time_secs * (0.012f + pt_params.wind_strength * 0.018f);
+        float dist = 1.0f / fmaxf(d.y, 0.06f);
+        float2 uv = make_float2(
+            d.x * dist * 0.42f + cosf(wind_rad) * drift,
+            d.z * dist * 0.42f + sinf(wind_rad) * drift);
+        float c_dens = sample_cloud_density(uv, pt_params.vanilla != 0u);
+        if (c_dens > 0.001f) {
+            float horizon_fade = smoothstepf(0.03f, 0.22f, d.y);
+            float alpha = clampf(c_dens * horizon_fade * 0.88f, 0.0f, 0.94f);
+            float sun_lit = 0.35f + 0.65f * day_vis;
+            float silver = powf(cos_sun, 8.0f) * 0.45f * day_vis * (1.0f - rain);
+            float3 cloud_col = lerp3(
+                horizon * (0.65f - 0.25f * rain),
+                lerp3(f3(0.92f, 0.94f, 0.98f), sun_col, 0.28f),
+                sun_lit) + sun_col * silver;
+            if (pt_params.vanilla != 0u) {
+                cloud_col = lerp3(f3(0.28f, 0.30f, 0.36f), f3(0.98f, 0.98f, 0.98f), sun_lit * (1.0f - 0.45f * rain));
+            }
+            sky = lerp3(sky, cloud_col, alpha);
+        }
     }
 
     return sky;
@@ -436,10 +632,28 @@ extern "C" __global__ void __raygen__pathtrace() {
     if (idx.x >= w || idx.y >= h) return;
 
     const uint32_t pixel_idx = idx.y * w + idx.x;
+
+    // Adaptive Sampling: after >= 8 accumulated samples, skip pixels whose RSE < threshold.
+    if (pt_params.adaptive_sampling != 0u && pt_params.reset_history == 0u &&
+        pt_params.accum_samples >= 8u && pt_params.accum_var != nullptr) {
+        float4 v = pt_params.accum_var[pixel_idx];
+        float n = v.z;
+        if (n >= 8.0f) {
+            float var_l = fmaxf(v.y, 0.0f) / fmaxf(n - 1.0f, 1.0f);
+            float rse = sqrtf(var_l / n) / fmaxf(v.x, 0.05f);
+            if (rse < pt_params.adaptive_threshold) {
+                // Sentinel w = 0.0 tells accum_blend_kernel to preserve existing d_accum pixel.
+                pt_params.beauty_out[pixel_idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                return;
+            }
+        }
+    }
+
     uint32_t rng = pixel_idx * 1973u + pt_params.frame_index * 9277u + 26699u;
     pcg_hash(rng);
 
     const float3 cam_origin = f3(pt_params.camera_pos[0], pt_params.camera_pos[1], pt_params.camera_pos[2]);
+    const float3 prev_cam_origin = f3(pt_params.prev_camera_pos[0], pt_params.prev_camera_pos[1], pt_params.prev_camera_pos[2]);
     const uint32_t spp = max(1u, pt_params.spp);
     const uint32_t max_bounces = max(1u, min(pt_params.max_bounces, 8u));
 
@@ -464,6 +678,47 @@ extern "C" __global__ void __raygen__pathtrace() {
         float3 wf = f3(p_far.x,  p_far.y,  p_far.z)  / p_far.w;
         float3 ray_orig = wn;
         float3 ray_dir = normalize3(wf - wn);
+
+        // Camera Shutter Motion Blur: temporal jitter between prev and current camera.
+        if (pt_params.motion_blur_shutter > 1e-4f && pt_params.reset_history == 0u) {
+            float tj = randf(rng) * clampf(pt_params.motion_blur_shutter, 0.0f, 1.0f);
+            if (tj > 1e-4f) {
+                float4 pp_near = mul_mat4_vec4(pt_params.prev_inv_view_proj, make_float4(ndc_x, ndc_y, 1.0f, 1.0f));
+                float4 pp_far  = mul_mat4_vec4(pt_params.prev_inv_view_proj, make_float4(ndc_x, ndc_y, 0.1f, 1.0f));
+                if (fabsf(pp_near.w) > 1e-5f && fabsf(pp_far.w) > 1e-5f) {
+                    float3 pwn = f3(pp_near.x, pp_near.y, pp_near.z) / pp_near.w;
+                    float3 pwf = f3(pp_far.x,  pp_far.y,  pp_far.z)  / pp_far.w;
+                    float3 prev_dir = normalize3(pwf - pwn);
+                    ray_orig = lerp3(wn, pwn + (prev_cam_origin - prev_cam_origin), tj);
+                    ray_dir = normalize3(lerp3(ray_dir, prev_dir, tj));
+                }
+            }
+        }
+
+        // Physical Thin-Lens Depth of Field with polygonal aperture blades.
+        if (pt_params.dof_enabled != 0u && pt_params.dof_f_stop > 0.1f && pt_params.dof_focal_distance > 0.1f) {
+            float focus_dist = pt_params.dof_focal_distance;
+            float aperture_r = clampf(0.18f / pt_params.dof_f_stop, 0.0f, 0.45f);
+            uint32_t blades = max(3u, min(pt_params.dof_aperture_blades, 12u));
+            float u_r = sqrtf(randf(rng));
+            float u_a = randf(rng);
+            float sector = (2.0f * PT_PI) / float(blades);
+            float idx_b = floorf(u_a * float(blades));
+            float frac = u_a * float(blades) - idx_b;
+            float a0 = idx_b * sector;
+            float a1 = a0 + sector;
+            float lx = lerp3(f3(cosf(a0), sinf(a0), 0.0f), f3(cosf(a1), sinf(a1), 0.0f), frac).x * u_r * aperture_r;
+            float ly = lerp3(f3(cosf(a0), sinf(a0), 0.0f), f3(cosf(a1), sinf(a1), 0.0f), frac).y * u_r * aperture_r;
+            float3 focal_pt = ray_orig + ray_dir * focus_dist;
+            float3 cam_r, cam_u;
+            build_onb(ray_dir, cam_r, cam_u);
+            ray_orig = ray_orig + cam_r * lx + cam_u * ly;
+            ray_dir = normalize3(focal_pt - ray_orig);
+        }
+
+        float3 primary_orig = ray_orig;
+        float3 primary_dir = ray_dir;
+        float primary_hit_t = 220.0f;
 
         float3 throughput = f3(1.0f, 1.0f, 1.0f);
         float3 sample_rad = f3(0.0f, 0.0f, 0.0f);
@@ -537,6 +792,7 @@ extern "C" __global__ void __raygen__pathtrace() {
 
             if (bounce == 0 && s == 0) {
                 got_primary_hit = true;
+                primary_hit_t = fminf(pay.t, 220.0f);
                 first_albedo = clamp3(pay.albedo, 0.0f, 1.0f);
                 first_normal = n;
                 if (!pt_params.reset_history) {
@@ -549,16 +805,19 @@ extern "C" __global__ void __raygen__pathtrace() {
                 }
             }
 
-            // Emissive contribution with balance-heuristic MIS on indirect BSDF hits
+            // Emissive contribution with balance-heuristic MIS matching power CDF PDF
             if (dot3(pay.emission, pay.emission) > 1e-6f) {
-                if (specular_bounce || bounce == 0 || pt_params.emissive_count == 0) {
-                    sample_rad = sample_rad + throughput * pay.emission;
+                float3 mixed_em = apply_emissive_light_mix(pay.emission);
+                if (specular_bounce || bounce == 0 || pt_params.emissive_count == 0 || pt_params.emissive_total_power <= 1e-6f) {
+                    sample_rad = sample_rad + throughput * mixed_em;
                 } else {
                     float cos_l = fmaxf(fabsf(dot3(pay.geo_normal, ray_dir)), 0.01f);
                     float area = fmaxf(pay.emissive_area, 1e-4f);
-                    float pdf_light = (pay.t * pay.t) / (area * cos_l * float(pt_params.emissive_count));
+                    float tri_power = fmaxf(area * luminance3(pay.emission), 1e-5f);
+                    float p_tri = clampf(tri_power / pt_params.emissive_total_power, 1e-6f, 1.0f);
+                    float pdf_light = p_tri * (pay.t * pay.t) / (area * cos_l);
                     float w_bsdf = balance_heuristic(prev_bsdf_pdf, pdf_light);
-                    sample_rad = sample_rad + throughput * pay.emission * w_bsdf;
+                    sample_rad = sample_rad + throughput * mixed_em * w_bsdf;
                 }
             }
 
@@ -634,7 +893,7 @@ extern "C" __global__ void __raygen__pathtrace() {
             float diff_e = luminance3(albedo) * (1.0f - metallic) * (1.0f - spec_e);
             float p_spec = clampf(spec_e / fmaxf(spec_e + diff_e, 1e-5f), (metallic > 0.5f) ? 0.5f : 0.05f, 0.95f);
 
-            // Direct Sun Next Event Estimation (soft jittered disk) with GGX BRDF
+            // Direct Sun Next Event Estimation (soft jittered disk) with GGX BRDF, cloud shadow & caustics
             float3 sun_dir = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
             if (sun_dir.y > -0.06f) {
                 float3 st, sb;
@@ -645,16 +904,22 @@ extern "C" __global__ void __raygen__pathtrace() {
                 float ndl = dot3(n, s_jitter);
                 if (ndl > 0.0f) {
                     float3 tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, 450.0f);
+                    float cloud_tr = eval_cloud_transmittance(pay.pos, s_jitter);
+                    float caustic_boost = 1.0f;
+                    if (in_water && pt_params.caustics_strength > 0.001f) {
+                        caustic_boost = 1.0f + eval_water_caustics(pay.pos, pt_params.time_secs) * pt_params.caustics_strength;
+                    }
                     float rain_att = 1.0f - 0.72f * clampf(pt_params.weather_rain, 0.0f, 1.0f);
+                    float sun_mix = fmaxf(pt_params.light_mix[0], 0.0f);
                     float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
                     float3 brdf = eval_ggx_brdf(n, view_dir, s_jitter, albedo, metallic, f0, alpha);
-                    sample_rad = sample_rad + throughput * brdf * sun_col * tr * (ndl * pt_params.sun_intensity * 3.1f * rain_att);
+                    sample_rad = sample_rad + throughput * brdf * sun_col * tr * (ndl * pt_params.sun_intensity * 3.1f * rain_att * cloud_tr * caustic_boost * sun_mix);
                 }
             }
 
-            // Emissive Triangle Next Event Estimation (1 random light sample) with balance-heuristic MIS
-            if (pt_params.emissive_count > 0) {
-                uint32_t li = pcg_hash(rng) % pt_params.emissive_count;
+            // Emissive Triangle Next Event Estimation via Power CDF with balance-heuristic MIS
+            if (pt_params.emissive_count > 0 && pt_params.emissive_cdf != nullptr && pt_params.emissive_total_power > 1e-6f) {
+                uint32_t li = sample_emissive_cdf(randf(rng), pt_params.emissive_cdf, pt_params.emissive_count, pt_params.emissive_total_power);
                 const PtEmissiveTri tri = pt_params.emissives[li];
                 float r1 = sqrtf(randf(rng));
                 float r2 = randf(rng);
@@ -668,7 +933,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                 float3 ln = f3(tri.normal[0], tri.normal[1], tri.normal[2]);
                 float3 to_l = lp - pay.pos;
                 float dist2 = dot3(to_l, to_l);
-                if (dist2 > 1e-3f && dist2 < 40.0f * 40.0f) {
+                if (dist2 > 1e-3f && dist2 < 48.0f * 48.0f) {
                     float dist = sqrtf(dist2);
                     float3 ldir = to_l / dist;
                     float ndl = dot3(n, ldir);
@@ -676,16 +941,17 @@ extern "C" __global__ void __raygen__pathtrace() {
                     if (ndl > 0.01f && lnd > 0.01f) {
                         float3 tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), ldir, dist - 0.05f);
                         if (dot3(tr, tr) > 1e-5f) {
-                            float pdf_light = fmaxf(dist2, 0.08f) / fmaxf(lnd * tri.area * float(pt_params.emissive_count), 1e-6f);
+                            float p_tri = clampf(tri.power / pt_params.emissive_total_power, 1e-6f, 1.0f);
+                            float pdf_light = p_tri * fmaxf(dist2, 0.08f) / fmaxf(lnd * tri.area, 1e-6f);
                             float pdf_diff = ndl * PT_INV_PI;
                             float pdf_spec = pdf_ggx_dir(n, view_dir, ldir, alpha);
                             float pdf_bsdf = (1.0f - p_spec) * pdf_diff + p_spec * pdf_spec;
                             float w_nee = balance_heuristic(pdf_light, pdf_bsdf);
 
                             float3 brdf = eval_ggx_brdf(n, view_dir, ldir, albedo, metallic, f0, alpha);
-                            float3 em = f3(tri.emission[0], tri.emission[1], tri.emission[2]);
+                            float3 em = apply_emissive_light_mix(f3(tri.emission[0], tri.emission[1], tri.emission[2]));
                             float3 contrib = throughput * brdf * em * tr * (ndl * w_nee / fmaxf(pdf_light, 1e-6f));
-                            sample_rad = sample_rad + clamp3(contrib, 0.0f, 12.0f);
+                            sample_rad = sample_rad + clamp3(contrib, 0.0f, 14.0f);
                         }
                     }
                 }
@@ -743,6 +1009,36 @@ extern "C" __global__ void __raygen__pathtrace() {
 
             ray_orig = offset_ray(pay.pos, is_trans ? -geo_n : geo_n);
             ray_dir = next_dir;
+        }
+
+        // Volumetric height-fog single scattering & god rays (stratified jittered shadow marching)
+        uint32_t fog_steps = min(pt_params.volumetric_fog_steps, 16u);
+        float base_fog = pt_params.fog_density * (1.0f + clampf(pt_params.weather_intensity, 0.0f, 1.5f) * 1.4f);
+        if (fog_steps > 0u && base_fog > 1e-5f && primary_hit_t > 0.2f) {
+            float3 sun_dir = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
+            if (sun_dir.y > -0.05f) {
+                float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
+                float march_max = fminf(primary_hit_t, 180.0f);
+                float dt = march_max / float(fog_steps);
+                float phase = phase_hg(dot3(primary_dir, sun_dir), 0.62f);
+                float rain_att = 1.0f - 0.55f * clampf(pt_params.weather_rain, 0.0f, 1.0f);
+                float sun_mix = fmaxf(pt_params.light_mix[0], 0.0f);
+                float trans = 1.0f;
+                float3 scatter = f3(0.0f, 0.0f, 0.0f);
+                for (uint32_t k = 0u; k < fog_steps; ++k) {
+                    float t_s = (float(k) + randf(rng)) * dt;
+                    float3 p_s = primary_orig + primary_dir * t_s;
+                    float height_atten = expf(-fmaxf(p_s.y - 62.0f, 0.0f) * 0.032f);
+                    float sigma = base_fog * height_atten;
+                    if (sigma > 1e-5f) {
+                        float3 tr_sun = trace_shadow_transmittance(p_s, sun_dir, 300.0f);
+                        float tr_cloud = eval_cloud_transmittance(p_s, sun_dir);
+                        scatter = scatter + sun_col * tr_sun * (trans * sigma * dt * phase * tr_cloud * pt_params.sun_intensity * rain_att * sun_mix);
+                        trans *= expf(-sigma * dt);
+                    }
+                }
+                sample_rad = sample_rad * trans + scatter;
+            }
         }
 
         // Firefly suppression clamp per sample
@@ -869,6 +1165,22 @@ extern "C" __global__ void __closesthit__terrain() {
                 }
             }
         }
+
+        // Weather wetness, glossy rain puddles & animated raindrop ripple rings on exposed top faces.
+        float wet = clampf(fmaxf(pt_params.wetness, pt_params.weather_rain), 0.0f, 1.0f);
+        if (geo_n.y > 0.7f && (wet > 0.001f || pt_params.puddle_coverage > 0.001f)) {
+            float puddle = puddle_mask(pos, pt_params.puddle_coverage * wet);
+            float wet_total = clampf(fmaxf(wet * 0.7f, puddle), 0.0f, 1.0f);
+            albedo = albedo * (1.0f - 0.42f * wet_total);
+            roughness = roughness + (0.04f - roughness) * fmaxf(puddle, wet * 0.65f);
+            if (metallic < 0.5f) {
+                float f0_w = f0.x + (0.06f - f0.x) * wet_total;
+                f0 = f3(f0_w, f0_w, f0_w);
+            }
+            if (puddle > 0.1f && pt_params.weather_intensity > 0.01f) {
+                normal = rain_ripple_normal(pos, normal, pt_params.time_secs, pt_params.weather_intensity * puddle);
+            }
+        }
     }
 
     RadiancePayload* pay = reinterpret_cast<RadiancePayload*>(
@@ -960,6 +1272,13 @@ extern "C" __global__ void __closesthit__entity() {
         alpha = skin.w;
     }
 
+    // Support HDR emissive entity/particle vertices (color > 1.0 -> glowing embers/fireflies).
+    float max_vc = fmaxf(vcol.x, fmaxf(vcol.y, vcol.z));
+    float3 ent_emission = (max_vc > 1.0f) ? vcol : f3(0.0f, 0.0f, 0.0f);
+    if (max_vc > 1.0f) {
+        albedo = clamp3(albedo, 0.0f, 1.0f);
+    }
+
     RadiancePayload* pay = reinterpret_cast<RadiancePayload*>(
         unpack_ptr(optixGetPayload_0(), optixGetPayload_1()));
     pay->hit = 1;
@@ -976,7 +1295,7 @@ extern "C" __global__ void __closesthit__entity() {
     pay->emissive_area = 0.0f;
     pay->flags = 0u;
     pay->is_entity = 1u;
-    pay->emission = f3(0.0f, 0.0f, 0.0f);
+    pay->emission = ent_emission;
 }
 
 // ---------------------------------------------------------------------------

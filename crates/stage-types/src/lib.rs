@@ -1300,6 +1300,124 @@ pub struct LookSettings {
     pub bloom_intensity: f32,
     pub tonemapper: TonemapperKind,
     pub weather_rain: f32,
+    #[serde(default)]
+    pub weather: WeatherSettings,
+    #[serde(default)]
+    pub waves: WaveSettings,
+    #[serde(default)]
+    pub wind: WindSettings,
+    #[serde(default)]
+    pub particles: ParticleSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WeatherKind {
+    #[default]
+    Clear,
+    Rain,
+    Storm,
+    Snow,
+}
+
+impl WeatherKind {
+    pub const ALL: [Self; 4] = [Self::Clear, Self::Rain, Self::Storm, Self::Snow];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "CLEAR",
+            Self::Rain => "RAIN",
+            Self::Storm => "STORM",
+            Self::Snow => "SNOW",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeatherSettings {
+    pub kind: WeatherKind,
+    pub intensity: f32,
+    pub wetness: f32,
+    pub puddle_coverage: f32,
+}
+
+impl Default for WeatherSettings {
+    fn default() -> Self {
+        Self {
+            kind: WeatherKind::Clear,
+            intensity: 0.0,
+            wetness: 0.0,
+            puddle_coverage: 0.35,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WaveSettings {
+    pub height: f32,
+    pub choppiness: f32,
+    pub speed: f32,
+}
+
+impl Default for WaveSettings {
+    fn default() -> Self {
+        Self {
+            height: 0.35,
+            choppiness: 0.6,
+            speed: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindSettings {
+    pub strength: f32,
+    pub direction_deg: f32,
+    pub gustiness: f32,
+}
+
+impl Default for WindSettings {
+    fn default() -> Self {
+        Self {
+            strength: 0.35,
+            direction_deg: 35.0,
+            gustiness: 0.4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParticleSettings {
+    pub enabled: bool,
+    pub density: f32,
+    pub max_particles: u32,
+    pub rain: f32,
+    pub snow: f32,
+    pub embers: f32,
+    pub fireflies: f32,
+    pub dust: f32,
+    pub leaves: f32,
+    pub splashes: f32,
+}
+
+impl Default for ParticleSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            density: 1.0,
+            max_particles: 25_000,
+            rain: 1.0,
+            snow: 1.0,
+            embers: 0.6,
+            fireflies: 0.5,
+            dust: 0.45,
+            leaves: 0.4,
+            splashes: 0.8,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1326,6 +1444,28 @@ pub struct PathTracerSettings {
     pub max_samples: u32,
     /// Also keep the AI denoiser active on the final converged frame.
     pub denoise_still: bool,
+    /// Enable physically-based thin-lens depth of field.
+    pub dof_enabled: bool,
+    /// Lens aperture f-stop controlling bokeh radius.
+    pub dof_f_stop: f32,
+    /// Focus plane distance in world blocks.
+    pub dof_focal_distance: f32,
+    /// Aperture diaphragm blade count (0/circle or polygon blades).
+    pub dof_aperture_blades: u32,
+    /// Stop tracing converged pixels adaptively.
+    pub adaptive_sampling: bool,
+    /// Relative noise threshold for adaptive sampling convergence.
+    pub adaptive_threshold: f32,
+    /// HDR bloom intensity applied in post-processing.
+    pub bloom_intensity: f32,
+    /// Linear luminance threshold above which bloom contributes.
+    pub bloom_threshold: f32,
+    /// Underwater/refractive caustics strength multiplier.
+    pub caustics_strength: f32,
+    /// Ray-marching step count for volumetric fog/god rays.
+    pub volumetric_fog_steps: u32,
+    /// Motion blur shutter fraction (0.0..=1.0).
+    pub motion_blur_shutter: f32,
 }
 
 impl Default for PathTracerSettings {
@@ -1337,6 +1477,17 @@ impl Default for PathTracerSettings {
             spp_per_pass: 2,
             max_samples: 64,
             denoise_still: false,
+            dof_enabled: false,
+            dof_f_stop: 2.8,
+            dof_focal_distance: 18.0,
+            dof_aperture_blades: 6,
+            adaptive_sampling: true,
+            adaptive_threshold: 0.015,
+            bloom_intensity: 0.25,
+            bloom_threshold: 1.2,
+            caustics_strength: 0.75,
+            volumetric_fog_steps: 6,
+            motion_blur_shutter: 0.5,
         }
     }
 }
@@ -1379,6 +1530,10 @@ impl LookSettings {
                 bloom_intensity: 0.36,
                 tonemapper: TonemapperKind::AgxPunchy,
                 weather_rain: 0.0,
+                weather: WeatherSettings::default(),
+                waves: WaveSettings::default(),
+                wind: WindSettings::default(),
+                particles: ParticleSettings::default(),
             },
             LookPresetKind::GoldenHourHdr => Self {
                 style: VisualStyle::Vibrant,
@@ -1407,6 +1562,10 @@ impl LookSettings {
                 bloom_intensity: 0.54,
                 tonemapper: TonemapperKind::AgxPunchy,
                 weather_rain: 0.0,
+                weather: WeatherSettings::default(),
+                waves: WaveSettings::default(),
+                wind: WindSettings::default(),
+                particles: ParticleSettings::default(),
             },
             LookPresetKind::NoonArchitect => Self {
                 style: VisualStyle::Vibrant,
@@ -1435,6 +1594,10 @@ impl LookSettings {
                 bloom_intensity: 0.18,
                 tonemapper: TonemapperKind::KhronosPbrNeutral,
                 weather_rain: 0.0,
+                weather: WeatherSettings::default(),
+                waves: WaveSettings::default(),
+                wind: WindSettings::default(),
+                particles: ParticleSettings::default(),
             },
             LookPresetKind::MoodyOvercast => Self {
                 renderer: RenderMode::default(),
@@ -1463,6 +1626,10 @@ impl LookSettings {
                 bloom_intensity: 0.28,
                 tonemapper: TonemapperKind::AcesFilmic,
                 weather_rain: 0.35,
+                weather: WeatherSettings::default(),
+                waves: WaveSettings::default(),
+                wind: WindSettings::default(),
+                particles: ParticleSettings::default(),
             },
             LookPresetKind::NeonNight | LookPresetKind::Custom => Self {
                 renderer: RenderMode::default(),
@@ -1491,6 +1658,10 @@ impl LookSettings {
                 bloom_intensity: 0.68,
                 tonemapper: TonemapperKind::AgxPunchy,
                 weather_rain: 0.1,
+                weather: WeatherSettings::default(),
+                waves: WaveSettings::default(),
+                wind: WindSettings::default(),
+                particles: ParticleSettings::default(),
             },
         }
     }
@@ -1529,11 +1700,13 @@ pub enum TonemapperKind {
     AcesFilmic,
     KhronosPbrNeutral,
     ReinhardExtended,
+    AgX,
 }
 
 impl TonemapperKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::AgxPunchy,
+        Self::AgX,
         Self::AcesFilmic,
         Self::KhronosPbrNeutral,
         Self::ReinhardExtended,
@@ -1542,6 +1715,7 @@ impl TonemapperKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::AgxPunchy => "AgX Punchy",
+            Self::AgX => "AgX",
             Self::AcesFilmic => "ACES Filmic",
             Self::KhronosPbrNeutral => "Khronos PBR Neutral",
             Self::ReinhardExtended => "Reinhard Ext",
@@ -2095,5 +2269,52 @@ mod tests {
         let before = cam.move_speed;
         cam.adjust_speed_scroll(80.0);
         assert!(cam.move_speed > before);
+    }
+
+    #[test]
+    fn legacy_project_json_without_m4_fields_deserializes_with_defaults() {
+        let proj = StageProject::demo_citadel();
+        let mut val = serde_json::to_value(&proj).expect("serialize");
+        let look = val["look"].as_object_mut().expect("look object");
+        look.remove("weather");
+        look.remove("waves");
+        look.remove("wind");
+        look.remove("particles");
+        let pt = look["path_tracer"]
+            .as_object_mut()
+            .expect("path_tracer object");
+        for field in [
+            "dof_enabled",
+            "dof_f_stop",
+            "dof_focal_distance",
+            "dof_aperture_blades",
+            "adaptive_sampling",
+            "adaptive_threshold",
+            "bloom_intensity",
+            "bloom_threshold",
+            "caustics_strength",
+            "volumetric_fog_steps",
+            "motion_blur_shutter",
+        ] {
+            pt.remove(field);
+        }
+
+        let loaded: StageProject = serde_json::from_value(val).expect("deserialize legacy");
+        assert!(!loaded.look.path_tracer.dof_enabled);
+        assert!((loaded.look.path_tracer.dof_f_stop - 2.8).abs() < 1e-5);
+        assert!((loaded.look.path_tracer.dof_focal_distance - 18.0).abs() < 1e-5);
+        assert_eq!(loaded.look.path_tracer.dof_aperture_blades, 6);
+        assert!(loaded.look.path_tracer.adaptive_sampling);
+        assert!((loaded.look.path_tracer.adaptive_threshold - 0.015).abs() < 1e-5);
+        assert!((loaded.look.path_tracer.bloom_intensity - 0.25).abs() < 1e-5);
+        assert!((loaded.look.path_tracer.bloom_threshold - 1.2).abs() < 1e-5);
+        assert!((loaded.look.path_tracer.caustics_strength - 0.75).abs() < 1e-5);
+        assert_eq!(loaded.look.path_tracer.volumetric_fog_steps, 6);
+        assert!((loaded.look.path_tracer.motion_blur_shutter - 0.5).abs() < 1e-5);
+        assert_eq!(loaded.look.weather.kind, WeatherKind::Clear);
+        assert!((loaded.look.waves.speed - 1.0).abs() < 1e-5);
+        assert!((loaded.look.wind.direction_deg - 35.0).abs() < 1e-5);
+        assert!(loaded.look.particles.enabled);
+        assert_eq!(loaded.look.particles.max_particles, 25_000);
     }
 }

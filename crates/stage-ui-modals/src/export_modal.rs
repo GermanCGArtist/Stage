@@ -11,7 +11,9 @@ use stage_encode::{
     EncoderCapabilityReport, ExportJobConfig, ExportProgress, ExportStatus, ResolvedBackend,
     build_ffmpeg_command, select_encoder,
 };
-use stage_types::{EncodeBackend, HdrMode, ResolutionPreset, StageProject, VideoCodec};
+use stage_types::{
+    EncodeBackend, HdrMode, RenderMode, ResolutionPreset, StageProject, VideoCodec,
+};
 
 use stage_ui::{self as theme, ButtonTone, Palette, rgba};
 
@@ -601,6 +603,90 @@ pub fn show_export_modal(
                                     "Shutter angle for camera movement. 180° looks like film. 0° is off.",
                                 );
                             });
+
+                            if project.look.renderer == RenderMode::PathTracing {
+                                ui.add_space(6.0);
+                                theme::section_header(ui, "PATH TRACER (OPTIX)", palette.focus);
+                                ui.add_space(3.0);
+                                let pt = &mut project.look.path_tracer;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                    ui.checkbox(&mut pt.denoiser, "AI Denoiser")
+                                        .on_hover_text(
+                                            "Enable OptiX AI denoising during export/preview",
+                                        );
+                                    ui.add_enabled_ui(pt.denoiser, |ui| {
+                                        ui.checkbox(&mut pt.upscale_2x, "2x AI Upscale")
+                                            .on_hover_text(
+                                                "Trace at half resolution and upscale 2x with OptiX",
+                                            );
+                                    });
+                                    ui.checkbox(&mut pt.adaptive_sampling, "Adaptive")
+                                        .on_hover_text(
+                                            "Stop tracing pixels early once noise falls below threshold",
+                                        );
+                                });
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    ui.label(
+                                        RichText::new("BOUNCES")
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(palette.ink_muted),
+                                    );
+                                    ui.add_sized(
+                                        Vec2::new(56.0, 20.0),
+                                        egui::DragValue::new(&mut pt.max_bounces)
+                                            .range(1..=8)
+                                            .speed(0.1),
+                                    );
+                                    ui.label(
+                                        RichText::new("SPP/PASS")
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(palette.ink_muted),
+                                    );
+                                    ui.add_sized(
+                                        Vec2::new(56.0, 20.0),
+                                        egui::DragValue::new(&mut pt.spp_per_pass)
+                                            .range(1..=16)
+                                            .speed(0.1),
+                                    );
+                                    ui.label(
+                                        RichText::new("SAMPLES")
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(palette.ink_muted),
+                                    );
+                                    ui.add_sized(
+                                        Vec2::new(62.0, 20.0),
+                                        egui::DragValue::new(&mut pt.max_samples)
+                                            .range(8..=256)
+                                            .speed(1.0),
+                                    );
+                                });
+                                ui.add_enabled_ui(pt.adaptive_sampling, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                        ui.label(
+                                            RichText::new("ADAPT THRESH")
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(palette.ink_muted),
+                                        );
+                                        ui.spacing_mut().slider_width = 110.0;
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut pt.adaptive_threshold,
+                                                0.002..=0.1,
+                                            )
+                                            .fixed_decimals(3)
+                                            .clamping(egui::SliderClamping::Always),
+                                        );
+                                    });
+                                });
+                            }
                         },
                     );
 

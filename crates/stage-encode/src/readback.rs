@@ -272,6 +272,7 @@ impl GpuReadbackRing {
             TonemapperKind::AcesFilmic => 1,
             TonemapperKind::KhronosPbrNeutral => 2,
             TonemapperKind::ReinhardExtended => 3,
+            TonemapperKind::AgX => 4,
         };
 
         let uni = ColorspaceUniforms {

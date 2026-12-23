@@ -649,6 +649,8 @@ pub struct StageRenderer {
     ray_build_pending: bool,
     path_tracer: Option<Box<dyn PathTracerBackend>>,
     pt_prev_view_proj: Option<Mat4>,
+    pt_prev_inv_view_proj: Option<Mat4>,
+    pt_prev_camera_pos: Option<Vec3>,
     pt_frame_index: u32,
     pt_upload_buf: Vec<u16>,
     pt_accum_frames: u32,
@@ -659,6 +661,7 @@ pub struct StageRenderer {
     pt_scene_rev: u64,
     scene_depth_bgl: wgpu::BindGroupLayout,
     gizmo_pipeline: wgpu::RenderPipeline,
+    particle_pipeline: wgpu::RenderPipeline,
 
     bloom_bright_pipeline: wgpu::RenderPipeline,
     bloom_down_pipeline: wgpu::RenderPipeline,
@@ -675,6 +678,11 @@ pub struct StageRenderer {
     entity_ib: Option<wgpu::Buffer>,
     entity_ib_cap: u64,
     entity_index_count: u32,
+    particle_vb: Option<wgpu::Buffer>,
+    particle_vb_cap: u64,
+    particle_ib: Option<wgpu::Buffer>,
+    particle_ib_cap: u64,
+    particle_index_count: u32,
     gizmo_vb: Option<wgpu::Buffer>,
     gizmo_vb_cap: u64,
     gizmo_vert_count: u32,
@@ -1452,6 +1460,48 @@ impl StageRenderer {
             cache: None,
         });
 
+        let particle_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("stage_particle_pl"),
+            bind_group_layouts: &[&frame_shadow_bgl, &skin_bgl],
+            push_constant_ranges: &[],
+        });
+        let particle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("stage_particle_pipeline"),
+            layout: Some(&particle_layout),
+            vertex: wgpu::VertexState {
+                module: &entity_vertex,
+                entry_point: Some("vs_entity"),
+                buffers: &[EntityVertex::buffer_layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &entity_vertex,
+                entry_point: Some("fs_entity"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Greater,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("stage_post_pl"),
             bind_group_layouts: &[&post_bgl],
@@ -1587,6 +1637,8 @@ impl StageRenderer {
             ray_build_pending: false,
             path_tracer: None,
             pt_prev_view_proj: None,
+            pt_prev_inv_view_proj: None,
+            pt_prev_camera_pos: None,
             pt_frame_index: 0,
             pt_upload_buf: Vec::new(),
             pt_accum_frames: 0,
@@ -1597,6 +1649,7 @@ impl StageRenderer {
             pt_scene_rev: 0,
             scene_depth_bgl,
             gizmo_pipeline,
+            particle_pipeline,
             bloom_bright_pipeline,
             bloom_down_pipeline,
             bloom_up_pipeline,
@@ -1611,6 +1664,11 @@ impl StageRenderer {
             entity_ib: None,
             entity_ib_cap: 0,
             entity_index_count: 0,
+            particle_vb: None,
+            particle_vb_cap: 0,
+            particle_ib: None,
+            particle_ib_cap: 0,
+            particle_index_count: 0,
             gizmo_vb: None,
             gizmo_vb_cap: 0,
             gizmo_vert_count: 0,
@@ -2032,6 +2090,8 @@ impl StageRenderer {
         }
         self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         self.pt_prev_view_proj = None;
+        self.pt_prev_inv_view_proj = None;
+        self.pt_prev_camera_pos = None;
         self.pt_accum_frames = 0;
         self.pt_accum_samples = 0;
         self.pt_accum_key = 0;
@@ -2085,12 +2145,29 @@ impl StageRenderer {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("No path tracer backend attached"))?;
 
-        // Forward dynamic entity / player / mob geometry (plus updated 64x64 player skins)
-        if frame.entities.is_empty() {
+        // Forward dynamic entity / player / mob geometry + unified particle billboards (plus updated 64x64 player skins)
+        let particles = crate::particles::build_particle_mesh(
+            frame.camera.position.to_array(),
+            frame.camera.right().to_array(),
+            frame.camera.up().to_array(),
+            frame.time_secs,
+            &frame.look.weather,
+            &frame.look.wind,
+            &frame.look.particles,
+        );
+        if frame.entities.is_empty() && particles.is_empty() {
             pt.clear_entities();
         } else {
-            let (ent_verts, ent_inds) =
-                build_entity_geometry(&frame.entities, frame.time_secs, &self.skin_gpu.lookup);
+            let (mut ent_verts, mut ent_inds) = if frame.entities.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                build_entity_geometry(&frame.entities, frame.time_secs, &self.skin_gpu.lookup)
+            };
+            if !particles.is_empty() {
+                let base_v = ent_verts.len() as u32;
+                ent_verts.extend_from_slice(&particles.vertices);
+                ent_inds.extend(particles.indices.iter().map(|&idx| idx + base_v));
+            }
             let skin_atlas_rgba = if self.skin_gpu.cpu_dirty && self.skin_gpu.next_layer > 0 {
                 Some(self.skin_gpu.cpu_layers.as_slice())
             } else {
@@ -2123,6 +2200,8 @@ impl StageRenderer {
         let view_proj = proj * view;
         let inv_view_proj = view_proj.inverse();
         let prev_vp = self.pt_prev_view_proj.unwrap_or(view_proj);
+        let prev_inv_vp = self.pt_prev_inv_view_proj.unwrap_or(inv_view_proj);
+        let prev_cam_pos = self.pt_prev_camera_pos.unwrap_or(frame.camera.position);
         if self.pt_prev_view_proj.is_none() {
             config.reset_history = true;
         }
@@ -2131,11 +2210,20 @@ impl StageRenderer {
         let sun_dir = compute_sun_direction(&frame.look);
         let (sky_zenith, sky_horizon, sun_color, sun_intensity) =
             Self::compute_sky_palette(&frame.look, sun_dir);
+        let pt_cfg = &frame.look.path_tracer;
+        let weather_kind = match frame.look.weather.kind {
+            stage_types::WeatherKind::Clear => 0u32,
+            stage_types::WeatherKind::Rain => 1u32,
+            stage_types::WeatherKind::Storm => 2u32,
+            stage_types::WeatherKind::Snow => 3u32,
+        };
         let params = PathTracerFrameParams {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
             prev_view_proj: prev_vp.to_cols_array_2d(),
+            prev_inv_view_proj: prev_inv_vp.to_cols_array_2d(),
             camera_pos: frame.camera.position.to_array(),
+            prev_camera_pos: prev_cam_pos.to_array(),
             time_secs: frame.time_secs,
             sun_dir: sun_dir.to_array(),
             sun_intensity,
@@ -2149,9 +2237,34 @@ impl StageRenderer {
             water_caustics: frame.look.water_caustics,
             vanilla: frame.look.style == stage_types::VisualStyle::Vanilla,
             light_mix: std::array::from_fn(|i| frame.look.lights.strength[i].clamp(0.0, 16.0)),
+            cloud_coverage: frame.look.cloud_coverage,
+            cloud_density: frame.look.cloud_density,
+            dof_enabled: pt_cfg.dof_enabled,
+            dof_f_stop: pt_cfg.dof_f_stop,
+            dof_focal_distance: pt_cfg.dof_focal_distance,
+            dof_aperture_blades: pt_cfg.dof_aperture_blades,
+            adaptive_sampling: pt_cfg.adaptive_sampling,
+            adaptive_threshold: pt_cfg.adaptive_threshold,
+            bloom_intensity: pt_cfg.bloom_intensity,
+            bloom_threshold: pt_cfg.bloom_threshold,
+            caustics_strength: pt_cfg.caustics_strength,
+            volumetric_fog_steps: pt_cfg.volumetric_fog_steps,
+            motion_blur_shutter: pt_cfg.motion_blur_shutter,
+            weather_kind,
+            weather_intensity: frame.look.weather.intensity,
+            wetness: frame.look.weather.wetness,
+            puddle_coverage: frame.look.weather.puddle_coverage,
+            wave_height: frame.look.waves.height,
+            wave_choppiness: frame.look.waves.choppiness,
+            wave_speed: frame.look.waves.speed,
+            wind_strength: frame.look.wind.strength,
+            wind_direction_deg: frame.look.wind.direction_deg,
+            wind_gustiness: frame.look.wind.gustiness,
         };
         let stats = pt.render_frame(width, height, &params, config, out_rgba16f)?;
         self.pt_prev_view_proj = Some(view_proj);
+        self.pt_prev_inv_view_proj = Some(inv_view_proj);
+        self.pt_prev_camera_pos = Some(frame.camera.position);
         self.pt_frame_index = self.pt_frame_index.wrapping_add(1);
         Ok(stats)
     }
@@ -2855,6 +2968,7 @@ impl StageRenderer {
             TonemapperKind::AcesFilmic => 1.0,
             TonemapperKind::KhronosPbrNeutral => 2.0,
             TonemapperKind::ReinhardExtended => 3.0,
+            TonemapperKind::AgX => 4.0,
         };
 
         let uniforms = FrameUniforms {
@@ -2920,6 +3034,33 @@ impl StageRenderer {
                     frame.look.lights.strength[row * 4 + col].clamp(0.0, 16.0)
                 })
             }),
+            wave_weather: [
+                frame.look.waves.height,
+                frame.look.waves.choppiness,
+                frame.look.waves.speed,
+                match frame.look.weather.kind {
+                    stage_types::WeatherKind::Clear => 0.0,
+                    stage_types::WeatherKind::Rain => 1.0,
+                    stage_types::WeatherKind::Storm => 2.0,
+                    stage_types::WeatherKind::Snow => 3.0,
+                },
+            ],
+            wind_params: [
+                frame.look.wind.strength,
+                frame.look.wind.direction_deg.to_radians(),
+                frame.look.wind.gustiness,
+                frame.look.weather.intensity,
+            ],
+            surface_weather: [
+                frame.look.weather.wetness,
+                frame.look.weather.puddle_coverage,
+                match frame.look.weather.kind {
+                    stage_types::WeatherKind::Rain => frame.look.weather.intensity,
+                    stage_types::WeatherKind::Storm => (frame.look.weather.intensity * 1.35).min(1.0),
+                    _ => frame.look.weather_rain * 0.65,
+                },
+                0.0,
+            ],
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -3069,7 +3210,10 @@ impl StageRenderer {
             }
         }
 
-        if !self.arena.translucent_draw_list().is_empty() || self.gizmo_vert_count > 0 {
+        if !self.arena.translucent_draw_list().is_empty()
+            || self.particle_index_count > 0
+            || self.gizmo_vert_count > 0
+        {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stage_translucent_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3113,6 +3257,17 @@ impl StageRenderer {
                         0..1,
                     );
                 }
+            }
+
+            if self.particle_index_count > 0
+                && let (Some(vb), Some(ib)) = (&self.particle_vb, &self.particle_ib)
+            {
+                rpass.set_pipeline(&self.particle_pipeline);
+                rpass.set_bind_group(0, &self.frame_shadow_bg, &[]);
+                rpass.set_bind_group(1, &self.skin_gpu.bind_group, &[]);
+                rpass.set_vertex_buffer(0, vb.slice(..));
+                rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..self.particle_index_count, 0, 0..1);
             }
 
             if self.gizmo_vert_count > 0
@@ -3186,6 +3341,51 @@ impl StageRenderer {
             }
         } else {
             self.entity_index_count = 0;
+        }
+
+        // Build per-frame unified particle billboards (rain, snow, embers, fireflies, dust, leaves, splashes)
+        let particles = crate::particles::build_particle_mesh(
+            frame.camera.position.to_array(),
+            frame.camera.right().to_array(),
+            frame.camera.up().to_array(),
+            frame.time_secs,
+            &frame.look.weather,
+            &frame.look.wind,
+            &frame.look.particles,
+        );
+        if !particles.is_empty() {
+            let v_bytes = bytemuck::cast_slice(&particles.vertices);
+            let i_bytes = bytemuck::cast_slice(&particles.indices);
+            let v_len = v_bytes.len() as u64;
+            let i_len = i_bytes.len() as u64;
+
+            if v_len > self.particle_vb_cap || self.particle_vb.is_none() {
+                let cap = v_len.next_power_of_two().max(4096);
+                self.particle_vb = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("stage_particle_vb"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.particle_vb_cap = cap;
+            }
+            if i_len > self.particle_ib_cap || self.particle_ib.is_none() {
+                let cap = i_len.next_power_of_two().max(2048);
+                self.particle_ib = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("stage_particle_ib"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.particle_ib_cap = cap;
+            }
+            if let (Some(vb), Some(ib)) = (&self.particle_vb, &self.particle_ib) {
+                queue.write_buffer(vb, 0, v_bytes);
+                queue.write_buffer(ib, 0, i_bytes);
+            }
+            self.particle_index_count = particles.indices.len() as u32;
+        } else {
+            self.particle_index_count = 0;
         }
 
         if frame.show_gizmos && !frame.gizmos.is_empty() {
@@ -3380,6 +3580,90 @@ impl StageRenderer {
         height: u32,
         frame: &RenderFrameParams,
     ) -> &wgpu::Texture {
+        let w = width.max(16);
+        let h = height.max(16);
+        let use_optix = frame.look.renderer == stage_types::RenderMode::PathTracing
+            && self.path_tracer.is_some();
+        if use_optix {
+            self.ensure_targets(device, w, h);
+            let needed = (w as usize) * (h as usize) * 4;
+            let mut buf = std::mem::take(&mut self.pt_upload_buf);
+            buf.resize(needed, 0);
+
+            let pt_cfg = &frame.look.path_tracer;
+            let max_samples = pt_cfg.max_samples.max(1);
+            let spp_per_pass = pt_cfg.spp_per_pass.max(1);
+            let max_bounces = pt_cfg.max_bounces.clamp(1, 8);
+            let can_upscale =
+                pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
+
+            let mut accumulated = 0u32;
+            let mut pass = 0u32;
+            let mut ok = true;
+            while accumulated < max_samples {
+                let remaining = max_samples - accumulated;
+                let spp = spp_per_pass.min(remaining);
+                let is_last = accumulated + spp >= max_samples;
+                let mut cfg = PathTracerConfig {
+                    spp,
+                    max_bounces,
+                    denoise: is_last && pt_cfg.denoiser,
+                    temporal: false,
+                    upscale_2x: is_last && pt_cfg.denoiser && can_upscale,
+                    reset_history: pass == 0,
+                    frame_index: self.pt_frame_index,
+                    accumulate: pass > 0,
+                };
+                match self.render_path_traced_rgba16f(w, h, frame, &mut cfg, &mut buf) {
+                    Ok(_) => {
+                        accumulated += spp;
+                        pass += 1;
+                    }
+                    Err(err) => {
+                        tracing::warn!("Offscreen OptiX path trace failed: {err:#}; falling back to raster.");
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let targets = self.targets.as_ref().unwrap();
+                queue.write_texture(
+                    targets._hdr_scene_tex.as_image_copy(),
+                    bytemuck::cast_slice(&buf),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 8),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            self.pt_upload_buf = buf;
+            if ok {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("stage_offscreen_pt_hdr_enc"),
+                });
+                self.encode_bloom(&mut encoder, frame);
+                let targets = self.targets.as_ref().unwrap();
+                fullscreen_pass(
+                    &mut encoder,
+                    "stage_hdr_composite_pass",
+                    &targets.hdr_composite_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    &self.hdr_composite_pipeline,
+                    &targets.bg_composite,
+                    0.0,
+                );
+                queue.submit(Some(encoder.finish()));
+                return &self.targets.as_ref().unwrap().hdr_composite_tex;
+            }
+        }
+
         self.render_samples(device, queue, width, height, frame);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("stage_offscreen_hdr_enc"),

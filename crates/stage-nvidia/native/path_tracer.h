@@ -27,7 +27,7 @@ struct PtEmissiveTri {
     float emission[3]; // linear RGB radiance * weight
     float area;
     float normal[3];
-    float pad;
+    float power;       // area * luminance(emission) for CDF importance sampling
 };
 
 struct PtHitGroupData {
@@ -44,6 +44,7 @@ struct PtLaunchParams {
     float4* albedo_out;     // render_w * render_h (first-hit diffuse albedo)
     float4* normal_out;     // render_w * render_h (first-hit world-space normal)
     float2* flow_out;       // render_w * render_h (screen-space motion vectors, curr - prev px)
+    float4* accum_var;      // render_w * render_h (x=mean_lum, y=m2, z=count, w=converged)
 
     // Texture atlas (RGBA8 normalized, crisp point/linear lookup via manual UV wrap)
     const uchar4* atlas_rgba;
@@ -63,30 +64,63 @@ struct PtLaunchParams {
     uint32_t entity_skin_count;
     uint32_t pad_ent;
 
-    // Emissive triangle list for Next Event Estimation
+    // Emissive triangle list + power CDF for Next Event Estimation
     const PtEmissiveTri* emissives;
+    const float* emissive_cdf;
     uint32_t emissive_count;
-    uint32_t pad1;
+    float emissive_total_power;
 
     // Camera matrices (column-major, matching glam::Mat4)
     float inv_view_proj[16];
     float prev_view_proj[16];
+    float prev_inv_view_proj[16];
     float camera_pos[3];
     float time_secs;
+    float prev_camera_pos[3];
+    float sun_intensity;
 
     // Sky / Sun / Weather
     float sun_dir[3];
-    float sun_intensity;
-    float sun_color[3];
     float weather_rain;
-    float sky_zenith[3];
+    float sun_color[3];
     float fog_density;
-    float sky_horizon[3];
+    float sky_zenith[3];
     float exposure_ev;
+    float sky_horizon[3];
     float water_reflection;
     float water_caustics;
     uint32_t vanilla;
-    uint32_t pad2;
+
+    // Clouds / Volumetric Fog / Caustics
+    float cloud_coverage;
+    float cloud_density;
+    float caustics_strength;
+    uint32_t volumetric_fog_steps;
+
+    // DoF / Motion Blur / Adaptive Sampling
+    uint32_t dof_enabled;
+    float dof_f_stop;
+    float dof_focal_distance;
+    uint32_t dof_aperture_blades;
+    uint32_t adaptive_sampling;
+    float adaptive_threshold;
+    float motion_blur_shutter;
+    uint32_t accum_samples;
+
+    // Weather / Waves / Wind
+    uint32_t weather_kind;
+    float weather_intensity;
+    float wetness;
+    float puddle_coverage;
+    float wave_height;
+    float wave_choppiness;
+    float wave_speed;
+    float wind_strength;
+    float wind_direction_deg;
+    float wind_gustiness;
+
+    // Light mixer multipliers
+    float light_mix[12];
 
     // Sampling & denoiser dimensions
     uint32_t render_width;

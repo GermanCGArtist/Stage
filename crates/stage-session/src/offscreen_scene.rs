@@ -308,6 +308,26 @@ impl OffscreenScene {
         if project.look.renderer == RenderMode::RayTracing && !renderer.supports_ray_tracing() {
             tracing::warn!("Offscreen GPU does not support ray tracing. Using raster lighting.");
         }
+        #[cfg(feature = "optix-cuda")]
+        if project.look.renderer == RenderMode::PathTracing {
+            match stage_nvidia::OptixPathTracer::new() {
+                Ok(pt) => {
+                    tracing::info!("Attached OptiX path tracer to offscreen renderer.");
+                    renderer.set_path_tracer(Some(Box::new(pt)));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Offscreen OptiX path tracer unavailable ({err:#}). Falling back to raster."
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "optix-cuda"))]
+        if project.look.renderer == RenderMode::PathTracing {
+            tracing::warn!(
+                "Offscreen export requested PathTracing, but binary was built without `optix-cuda`. Using raster."
+            );
+        }
         renderer.set_vram_budget_mb(project.world.vram_budget_mb);
         renderer.set_shadow_resolution(&gpu.device, project.world.shadow_resolution);
 
@@ -530,7 +550,10 @@ mod tests {
 
     #[test]
     fn more_samples_keep_the_exposure_and_smooth_the_edges() {
-        let project = StageProject::demo_citadel();
+        let mut project = StageProject::demo_citadel();
+        // Disable ambient HDR particles so single-pixel embers/fireflies do not skew
+        // horizontal edge roughness when streaked across shutter samples.
+        project.look.particles.enabled = false;
         let Ok(mut scene) = OffscreenScene::new(&project, None, PlayerSkinBank::default()) else {
             eprintln!("Skipping: no graphics device");
             return;

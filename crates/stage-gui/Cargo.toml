@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-optix-cuda = ["dep:stage-nvidia", "stage-nvidia/optix-cuda"]
+optix-cuda = ["dep:stage-nvidia", "stage-nvidia/optix-cuda", "stage-session/optix-cuda"]
 
 [dependencies]
 stage-nvidia = { path = "../stage-nvidia", optional = true }

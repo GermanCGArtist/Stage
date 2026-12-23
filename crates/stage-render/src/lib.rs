@@ -6,6 +6,7 @@
 pub mod arena;
 pub mod demo_world;
 pub mod entities;
+pub mod particles;
 pub mod path_tracing;
 pub mod ray_tracing;
 pub mod renderer;

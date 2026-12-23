@@ -4,7 +4,7 @@
 use eframe::egui::{self, Margin, RichText, Vec2};
 use stage_types::{
     CameraInterpolation, ClockSource, EasingKind, HdrMode, LookPresetKind, RenderMode,
-    StageProject, TonemapperKind, VisualStyle,
+    StageProject, TonemapperKind, VisualStyle, WeatherKind,
 };
 
 use stage_ui::{self as theme, ButtonTone, Palette};
@@ -366,6 +366,94 @@ fn ui_look_hdr_section(
                     prop_slider_u32(ui, palette, "BOUNCE", &mut pt.max_bounces, 1..=8, "");
                     prop_slider_u32(ui, palette, "SPP/PASS", &mut pt.spp_per_pass, 1..=16, "");
                     prop_slider_u32(ui, palette, "SAMPLES", &mut pt.max_samples, 8..=256, "");
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("DEPTH OF FIELD")
+                            .monospace()
+                            .size(9.5)
+                            .color(palette.ink_muted),
+                    );
+                    ui.checkbox(&mut pt.dof_enabled, "Enable DOF")
+                        .on_hover_text("Physically-based thin-lens depth of field");
+                    ui.add_enabled_ui(pt.dof_enabled, |ui| {
+                        prop_slider(ui, palette, "F-STOP", &mut pt.dof_f_stop, 1.2..=22.0, "f/");
+                        prop_slider(
+                            ui,
+                            palette,
+                            "FOCUS",
+                            &mut pt.dof_focal_distance,
+                            1.0..=250.0,
+                            "m",
+                        );
+                        prop_slider_u32(
+                            ui,
+                            palette,
+                            "BLADES",
+                            &mut pt.dof_aperture_blades,
+                            0..=12,
+                            "",
+                        );
+                    });
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("SAMPLING & FX")
+                            .monospace()
+                            .size(9.5)
+                            .color(palette.ink_muted),
+                    );
+                    ui.checkbox(&mut pt.adaptive_sampling, "Adaptive sampling")
+                        .on_hover_text("Stop tracing converged pixels adaptively");
+                    ui.add_enabled_ui(pt.adaptive_sampling, |ui| {
+                        prop_slider_decimals(
+                            ui,
+                            palette,
+                            "THRESH",
+                            &mut pt.adaptive_threshold,
+                            0.002..=0.1,
+                            "",
+                            3,
+                        );
+                    });
+                    prop_slider(
+                        ui,
+                        palette,
+                        "BLOOM",
+                        &mut pt.bloom_intensity,
+                        0.0..=2.0,
+                        "",
+                    );
+                    prop_slider(
+                        ui,
+                        palette,
+                        "B-THR",
+                        &mut pt.bloom_threshold,
+                        0.2..=5.0,
+                        "",
+                    );
+                    prop_slider(
+                        ui,
+                        palette,
+                        "CAUSTIC",
+                        &mut pt.caustics_strength,
+                        0.0..=2.0,
+                        "",
+                    );
+                    prop_slider_u32(
+                        ui,
+                        palette,
+                        "FOG STP",
+                        &mut pt.volumetric_fog_steps,
+                        0..=16,
+                        "",
+                    );
+                    prop_slider(
+                        ui,
+                        palette,
+                        "SHUTTER",
+                        &mut pt.motion_blur_shutter,
+                        0.0..=1.0,
+                        "",
+                    );
                 });
         }
         let mut clock = project.look.clock_source();
@@ -605,7 +693,8 @@ fn ui_look_hdr_section(
                 );
                 for tm in TonemapperKind::ALL {
                     let short = match tm {
-                        TonemapperKind::AgxPunchy => "AgX",
+                        TonemapperKind::AgxPunchy => "AgX-P",
+                        TonemapperKind::AgX => "AgX",
                         TonemapperKind::AcesFilmic => "ACES",
                         TonemapperKind::KhronosPbrNeutral => "PBR-N",
                         TonemapperKind::ReinhardExtended => "REINH",
@@ -644,6 +733,158 @@ fn ui_look_hdr_section(
                 0.0..=1.0,
                 "",
             );
+        });
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui_weather_env_section(ui, palette, project);
+    });
+}
+
+fn ui_weather_env_section(ui: &mut egui::Ui, palette: &Palette, project: &mut StageProject) {
+    egui::CollapsingHeader::new(
+        RichText::new("WEATHER, WIND, WAVES & PARTICLES")
+            .monospace()
+            .size(10.0)
+            .strong()
+            .color(palette.player),
+    )
+    .id_salt("weather_wind_waves_particles")
+    .default_open(true)
+    .show(ui, |ui| {
+        // Weather
+        ui.label(
+            RichText::new("WEATHER")
+                .monospace()
+                .size(9.5)
+                .color(palette.ink_muted),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+            for kind in WeatherKind::ALL {
+                let tone = if project.look.weather.kind == kind {
+                    ButtonTone::Player
+                } else {
+                    ButtonTone::Subtle
+                };
+                if theme::term_button_compact(ui, palette, kind.label(), tone).clicked() {
+                    project.look.weather.kind = kind;
+                }
+            }
+        });
+        prop_slider(
+            ui,
+            palette,
+            "INTENS",
+            &mut project.look.weather.intensity,
+            0.0..=1.0,
+            "",
+        );
+        prop_slider(
+            ui,
+            palette,
+            "WETNESS",
+            &mut project.look.weather.wetness,
+            0.0..=1.0,
+            "",
+        );
+        prop_slider(
+            ui,
+            palette,
+            "PUDDLES",
+            &mut project.look.weather.puddle_coverage,
+            0.0..=1.0,
+            "",
+        );
+
+        ui.add_space(3.0);
+        // Waves
+        ui.label(
+            RichText::new("WAVES")
+                .monospace()
+                .size(9.5)
+                .color(palette.ink_muted),
+        );
+        prop_slider(
+            ui,
+            palette,
+            "HEIGHT",
+            &mut project.look.waves.height,
+            0.0..=2.0,
+            "",
+        );
+        prop_slider(
+            ui,
+            palette,
+            "CHOP",
+            &mut project.look.waves.choppiness,
+            0.0..=2.0,
+            "",
+        );
+        prop_slider(
+            ui,
+            palette,
+            "SPEED",
+            &mut project.look.waves.speed,
+            0.0..=3.0,
+            "×",
+        );
+
+        ui.add_space(3.0);
+        // Wind
+        ui.label(
+            RichText::new("WIND")
+                .monospace()
+                .size(9.5)
+                .color(palette.ink_muted),
+        );
+        prop_slider(
+            ui,
+            palette,
+            "STREN",
+            &mut project.look.wind.strength,
+            0.0..=2.0,
+            "",
+        );
+        prop_slider(
+            ui,
+            palette,
+            "DIR",
+            &mut project.look.wind.direction_deg,
+            0.0..=360.0,
+            "°",
+        );
+        prop_slider(
+            ui,
+            palette,
+            "GUST",
+            &mut project.look.wind.gustiness,
+            0.0..=1.0,
+            "",
+        );
+
+        ui.add_space(3.0);
+        // Particles
+        ui.label(
+            RichText::new("PARTICLES")
+                .monospace()
+                .size(9.5)
+                .color(palette.ink_muted),
+        );
+        let p = &mut project.look.particles;
+        ui.checkbox(&mut p.enabled, "Enable particles")
+            .on_hover_text("Unified atmospheric particle simulation across all render modes");
+        ui.add_enabled_ui(p.enabled, |ui| {
+            prop_slider(ui, palette, "DENSITY", &mut p.density, 0.0..=5.0, "×");
+            prop_slider_u32(ui, palette, "MAX CNT", &mut p.max_particles, 0..=120_000, "");
+            ui.add_space(2.0);
+            prop_slider(ui, palette, "RAIN", &mut p.rain, 0.0..=2.0, "");
+            prop_slider(ui, palette, "SNOW", &mut p.snow, 0.0..=2.0, "");
+            prop_slider(ui, palette, "EMBERS", &mut p.embers, 0.0..=2.0, "");
+            prop_slider(ui, palette, "FIREFLY", &mut p.fireflies, 0.0..=2.0, "");
+            prop_slider(ui, palette, "DUST", &mut p.dust, 0.0..=2.0, "");
+            prop_slider(ui, palette, "LEAVES", &mut p.leaves, 0.0..=2.0, "");
+            prop_slider(ui, palette, "SPLASH", &mut p.splashes, 0.0..=2.0, "");
         });
     });
 }
@@ -808,6 +1049,18 @@ fn prop_slider(
     range: std::ops::RangeInclusive<f32>,
     suffix: &str,
 ) -> bool {
+    prop_slider_decimals(ui, palette, label, val, range, suffix, 2)
+}
+
+fn prop_slider_decimals(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+    max_decimals: usize,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
@@ -833,7 +1086,7 @@ fn prop_slider(
         let resp = ui.add(
             egui::Slider::new(val, range)
                 .suffix(suffix)
-                .max_decimals(2)
+                .max_decimals(max_decimals)
                 .clamping(egui::SliderClamping::Always),
         );
         if resp.changed() {
