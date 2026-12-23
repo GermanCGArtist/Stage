@@ -223,6 +223,8 @@ void nv_pt_destroy(StageNvPtContext* ctx);
 int32_t nv_pt_upload_atlas(
     StageNvPtContext* ctx,
     const uint8_t* rgba8,
+    const uint8_t* normal_rgba8,
+    const uint8_t* specular_rgba8,
     uint32_t width,
     uint32_t height,
     float tile_size,
@@ -230,6 +232,22 @@ int32_t nv_pt_upload_atlas(
     uint32_t cols,
     char* err_buf,
     size_t err_cap);
+
+/// Uploads or replaces the dynamic entity mesh (triangles with 52-byte `PtEntityVertex`)
+/// and optional concatenated 64x64 RGBA8 player skin slices (`skin_count * 64 * 64 * 4`).
+/// If `skin_rgba8` is NULL, previously uploaded skins are retained.
+int32_t nv_pt_upload_entities(
+    StageNvPtContext* ctx,
+    const void* verts,
+    uint32_t vcount,
+    const uint32_t* inds,
+    uint32_t icount,
+    const uint8_t* skin_rgba8,
+    uint32_t skin_count,
+    char* err_buf,
+    size_t err_cap);
+
+void nv_pt_clear_entities(StageNvPtContext* ctx);
 
 /// Uploads or replaces all 3 layers (opaque=0, cutout=1, translucent=2) of a chunk.
 int32_t nv_pt_upsert_chunk(

@@ -11,6 +11,15 @@ struct PtTerrainVertex {
     uint32_t tint_emissive;
 };
 
+// Matches stage_render::entities::EntityVertex (52 bytes).
+struct PtEntityVertex {
+    float pos[3];
+    float normal[3];
+    float uv[2];
+    float color[4];
+    uint32_t skin_layer;
+};
+
 struct PtEmissiveTri {
     float v0[3];
     float v1[3];
@@ -24,7 +33,8 @@ struct PtEmissiveTri {
 struct PtHitGroupData {
     const PtTerrainVertex* vertices;
     const uint32_t* indices;
-    uint32_t layer; // 0 = opaque, 1 = cutout, 2 = translucent
+    const PtEntityVertex* entity_verts;
+    uint32_t layer; // 0 = opaque, 1 = cutout, 2 = translucent, 3 = entity
     uint32_t pad;
 };
 
@@ -37,12 +47,21 @@ struct PtLaunchParams {
 
     // Texture atlas (RGBA8 normalized, crisp point/linear lookup via manual UV wrap)
     const uchar4* atlas_rgba;
+    cudaTextureObject_t atlas_normal_tex;
+    cudaTextureObject_t atlas_specular_tex;
+    uint32_t has_normal_atlas;
+    uint32_t has_specular_atlas;
     uint32_t atlas_width;
     uint32_t atlas_height;
     float tile_size;
     float tile_stride;
     uint32_t atlas_cols;
     uint32_t pad0;
+
+    // Dynamic entity player skin slices (64x64 RGBA8 concatenated)
+    const uchar4* entity_skins_rgba;
+    uint32_t entity_skin_count;
+    uint32_t pad_ent;
 
     // Emissive triangle list for Next Event Estimation
     const PtEmissiveTri* emissives;

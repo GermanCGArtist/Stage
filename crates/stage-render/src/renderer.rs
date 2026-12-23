@@ -175,6 +175,8 @@ struct SkinBankGpuResources {
     bind_group: wgpu::BindGroup,
     lookup: HashMap<String, u32>,
     next_layer: u32,
+    cpu_layers: Vec<u8>,
+    cpu_dirty: bool,
 }
 
 struct RenderTargets {
@@ -1885,12 +1887,19 @@ impl StageRenderer {
             ],
         });
 
+        let mut cpu_layers = Vec::with_capacity(layers.len() * SKIN_BYTES);
+        for rgba in &layers {
+            cpu_layers.extend_from_slice(rgba);
+        }
+
         SkinBankGpuResources {
             skin_array_tex: tex,
             capacity,
             bind_group,
             lookup,
             next_layer,
+            cpu_layers,
+            cpu_dirty: true,
         }
     }
 
@@ -1949,6 +1958,12 @@ impl StageRenderer {
                 self.skin_gpu.lookup.insert(k, idx);
                 idx
             };
+            let byte_off = (layer_idx as usize) * SKIN_BYTES;
+            if byte_off + SKIN_BYTES > self.skin_gpu.cpu_layers.len() {
+                self.skin_gpu.cpu_layers.resize(byte_off + SKIN_BYTES, 0);
+            }
+            self.skin_gpu.cpu_layers[byte_off..byte_off + SKIN_BYTES].copy_from_slice(&s.rgba);
+            self.skin_gpu.cpu_dirty = true;
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.skin_gpu.skin_array_tex,
@@ -2013,6 +2028,7 @@ impl StageRenderer {
         }
         if let Some(pt) = &mut self.path_tracer {
             pt.clear_chunks();
+            pt.clear_entities();
         }
         self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         self.pt_prev_view_proj = None;
@@ -2031,6 +2047,7 @@ impl StageRenderer {
         self.path_tracer = backend;
         self.pt_prev_view_proj = None;
         self.pt_frame_index = 0;
+        self.skin_gpu.cpu_dirty = true;
     }
 
     pub fn supports_path_tracing(&self) -> bool {
@@ -2067,6 +2084,34 @@ impl StageRenderer {
             .path_tracer
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("No path tracer backend attached"))?;
+
+        // Forward dynamic entity / player / mob geometry (plus updated 64x64 player skins)
+        if frame.entities.is_empty() {
+            pt.clear_entities();
+        } else {
+            let (ent_verts, ent_inds) =
+                build_entity_geometry(&frame.entities, frame.time_secs, &self.skin_gpu.lookup);
+            let skin_atlas_rgba = if self.skin_gpu.cpu_dirty && self.skin_gpu.next_layer > 0 {
+                Some(self.skin_gpu.cpu_layers.as_slice())
+            } else {
+                None
+            };
+            let skin_count = if skin_atlas_rgba.is_some() {
+                self.skin_gpu.next_layer
+            } else {
+                0
+            };
+            if let Err(err) = pt.upload_entities(&crate::path_tracing::EntityUpload {
+                vertices: &ent_verts,
+                indices: &ent_inds,
+                skin_atlas_rgba,
+                skin_count,
+            }) {
+                tracing::warn!("Path tracer entity upload failed: {err:#}");
+            } else if skin_atlas_rgba.is_some() {
+                self.skin_gpu.cpu_dirty = false;
+            }
+        }
         let aspect = width as f32 / height.max(1) as f32;
         let view = frame.camera.view_matrix();
         let proj = reversed_camera_projection(
@@ -2470,6 +2515,16 @@ impl StageRenderer {
             mix(&mut key, u64::from(max_bounces));
             mix(&mut key, u64::from(spp_per_pass));
             mix(&mut key, u64::from(max_samples));
+            mix(&mut key, frame.entities.len() as u64);
+            for ent in &frame.entities {
+                mix(&mut key, ent.id as u32 as u64);
+                for c in ent.position {
+                    mix(&mut key, c.to_bits() as u64);
+                }
+                mix(&mut key, ent.yaw_rad.to_bits() as u64);
+                mix(&mut key, ent.pitch_rad.to_bits() as u64);
+                mix(&mut key, ent.limb_swing.to_bits() as u64);
+            }
 
             let moved = key != self.pt_accum_key || self.pt_accum_size != (w, h);
             if moved {

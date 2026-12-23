@@ -189,6 +189,8 @@ unsafe extern "C" {
     pub fn nv_pt_upload_atlas(
         ctx: *mut StageNvPtContext,
         rgba8: *const u8,
+        normal_rgba8: *const u8,
+        specular_rgba8: *const u8,
         width: u32,
         height: u32,
         tile_size: f32,
@@ -197,6 +199,20 @@ unsafe extern "C" {
         err_buf: *mut u8,
         err_cap: usize,
     ) -> i32;
+
+    pub fn nv_pt_upload_entities(
+        ctx: *mut StageNvPtContext,
+        verts: *const c_void,
+        vcount: u32,
+        inds: *const u32,
+        icount: u32,
+        skin_rgba8: *const u8,
+        skin_count: u32,
+        err_buf: *mut u8,
+        err_cap: usize,
+    ) -> i32;
+
+    pub fn nv_pt_clear_entities(ctx: *mut StageNvPtContext);
 
     #[allow(clippy::too_many_arguments)]
     pub fn nv_pt_upsert_chunk(

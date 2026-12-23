@@ -299,11 +299,24 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
     }
 
     fn upload_atlas(&mut self, atlas: &stage_render::AtlasUpload) -> Result<()> {
+        let expected_len = (atlas.width as usize) * (atlas.height as usize) * 4;
+        let normal_ptr = atlas
+            .normal_rgba
+            .as_ref()
+            .filter(|v| v.len() == expected_len)
+            .map_or(std::ptr::null(), |v| v.as_ptr());
+        let spec_ptr = atlas
+            .specular_rgba
+            .as_ref()
+            .filter(|v| v.len() == expected_len)
+            .map_or(std::ptr::null(), |v| v.as_ptr());
         let mut err = [0u8; 512];
         let rc = unsafe {
             ffi::nv_pt_upload_atlas(
                 self.ptr,
                 atlas.albedo_rgba.as_ptr(),
+                normal_ptr,
+                spec_ptr,
                 atlas.width,
                 atlas.height,
                 atlas.tile_size as f32,
@@ -315,6 +328,39 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
         };
         anyhow::ensure!(rc == 0, "nv_pt_upload_atlas failed: {}", err_str(&err));
         Ok(())
+    }
+
+    fn upload_entities(&mut self, entities: &stage_render::path_tracing::EntityUpload<'_>) -> Result<()> {
+        const SKIN_BYTES: usize = 64 * 64 * 4;
+        let (skin_ptr, skin_count) = match entities.skin_atlas_rgba {
+            Some(bytes)
+                if entities.skin_count > 0
+                    && bytes.len() >= (entities.skin_count as usize) * SKIN_BYTES =>
+            {
+                (bytes.as_ptr(), entities.skin_count)
+            }
+            _ => (std::ptr::null(), 0),
+        };
+        let mut err = [0u8; 512];
+        let rc = unsafe {
+            ffi::nv_pt_upload_entities(
+                self.ptr,
+                entities.vertices.as_ptr().cast(),
+                entities.vertices.len() as u32,
+                entities.indices.as_ptr(),
+                entities.indices.len() as u32,
+                skin_ptr,
+                skin_count,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        anyhow::ensure!(rc == 0, "nv_pt_upload_entities failed: {}", err_str(&err));
+        Ok(())
+    }
+
+    fn clear_entities(&mut self) {
+        unsafe { ffi::nv_pt_clear_entities(self.ptr) };
     }
 
     fn upsert_chunk(&mut self, upload: &stage_render::ChunkMeshUpload) -> Result<()> {

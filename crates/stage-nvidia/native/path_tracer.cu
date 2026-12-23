@@ -159,10 +159,7 @@ __device__ __forceinline__ float3 sample_cosine_hemisphere(float3 n, float u1, f
 // ---------------------------------------------------------------------------
 // Atlas sampling (crisp Minecraft pixel art with local UV tiling inside tile)
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ float4 sample_atlas(float u, float v, float tile_id_f) {
-    if (!pt_params.atlas_rgba || pt_params.atlas_width == 0 || pt_params.atlas_height == 0) {
-        return make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-    }
+__device__ __forceinline__ float2 atlas_pixel_coords(float u, float v, float tile_id_f) {
     int tile_id = max(0, int(floorf(tile_id_f + 0.5f)));
     int cols = (int)max(1u, pt_params.atlas_cols);
     int tx = tile_id % cols;
@@ -174,8 +171,16 @@ __device__ __forceinline__ float4 sample_atlas(float u, float v, float tile_id_f
     float pad = 0.5f * (pt_params.tile_stride - pt_params.tile_size);
     float px = float(tx) * pt_params.tile_stride + pad + clampf(fu, 0.0f, 0.9999f) * pt_params.tile_size;
     float py = float(ty) * pt_params.tile_stride + pad + clampf(fv, 0.0f, 0.9999f) * pt_params.tile_size;
-    int ix = min(max(int(px), 0), (int)pt_params.atlas_width - 1);
-    int iy = min(max(int(py), 0), (int)pt_params.atlas_height - 1);
+    return make_float2(px, py);
+}
+
+__device__ __forceinline__ float4 sample_atlas(float u, float v, float tile_id_f) {
+    if (!pt_params.atlas_rgba || pt_params.atlas_width == 0 || pt_params.atlas_height == 0) {
+        return make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+    float2 p = atlas_pixel_coords(u, v, tile_id_f);
+    int ix = min(max(int(p.x), 0), (int)pt_params.atlas_width - 1);
+    int iy = min(max(int(p.y), 0), (int)pt_params.atlas_height - 1);
     uchar4 c = pt_params.atlas_rgba[iy * (int)pt_params.atlas_width + ix];
     const float inv = 1.0f / 255.0f;
     return make_float4(
@@ -183,6 +188,130 @@ __device__ __forceinline__ float4 sample_atlas(float u, float v, float tile_id_f
         srgb_to_linear_c(float(c.y) * inv),
         srgb_to_linear_c(float(c.z) * inv),
         float(c.w) * inv);
+}
+
+__device__ __forceinline__ float4 sample_atlas_tex_raw(
+    cudaTextureObject_t tex,
+    float u,
+    float v,
+    float tile_id_f)
+{
+    float2 p = atlas_pixel_coords(u, v, tile_id_f);
+    return tex2D<float4>(tex, p.x + 0.5f, p.y + 0.5f);
+}
+
+__device__ __forceinline__ float4 sample_entity_skin(float u, float v, uint32_t skin_layer) {
+    if (!pt_params.entity_skins_rgba || skin_layer >= pt_params.entity_skin_count) {
+        return make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+    int ix = min(max(int(floorf(clampf(u, 0.0f, 0.9999f) * 64.0f)), 0), 63);
+    int iy = min(max(int(floorf(clampf(v, 0.0f, 0.9999f) * 64.0f)), 0), 63);
+    size_t idx = (size_t)skin_layer * 64u * 64u + (size_t)iy * 64u + (size_t)ix;
+    uchar4 c = pt_params.entity_skins_rgba[idx];
+    const float inv = 1.0f / 255.0f;
+    return make_float4(
+        srgb_to_linear_c(float(c.x) * inv),
+        srgb_to_linear_c(float(c.y) * inv),
+        srgb_to_linear_c(float(c.z) * inv),
+        float(c.w) * inv);
+}
+
+// Constructs a right-handed tangent basis from triangle positions and UVs.
+__device__ __forceinline__ void compute_tangent_frame(
+    float3 p0, float3 p1, float3 p2,
+    float u0, float v0, float u1, float v1, float u2, float v2,
+    float3 n,
+    float3& out_t, float3& out_b)
+{
+    float3 e1 = p1 - p0;
+    float3 e2 = p2 - p0;
+    float du1 = u1 - u0;
+    float dv1 = v1 - v0;
+    float du2 = u2 - u0;
+    float dv2 = v2 - v0;
+    float det = du1 * dv2 - du2 * dv1;
+    if (fabsf(det) > 1e-8f) {
+        float inv_det = 1.0f / det;
+        float3 t = (e1 * dv2 - e2 * dv1) * inv_det;
+        t = t - n * dot3(t, n);
+        if (dot3(t, t) > 1e-8f) {
+            out_t = normalize3(t);
+            out_b = normalize3(cross3(n, out_t));
+            return;
+        }
+    }
+    build_onb(n, out_t, out_b);
+}
+
+// ---------------------------------------------------------------------------
+// GGX Microfacet BRDF + Fresnel Schlick + Balance-Heuristic MIS
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float luminance3(float3 c) {
+    return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+}
+
+__device__ __forceinline__ float3 fresnel_schlick(float cos_theta, float3 f0) {
+    float t = powf(clampf(1.0f - cos_theta, 0.0f, 1.0f), 5.0f);
+    return f0 + (f3(1.0f, 1.0f, 1.0f) - f0) * t;
+}
+
+__device__ __forceinline__ float D_GGX(float ndh, float alpha) {
+    float a2 = alpha * alpha;
+    float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    return a2 / fmaxf(PT_PI * denom * denom, 1e-7f);
+}
+
+__device__ __forceinline__ float G1_Smith_GGX(float ndx, float alpha) {
+    float a2 = alpha * alpha;
+    float k = a2;
+    return (2.0f * ndx) / fmaxf(ndx + sqrtf(k + (1.0f - k) * ndx * ndx), 1e-6f);
+}
+
+__device__ __forceinline__ float G_Smith_GGX(float ndv, float ndl, float alpha) {
+    return G1_Smith_GGX(ndv, alpha) * G1_Smith_GGX(ndl, alpha);
+}
+
+__device__ __forceinline__ float3 eval_ggx_brdf(
+    float3 n, float3 v, float3 l,
+    float3 albedo, float metallic, float3 f0, float alpha)
+{
+    float ndl = clampf(dot3(n, l), 0.0f, 1.0f);
+    float ndv = clampf(dot3(n, v), 1e-4f, 1.0f);
+    if (ndl <= 0.0f) return f3(0.0f, 0.0f, 0.0f);
+    float3 h = normalize3(v + l);
+    float ndh = clampf(dot3(n, h), 0.0f, 1.0f);
+    float vdh = clampf(dot3(v, h), 0.0f, 1.0f);
+    float3 F = fresnel_schlick(vdh, f0);
+    float D = D_GGX(ndh, alpha);
+    float G = G_Smith_GGX(ndv, ndl, alpha);
+    float3 spec = F * (D * G / fmaxf(4.0f * ndv * ndl, 1e-6f));
+    float3 kd = (f3(1.0f, 1.0f, 1.0f) - F) * (1.0f - metallic);
+    float3 diff = kd * albedo * PT_INV_PI;
+    return diff + spec;
+}
+
+__device__ __forceinline__ float3 sample_ggx_half_vector(float3 n, float alpha, float u1, float u2) {
+    float a2 = alpha * alpha;
+    float cos_theta = sqrtf((1.0f - u1) / fmaxf(1.0f + (a2 - 1.0f) * u1, 1e-6f));
+    float sin_theta = sqrtf(fmaxf(0.0f, 1.0f - cos_theta * cos_theta));
+    float phi = 2.0f * PT_PI * u2;
+    float3 t, b;
+    build_onb(n, t, b);
+    return normalize3(t * (sin_theta * cosf(phi)) + b * (sin_theta * sinf(phi)) + n * cos_theta);
+}
+
+__device__ __forceinline__ float pdf_ggx_dir(float3 n, float3 v, float3 l, float alpha) {
+    float ndl = dot3(n, l);
+    if (ndl <= 0.0f) return 0.0f;
+    float3 h = normalize3(v + l);
+    float ndh = clampf(dot3(n, h), 0.0f, 1.0f);
+    float vdh = fmaxf(dot3(v, h), 1e-5f);
+    return (D_GGX(ndh, alpha) * ndh) / (4.0f * vdh);
+}
+
+__device__ __forceinline__ float balance_heuristic(float pdf_a, float pdf_b) {
+    float denom = pdf_a + pdf_b;
+    return (denom > 1e-8f) ? (pdf_a / denom) : 0.0f;
 }
 
 // ---------------------------------------------------------------------------
@@ -257,7 +386,13 @@ struct RadiancePayload {
     float3 albedo;
     float3 emission;
     float alpha;
+    float roughness;   // GGX alpha = max(0.02, (1 - smoothness)^2)
+    float metallic;    // 0 = dielectric, 1 = conductor
+    float3 f0;         // specular reflectance at normal incidence
+    float sss;         // LabPBR porosity/subsurface hint [0,1]
+    float emissive_area;
     uint32_t flags;
+    uint32_t is_entity;
     float3 sky_color;
 };
 
@@ -333,6 +468,7 @@ extern "C" __global__ void __raygen__pathtrace() {
         float3 throughput = f3(1.0f, 1.0f, 1.0f);
         float3 sample_rad = f3(0.0f, 0.0f, 0.0f);
         bool specular_bounce = true;
+        float prev_bsdf_pdf = 0.0f;
         bool in_water = false;
         bool in_ice = false;
 
@@ -413,9 +549,17 @@ extern "C" __global__ void __raygen__pathtrace() {
                 }
             }
 
-            // Emissive contribution
+            // Emissive contribution with balance-heuristic MIS on indirect BSDF hits
             if (dot3(pay.emission, pay.emission) > 1e-6f) {
-                sample_rad = sample_rad + throughput * pay.emission;
+                if (specular_bounce || bounce == 0 || pt_params.emissive_count == 0) {
+                    sample_rad = sample_rad + throughput * pay.emission;
+                } else {
+                    float cos_l = fmaxf(fabsf(dot3(pay.geo_normal, ray_dir)), 0.01f);
+                    float area = fmaxf(pay.emissive_area, 1e-4f);
+                    float pdf_light = (pay.t * pay.t) / (area * cos_l * float(pt_params.emissive_count));
+                    float w_bsdf = balance_heuristic(prev_bsdf_pdf, pdf_light);
+                    sample_rad = sample_rad + throughput * pay.emission * w_bsdf;
+                }
             }
 
             const bool is_water = (pay.flags & PT_MAT_WATER) != 0u;
@@ -478,9 +622,19 @@ extern "C" __global__ void __raygen__pathtrace() {
                 continue;
             }
 
-            // Diffuse / Foliage surface
+            // Diffuse / LabPBR GGX Microfacet surface
             float3 albedo = pay.albedo;
-            // Direct Sun Next Event Estimation (soft jittered disk)
+            float3 view_dir = -ray_dir;
+            float alpha = clampf(pay.roughness, 0.02f, 1.0f);
+            float metallic = clampf(pay.metallic, 0.0f, 1.0f);
+            float3 f0 = pay.f0;
+            float ndv = clampf(dot3(n, view_dir), 1e-4f, 1.0f);
+            float3 f_view = fresnel_schlick(ndv, f0);
+            float spec_e = luminance3(f_view);
+            float diff_e = luminance3(albedo) * (1.0f - metallic) * (1.0f - spec_e);
+            float p_spec = clampf(spec_e / fmaxf(spec_e + diff_e, 1e-5f), (metallic > 0.5f) ? 0.5f : 0.05f, 0.95f);
+
+            // Direct Sun Next Event Estimation (soft jittered disk) with GGX BRDF
             float3 sun_dir = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
             if (sun_dir.y > -0.06f) {
                 float3 st, sb;
@@ -493,11 +647,12 @@ extern "C" __global__ void __raygen__pathtrace() {
                     float3 tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, 450.0f);
                     float rain_att = 1.0f - 0.72f * clampf(pt_params.weather_rain, 0.0f, 1.0f);
                     float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
-                    sample_rad = sample_rad + throughput * albedo * PT_INV_PI * sun_col * tr * (ndl * pt_params.sun_intensity * 3.1f * rain_att);
+                    float3 brdf = eval_ggx_brdf(n, view_dir, s_jitter, albedo, metallic, f0, alpha);
+                    sample_rad = sample_rad + throughput * brdf * sun_col * tr * (ndl * pt_params.sun_intensity * 3.1f * rain_att);
                 }
             }
 
-            // Emissive Triangle Next Event Estimation (1 random light sample)
+            // Emissive Triangle Next Event Estimation (1 random light sample) with balance-heuristic MIS
             if (pt_params.emissive_count > 0) {
                 uint32_t li = pcg_hash(rng) % pt_params.emissive_count;
                 const PtEmissiveTri tri = pt_params.emissives[li];
@@ -521,19 +676,63 @@ extern "C" __global__ void __raygen__pathtrace() {
                     if (ndl > 0.01f && lnd > 0.01f) {
                         float3 tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), ldir, dist - 0.05f);
                         if (dot3(tr, tr) > 1e-5f) {
-                            float pdf_inv = tri.area * float(pt_params.emissive_count);
+                            float pdf_light = fmaxf(dist2, 0.08f) / fmaxf(lnd * tri.area * float(pt_params.emissive_count), 1e-6f);
+                            float pdf_diff = ndl * PT_INV_PI;
+                            float pdf_spec = pdf_ggx_dir(n, view_dir, ldir, alpha);
+                            float pdf_bsdf = (1.0f - p_spec) * pdf_diff + p_spec * pdf_spec;
+                            float w_nee = balance_heuristic(pdf_light, pdf_bsdf);
+
+                            float3 brdf = eval_ggx_brdf(n, view_dir, ldir, albedo, metallic, f0, alpha);
                             float3 em = f3(tri.emission[0], tri.emission[1], tri.emission[2]);
-                            float geom = (ndl * lnd) / fmaxf(dist2, 0.08f);
-                            float3 contrib = throughput * albedo * PT_INV_PI * em * tr * (geom * pdf_inv);
+                            float3 contrib = throughput * brdf * em * tr * (ndl * w_nee / fmaxf(pdf_light, 1e-6f));
                             sample_rad = sample_rad + clamp3(contrib, 0.0f, 12.0f);
                         }
                     }
                 }
             }
 
-            // Diffuse bounce (cosine-weighted hemisphere)
-            throughput = throughput * albedo;
-            specular_bounce = false;
+            // Choose indirect bounce lobe: GGX specular or cosine-weighted diffuse
+            float u_lobe = randf(rng);
+            float3 next_dir;
+            bool is_trans = false;
+            if (u_lobe < p_spec) {
+                float3 hvec = sample_ggx_half_vector(n, alpha, randf(rng), randf(rng));
+                next_dir = normalize3(reflect3(ray_dir, hvec));
+                float ndl = dot3(n, next_dir);
+                if (ndl <= 0.001f || dot3(next_dir, geo_n) <= 0.0f) {
+                    break;
+                }
+                float vdh = fmaxf(dot3(view_dir, hvec), 1e-5f);
+                float ndh = fmaxf(dot3(n, hvec), 1e-5f);
+                float3 F = fresnel_schlick(vdh, f0);
+                float G = G_Smith_GGX(ndv, ndl, alpha);
+                float weight_num = G * vdh;
+                float weight_den = fmaxf(ndv * ndh, 1e-6f);
+                throughput = throughput * F * (weight_num / weight_den) / p_spec;
+                float pdf_diff = ndl * PT_INV_PI;
+                float pdf_spec = pdf_ggx_dir(n, view_dir, next_dir, alpha);
+                prev_bsdf_pdf = (1.0f - p_spec) * pdf_diff + p_spec * pdf_spec;
+                specular_bounce = (alpha < 0.08f);
+            } else {
+                // Subtle leaf/foliage or LabPBR SSS transmission
+                float sss_prob = ((pay.flags & PT_MAT_FOLIAGE) != 0u) ? 0.28f : (pay.sss * 0.22f);
+                if (sss_prob > 0.02f && randf(rng) < sss_prob) {
+                    next_dir = sample_cosine_hemisphere(-n, randf(rng), randf(rng));
+                    is_trans = true;
+                } else {
+                    next_dir = sample_cosine_hemisphere(n, randf(rng), randf(rng));
+                    if (dot3(next_dir, geo_n) <= 0.0f) {
+                        next_dir = normalize3(reflect3(next_dir, geo_n));
+                    }
+                }
+                float ndl = fmaxf(fabsf(dot3(n, next_dir)), 1e-4f);
+                float3 kd = (f3(1.0f, 1.0f, 1.0f) - f_view) * (1.0f - metallic);
+                throughput = throughput * kd * albedo / fmaxf(1.0f - p_spec, 1e-4f);
+                float pdf_diff = ndl * PT_INV_PI;
+                float pdf_spec = is_trans ? 0.0f : pdf_ggx_dir(n, view_dir, next_dir, alpha);
+                prev_bsdf_pdf = (1.0f - p_spec) * pdf_diff + p_spec * pdf_spec;
+                specular_bounce = false;
+            }
 
             // Russian roulette after bounce 1
             if (bounce >= 1) {
@@ -542,17 +741,8 @@ extern "C" __global__ void __raygen__pathtrace() {
                 throughput = throughput / p;
             }
 
-            // Subtle leaf/foliage subsurface transmission
-            if ((pay.flags & PT_MAT_FOLIAGE) != 0u && randf(rng) < 0.28f) {
-                ray_orig = offset_ray(pay.pos, -geo_n);
-                ray_dir = sample_cosine_hemisphere(-n, randf(rng), randf(rng));
-            } else {
-                ray_orig = offset_ray(pay.pos, geo_n);
-                ray_dir = sample_cosine_hemisphere(n, randf(rng), randf(rng));
-                if (dot3(ray_dir, geo_n) <= 0.0f) {
-                    ray_dir = normalize3(reflect3(ray_dir, geo_n));
-                }
-            }
+            ray_orig = offset_ray(pay.pos, is_trans ? -geo_n : geo_n);
+            ray_dir = next_dir;
         }
 
         // Firefly suppression clamp per sample
@@ -611,11 +801,75 @@ extern "C" __global__ void __closesthit__terrain() {
         : sample_atlas(u, v, tile_id);
 
     float3 raw_geo = cross3(p1 - p0, p2 - p0);
+    float raw_geo_len = sqrtf(dot3(raw_geo, raw_geo));
     float3 vert_n = decode_vertex_normal(v0.normal_ao_light);
-    float3 geo_n = (dot3(raw_geo, raw_geo) > 1e-12f) ? normalize3(raw_geo) : vert_n;
+    float3 geo_n = (raw_geo_len > 1e-6f) ? (raw_geo / raw_geo_len) : vert_n;
     float3 normal = (dot3(vert_n, vert_n) > 0.1f && (flags & PT_MAT_FOLIAGE) == 0u && (flags & PT_MAT_LOD) == 0u)
         ? vert_n
         : geo_n;
+
+    float3 albedo = f3(tex.x, tex.y, tex.z) * tint;
+    float roughness = 0.85f;
+    float metallic = 0.0f;
+    float3 f0 = f3(0.04f, 0.04f, 0.04f);
+    float sss = 0.0f;
+    float3 emission = (emissive > 0.01f) ? (albedo * (emissive * 5.2f)) : f3(0.0f, 0.0f, 0.0f);
+
+    if ((flags & PT_MAT_LOD) == 0u && (flags & PT_MAT_WATER) == 0u) {
+        // LabPBR 1.3 Normal Map: RG -> tangent-space normal perturbation (reconstruct Z)
+        if (pt_params.has_normal_atlas != 0u) {
+            float4 n_raw = sample_atlas_tex_raw(pt_params.atlas_normal_tex, u, v, tile_id);
+            float nx = n_raw.x * 2.0f - 1.0f;
+            float ny = n_raw.y * 2.0f - 1.0f;
+            float nz = sqrtf(fmaxf(1.0f - nx * nx - ny * ny, 0.0f));
+            float3 T, B;
+            compute_tangent_frame(
+                p0, p1, p2,
+                v0.uv_tile[0], v0.uv_tile[1],
+                v1.uv_tile[0], v1.uv_tile[1],
+                v2.uv_tile[0], v2.uv_tile[1],
+                normal, T, B);
+            float3 perturbed = normalize3(T * nx + B * ny + normal * nz);
+            if (dot3(perturbed, geo_n) > 0.05f) {
+                normal = perturbed;
+            }
+        }
+
+        // LabPBR 1.3 Specular Map:
+        // R = perceptual smoothness -> alpha = max(0.02, (1 - s)^2)
+        // G = F0 / metalness (G >= 230 metallic, < 230 dielectric)
+        // B = porosity / SSS hint
+        // A = per-texel emission (A < 255 -> emissive radiance boost)
+        if (pt_params.has_specular_atlas != 0u) {
+            float4 s_raw = sample_atlas_tex_raw(pt_params.atlas_specular_tex, u, v, tile_id);
+            float smoothness = clampf(s_raw.x, 0.0f, 1.0f);
+            float pr = 1.0f - smoothness;
+            roughness = fmaxf(0.02f, pr * pr);
+
+            uint32_t g_u = uint32_t(s_raw.y * 255.0f + 0.5f);
+            if (g_u >= 230u) {
+                metallic = 1.0f;
+                f0 = albedo;
+            } else {
+                metallic = 0.0f;
+                float f0_s = clampf(s_raw.y, 0.02f, 0.90f);
+                f0 = f3(f0_s, f0_s, f0_s);
+            }
+
+            uint32_t b_u = uint32_t(s_raw.z * 255.0f + 0.5f);
+            if (b_u > 64u) {
+                sss = float(b_u - 64u) / 191.0f;
+            }
+
+            uint32_t a_u = uint32_t(s_raw.w * 255.0f + 0.5f);
+            if (a_u < 255u) {
+                float em_tex = float(a_u) / 254.0f;
+                if (em_tex > 0.01f) {
+                    emission = emission + albedo * (em_tex * 5.2f);
+                }
+            }
+        }
+    }
 
     RadiancePayload* pay = reinterpret_cast<RadiancePayload*>(
         unpack_ptr(optixGetPayload_0(), optixGetPayload_1()));
@@ -624,10 +878,105 @@ extern "C" __global__ void __closesthit__terrain() {
     pay->pos = pos;
     pay->normal = normal;
     pay->geo_normal = geo_n;
-    pay->albedo = f3(tex.x, tex.y, tex.z) * tint;
+    pay->albedo = albedo;
     pay->alpha = tex.w;
+    pay->roughness = roughness;
+    pay->metallic = metallic;
+    pay->f0 = f0;
+    pay->sss = sss;
+    pay->emissive_area = raw_geo_len * 0.5f;
     pay->flags = flags;
-    pay->emission = (emissive > 0.01f) ? (pay->albedo * (emissive * 5.2f)) : f3(0.0f, 0.0f, 0.0f);
+    pay->is_entity = 0u;
+    pay->emission = emission;
+}
+
+// ---------------------------------------------------------------------------
+// Closest Hit & Any-Hit — Dynamic Entity / Player / Mob Geometry
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __anyhit__entity_cutout() {
+    const PtHitGroupData* data = reinterpret_cast<const PtHitGroupData*>(optixGetSbtDataPointer());
+    const uint32_t prim = optixGetPrimitiveIndex();
+    const uint32_t i0 = data->indices[prim * 3 + 0];
+    const uint32_t i1 = data->indices[prim * 3 + 1];
+    const uint32_t i2 = data->indices[prim * 3 + 2];
+
+    const PtEntityVertex& v0 = data->entity_verts[i0];
+    if (v0.skin_layer == 0xFFFFFFFFu) {
+        return; // untextured mob/box solid geometry
+    }
+    const PtEntityVertex& v1 = data->entity_verts[i1];
+    const PtEntityVertex& v2 = data->entity_verts[i2];
+    const float2 bary = optixGetTriangleBarycentrics();
+    const float w0 = 1.0f - bary.x - bary.y;
+    float u = v0.uv[0] * w0 + v1.uv[0] * bary.x + v2.uv[0] * bary.y;
+    float v = v0.uv[1] * w0 + v1.uv[1] * bary.x + v2.uv[1] * bary.y;
+    float4 skin = sample_entity_skin(u, v, v0.skin_layer);
+    if (skin.w < 0.45f) {
+        optixIgnoreIntersection();
+    }
+}
+
+extern "C" __global__ void __closesthit__entity() {
+    const PtHitGroupData* data = reinterpret_cast<const PtHitGroupData*>(optixGetSbtDataPointer());
+    const uint32_t prim = optixGetPrimitiveIndex();
+    const uint32_t i0 = data->indices[prim * 3 + 0];
+    const uint32_t i1 = data->indices[prim * 3 + 1];
+    const uint32_t i2 = data->indices[prim * 3 + 2];
+
+    const PtEntityVertex& v0 = data->entity_verts[i0];
+    const PtEntityVertex& v1 = data->entity_verts[i1];
+    const PtEntityVertex& v2 = data->entity_verts[i2];
+
+    const float2 bary = optixGetTriangleBarycentrics();
+    const float w0 = 1.0f - bary.x - bary.y;
+    const float w1 = bary.x;
+    const float w2 = bary.y;
+
+    float3 p0 = f3(v0.pos[0], v0.pos[1], v0.pos[2]);
+    float3 p1 = f3(v1.pos[0], v1.pos[1], v1.pos[2]);
+    float3 p2 = f3(v2.pos[0], v2.pos[1], v2.pos[2]);
+    float3 pos = p0 * w0 + p1 * w1 + p2 * w2;
+
+    float3 raw_geo = cross3(p1 - p0, p2 - p0);
+    float3 geo_n = (dot3(raw_geo, raw_geo) > 1e-12f) ? normalize3(raw_geo) : f3(0.0f, 1.0f, 0.0f);
+    float3 vn = f3(
+        v0.normal[0] * w0 + v1.normal[0] * w1 + v2.normal[0] * w2,
+        v0.normal[1] * w0 + v1.normal[1] * w1 + v2.normal[1] * w2,
+        v0.normal[2] * w0 + v1.normal[2] * w1 + v2.normal[2] * w2);
+    float3 normal = (dot3(vn, vn) > 1e-6f) ? normalize3(vn) : geo_n;
+
+    float3 vcol = f3(
+        v0.color[0] * w0 + v1.color[0] * w1 + v2.color[0] * w2,
+        v0.color[1] * w0 + v1.color[1] * w1 + v2.color[1] * w2,
+        v0.color[2] * w0 + v1.color[2] * w1 + v2.color[2] * w2);
+    float3 albedo = vcol;
+    float alpha = v0.color[3] * w0 + v1.color[3] * w1 + v2.color[3] * w2;
+
+    if (v0.skin_layer != 0xFFFFFFFFu) {
+        float u = v0.uv[0] * w0 + v1.uv[0] * w1 + v2.uv[0] * w2;
+        float v = v0.uv[1] * w0 + v1.uv[1] * w1 + v2.uv[1] * w2;
+        float4 skin = sample_entity_skin(u, v, v0.skin_layer);
+        albedo = f3(skin.x, skin.y, skin.z) * vcol;
+        alpha = skin.w;
+    }
+
+    RadiancePayload* pay = reinterpret_cast<RadiancePayload*>(
+        unpack_ptr(optixGetPayload_0(), optixGetPayload_1()));
+    pay->hit = 1;
+    pay->t = optixGetRayTmax();
+    pay->pos = pos;
+    pay->normal = normal;
+    pay->geo_normal = geo_n;
+    pay->albedo = albedo;
+    pay->alpha = alpha;
+    pay->roughness = 0.72f;
+    pay->metallic = 0.0f;
+    pay->f0 = f3(0.04f, 0.04f, 0.04f);
+    pay->sss = 0.0f;
+    pay->emissive_area = 0.0f;
+    pay->flags = 0u;
+    pay->is_entity = 1u;
+    pay->emission = f3(0.0f, 0.0f, 0.0f);
 }
 
 // ---------------------------------------------------------------------------

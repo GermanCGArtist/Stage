@@ -3,7 +3,19 @@
 
 use anyhow::Result;
 
+use crate::entities::EntityVertex;
 use crate::types::{AtlasUpload, ChunkMeshUpload};
+
+/// Dynamic entity mesh + optional packed 64x64 RGBA8 player skin layers for path tracing.
+#[derive(Debug, Clone, Copy)]
+pub struct EntityUpload<'a> {
+    pub vertices: &'a [EntityVertex],
+    pub indices: &'a [u32],
+    /// Optional concatenated 64x64 RGBA8 player skin slices (`skin_count * 64 * 64 * 4` bytes).
+    /// When `None`, previously uploaded skins are retained by the backend.
+    pub skin_atlas_rgba: Option<&'a [u8]>,
+    pub skin_count: u32,
+}
 
 /// Per-frame path tracer sampling, bounce, and AI denoiser settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +107,12 @@ pub trait PathTracerBackend: Send {
     fn remove_chunk(&mut self, cx: i32, cz: i32);
 
     fn clear_chunks(&mut self);
+
+    fn upload_entities(&mut self, _entities: &EntityUpload<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn clear_entities(&mut self) {}
 
     /// Renders a frame into `out_rgba16f` (`out_width * out_height * 4` IEEE 754 f16 bits).
     fn render_frame(
