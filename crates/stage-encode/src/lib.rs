@@ -181,8 +181,8 @@ Encoders:
         let mut sdr_job = job.clone();
         sdr_job.settings.hdr_mode = HdrMode::SdrRec709;
         let sdr_spec = build_ffmpeg_command(&sdr_job, &report).expect("build SDR");
-        assert_eq!(sdr_spec.input_pixel_format, PixelOutputFormat::Rgba8Sdr);
-        assert!(converts(&sdr_spec, "bt709"));
+        assert_eq!(sdr_spec.input_pixel_format, PixelOutputFormat::Nv12);
+        assert!(!sdr_spec.args.contains(&"-vf".to_string()));
 
         // ProRes 422 HQ enforces -f mov, .mov extension, and omits -movflags +faststart
         let mut prores_job = job;

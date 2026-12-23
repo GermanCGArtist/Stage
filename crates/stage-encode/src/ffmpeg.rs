@@ -68,7 +68,7 @@ pub struct FfmpegCommandSpec {
 /// Aligns output dimensions so YUV 4:2:0 / 10-bit encoders always receive valid even multiples.
 pub fn align_dimensions(width: u32, height: u32, pix_fmt: PixelOutputFormat) -> (u32, u32) {
     let w_align = match pix_fmt {
-        PixelOutputFormat::Yuv420P10Le => 4,
+        PixelOutputFormat::Yuv420P10Le | PixelOutputFormat::Nv12 => 4,
         _ => 2,
     };
     let w = (width.max(16) / w_align) * w_align;
@@ -104,7 +104,8 @@ pub fn build_ffmpeg_command(
         // Both are 10-bit with more colour resolution than 4:2:0.
         (VideoCodec::ProRes422 | VideoCodec::ProRes4444, _) => PixelOutputFormat::Rgba64Le,
         (_, HdrMode::Hdr10Pq | HdrMode::Hlg) => PixelOutputFormat::Yuv420P10Le,
-        (_, HdrMode::SdrRec709) => PixelOutputFormat::Rgba8Sdr,
+        // GPU outputs NV12 directly (1.5 B/px vs 4 B/px RGBA) and skips FFmpeg CPU swscale.
+        (_, HdrMode::SdrRec709) => PixelOutputFormat::Nv12,
     };
 
     let (raw_w, raw_h) = s.dimensions();
@@ -132,7 +133,10 @@ pub fn build_ffmpeg_command(
         "pipe:0".into(),
         "-an".into(),
     ];
-    if input_pixel_format != PixelOutputFormat::Yuv420P10Le {
+    if !matches!(
+        input_pixel_format,
+        PixelOutputFormat::Yuv420P10Le | PixelOutputFormat::Nv12
+    ) {
         // FFmpeg converts RGB with the BT.601 matrix unless told otherwise, whatever the tags say.
         let matrix = if s.hdr_mode == HdrMode::SdrRec709 {
             "bt709"
@@ -180,12 +184,25 @@ pub fn build_ffmpeg_command(
             } else if enc == "hevc_nvenc" {
                 args.extend([
                     "-pix_fmt".into(),
-                    "yuv420p".into(),
+                    if input_pixel_format == PixelOutputFormat::Nv12 {
+                        "nv12"
+                    } else {
+                        "yuv420p"
+                    }
+                    .into(),
                     "-tag:v".into(),
                     "hvc1".into(),
                 ]);
             } else {
-                args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                args.extend([
+                    "-pix_fmt".into(),
+                    if input_pixel_format == PixelOutputFormat::Nv12 {
+                        "nv12"
+                    } else {
+                        "yuv420p"
+                    }
+                    .into(),
+                ]);
             }
         }
         "h264_videotoolbox" | "hevc_videotoolbox" => {
@@ -381,6 +398,36 @@ fn build_preview_thumbnail(
                     if src_idx + 4 <= raw.len() {
                         out[dst_idx..dst_idx + 4].copy_from_slice(&raw[src_idx..src_idx + 4]);
                     }
+                }
+            }
+        }
+        PixelOutputFormat::Nv12 => {
+            let y_bytes = sw * sh;
+            let ch = sh / 2;
+            for dy in 0..ph as usize {
+                let sy = (dy * sh) / ph as usize;
+                let cy = (sy / 2).min(ch.saturating_sub(1));
+                for dx in 0..pw as usize {
+                    let sx = (dx * sw) / pw as usize;
+                    let cx = (sx / 2) * 2;
+                    let y8 = raw.get(sy * sw + sx).copied().unwrap_or(16);
+                    let uv_idx = y_bytes + cy * sw + cx;
+                    let (u8v, v8v) = if uv_idx + 1 < raw.len() {
+                        (raw[uv_idx], raw[uv_idx + 1])
+                    } else {
+                        (128, 128)
+                    };
+                    let y = ((y8 as f32 - 16.0) / 219.0).clamp(0.0, 1.0);
+                    let cb = (u8v as f32 - 128.0) / 224.0;
+                    let cr = (v8v as f32 - 128.0) / 224.0;
+                    let r = (y + 1.5748 * cr).clamp(0.0, 1.0);
+                    let g = (y - 0.1873 * cb - 0.4681 * cr).clamp(0.0, 1.0);
+                    let b = (y + 1.8556 * cb).clamp(0.0, 1.0);
+                    let dst_idx = (dy * pw as usize + dx) * 4;
+                    out[dst_idx] = (r * 255.0).round() as u8;
+                    out[dst_idx + 1] = (g * 255.0).round() as u8;
+                    out[dst_idx + 2] = (b * 255.0).round() as u8;
+                    out[dst_idx + 3] = 255;
                 }
             }
         }
@@ -598,7 +645,6 @@ pub struct VideoExporter {
     total_frames: u64,
     frames_written: u64,
     pending_slot: Option<usize>,
-    scratch_buf: Vec<u8>,
     started_at: Instant,
     last_preview_at: Option<Instant>,
     progress_tx: Option<Sender<ExportProgress>>,
@@ -626,7 +672,6 @@ impl VideoExporter {
                 contrast: cfg.contrast,
                 vanilla: cfg.vanilla,
             },
-            scratch_buf: Vec::with_capacity(ring.frame_bytes()),
             spec,
             ring,
             session: Some(session),
@@ -707,23 +752,26 @@ impl VideoExporter {
             .enqueue_convert(device, queue, hdr_texture, self.conv_params);
 
         if let Some(prev_slot) = self.pending_slot.replace(new_slot) {
-            self.ring
-                .read_slot_into(device, prev_slot, &mut self.scratch_buf)?;
-            if let Some(sess) = self.session.as_mut() {
-                sess.write_frame(&self.scratch_buf)?;
-            }
+            let want_preview = self.should_emit_preview();
+            let session = &mut self.session;
+            let width = self.spec.width;
+            let height = self.spec.height;
+            let fmt = self.spec.input_pixel_format;
+            let mut preview = None;
+            let mut write_res = Ok(());
+            self.ring.read_slot_with(device, prev_slot, |view| {
+                if let Some(sess) = session.as_mut() {
+                    write_res = sess.write_frame(view);
+                }
+                if want_preview {
+                    preview = Some(build_preview_thumbnail(view, width, height, fmt));
+                }
+            })?;
+            write_res?;
             self.frames_written += 1;
-            let preview = if self.should_emit_preview() {
+            if preview.is_some() {
                 self.last_preview_at = Some(Instant::now());
-                Some(build_preview_thumbnail(
-                    &self.scratch_buf,
-                    self.spec.width,
-                    self.spec.height,
-                    self.spec.input_pixel_format,
-                ))
-            } else {
-                None
-            };
+            }
             self.emit_progress(ExportStatus::Encoding, preview);
         }
 
@@ -742,20 +790,22 @@ impl VideoExporter {
 
         let mut last_preview = None;
         if let Some(last_slot) = self.pending_slot.take() {
-            self.ring
-                .read_slot_into(device, last_slot, &mut self.scratch_buf)?;
-            if let Some(sess) = self.session.as_mut() {
-                sess.write_frame(&self.scratch_buf)?;
-            }
+            let session = &mut self.session;
+            let width = self.spec.width;
+            let height = self.spec.height;
+            let fmt = self.spec.input_pixel_format;
+            let want_preview = self.progress_tx.is_some();
+            let mut write_res = Ok(());
+            self.ring.read_slot_with(device, last_slot, |view| {
+                if let Some(sess) = session.as_mut() {
+                    write_res = sess.write_frame(view);
+                }
+                if want_preview {
+                    last_preview = Some(build_preview_thumbnail(view, width, height, fmt));
+                }
+            })?;
+            write_res?;
             self.frames_written += 1;
-            if self.progress_tx.is_some() {
-                last_preview = Some(build_preview_thumbnail(
-                    &self.scratch_buf,
-                    self.spec.width,
-                    self.spec.height,
-                    self.spec.input_pixel_format,
-                ));
-            }
         }
 
         self.emit_progress(ExportStatus::Finalizing, last_preview);

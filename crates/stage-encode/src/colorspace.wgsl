@@ -269,3 +269,63 @@ fn cs_hdr_to_rgba64(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_words[base]      = r | (g << 16u);
     out_words[base + 1u] = b | (a << 16u);
 }
+
+// BT.709 NCL RGB' -> Y'CbCr normalized (Y in [0,1], Cb/Cr in [-0.5, 0.5])
+fn rgb_to_ycbcr_709(rgb: vec3<f32>) -> vec3<f32> {
+    let kr = 0.2126;
+    let kb = 0.0722;
+    let kg = 1.0 - kr - kb; // 0.7152
+    let y = kr * rgb.r + kg * rgb.g + kb * rgb.b;
+    let cb = (rgb.b - y) / (2.0 * (1.0 - kb));
+    let cr = (rgb.r - y) / (2.0 * (1.0 - kr));
+    return vec3<f32>(y, cb, cr);
+}
+
+// ------------------------------------------------------------------
+// Entry 5: Linear Rgba16Float -> Semi-planar NV12 (`nv12`, 8-bit 4:2:0)
+// 1.5 bytes/px (62.5% smaller than RGBA8) and removes FFmpeg CPU swscale.
+// One invocation per 4x2 pixel block so every write is an aligned u32 word.
+// Width must be a multiple of 4, height a multiple of 2.
+// ------------------------------------------------------------------
+@compute @workgroup_size(8, 8, 1)
+fn cs_hdr_to_nv12(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let bx = gid.x * 4u;
+    let by = gid.y * 2u;
+    if (bx >= cfg.width || by >= cfg.height) {
+        return;
+    }
+
+    var y_vals: array<array<u32, 4>, 2>;
+    var cb_sum = array<f32, 2>(0.0, 0.0);
+    var cr_sum = array<f32, 2>(0.0, 0.0);
+
+    for (var dy = 0u; dy < 2u; dy = dy + 1u) {
+        for (var dx = 0u; dx < 4u; dx = dx + 1u) {
+            let px = min(bx + dx, cfg.width - 1u);
+            let py = min(by + dy, cfg.height - 1u);
+            let hdr = textureLoad(hdr_input, vec2<i32>(i32(px), i32(py)), 0).rgb;
+            let srgb = map_sdr_srgb(hdr);
+            let ycc = rgb_to_ycbcr_709(srgb);
+            // Fixed per-pixel ordered dither < 1 LSB hides banding in skies.
+            let noise = fract(52.9829189 * fract(dot(vec2<f32>(f32(px), f32(py)), vec2<f32>(0.06711056, 0.00583715))));
+            y_vals[dy][dx] = u32(clamp(floor(16.0 + ycc.x * 219.0 + noise), 16.0, 235.0));
+            let c_idx = dx / 2u;
+            cb_sum[c_idx] += ycc.y;
+            cr_sum[c_idx] += ycc.z;
+        }
+    }
+
+    let y_row_words = cfg.width / 4u;
+    for (var dy = 0u; dy < 2u; dy = dy + 1u) {
+        out_words[(by + dy) * y_row_words + gid.x] =
+            y_vals[dy][0] | (y_vals[dy][1] << 8u) | (y_vals[dy][2] << 16u) | (y_vals[dy][3] << 24u);
+    }
+
+    let y_plane_words = (cfg.width * cfg.height) / 4u;
+    let u0 = u32(clamp(round(128.0 + (cb_sum[0] * 0.25) * 224.0), 16.0, 240.0));
+    let v0 = u32(clamp(round(128.0 + (cr_sum[0] * 0.25) * 224.0), 16.0, 240.0));
+    let u1 = u32(clamp(round(128.0 + (cb_sum[1] * 0.25) * 224.0), 16.0, 240.0));
+    let v1 = u32(clamp(round(128.0 + (cr_sum[1] * 0.25) * 224.0), 16.0, 240.0));
+    out_words[y_plane_words + gid.y * y_row_words + gid.x] =
+        u0 | (v0 << 8u) | (u1 << 16u) | (v1 << 24u);
+}

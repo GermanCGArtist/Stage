@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+nvidia-cuda = []
+
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true

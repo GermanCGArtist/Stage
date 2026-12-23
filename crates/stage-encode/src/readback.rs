@@ -15,6 +15,8 @@ const COLORSPACE_WGSL: &str = include_str!("colorspace.wgsl");
 pub enum PixelOutputFormat {
     /// 8-bit sRGB RGBA (`rgba`, 4 bytes/px).
     Rgba8Sdr,
+    /// Semi-planar 8-bit 4:2:0 BT.709 (`nv12`, 1.5 bytes/px) — fast SDR export path.
+    Nv12,
     /// Planar 10-bit 4:2:0 little-endian (`yuv420p10le`, 3 bytes/px effective).
     Yuv420P10Le,
     /// Semi-planar 10-bit 4:2:0 (`p010le`, MSBs in bits 6..15, 3 bytes/px effective).
@@ -27,6 +29,7 @@ impl PixelOutputFormat {
     pub const fn ffmpeg_pix_fmt(self) -> &'static str {
         match self {
             Self::Rgba8Sdr => "rgba",
+            Self::Nv12 => "nv12",
             Self::Yuv420P10Le => "yuv420p10le",
             Self::P010Le => "p010le",
             Self::Rgba64Le => "rgba64le",
@@ -39,6 +42,7 @@ impl PixelOutputFormat {
         let h = height as usize;
         match self {
             Self::Rgba8Sdr => w * h * 4,
+            Self::Nv12 => (w * h * 3) / 2,
             Self::Yuv420P10Le | Self::P010Le => w * h * 3, // Y: 2*w*h + UV: w*h
             Self::Rgba64Le => w * h * 8,
         }
@@ -96,6 +100,7 @@ pub struct GpuReadbackRing {
 
     bgl: wgpu::BindGroupLayout,
     pipeline_rgba8: wgpu::ComputePipeline,
+    pipeline_nv12: wgpu::ComputePipeline,
     pipeline_yuv420p10: wgpu::ComputePipeline,
     pipeline_p010: wgpu::ComputePipeline,
     pipeline_rgba64: wgpu::ComputePipeline,
@@ -109,10 +114,10 @@ impl GpuReadbackRing {
         format: PixelOutputFormat,
     ) -> Result<Self> {
         ensure!(width >= 4 && height >= 2, "Dimensions must be at least 4x2");
-        if matches!(format, PixelOutputFormat::Yuv420P10Le) {
+        if matches!(format, PixelOutputFormat::Yuv420P10Le | PixelOutputFormat::Nv12) {
             ensure!(
                 width.is_multiple_of(4) && height.is_multiple_of(2),
-                "YUV420P10LE requires width % 4 == 0 and height % 2 == 0 (got {width}x{height})"
+                "{format:?} requires width % 4 == 0 and height % 2 == 0 (got {width}x{height})"
             );
         } else if matches!(format, PixelOutputFormat::P010Le) {
             ensure!(
@@ -228,6 +233,7 @@ impl GpuReadbackRing {
             next_slot: 0,
             bgl,
             pipeline_rgba8: make_cp("stage_cs_rgba8", "cs_hdr_to_rgba8"),
+            pipeline_nv12: make_cp("stage_cs_nv12", "cs_hdr_to_nv12"),
             pipeline_yuv420p10: make_cp("stage_cs_yuv420p10", "cs_hdr_to_yuv420p10"),
             pipeline_p010: make_cp("stage_cs_p010", "cs_hdr_to_p010"),
             pipeline_rgba64: make_cp("stage_cs_rgba64", "cs_hdr_to_rgba64"),
@@ -312,6 +318,12 @@ impl GpuReadbackRing {
                     cpass.set_pipeline(&self.pipeline_rgba8);
                     cpass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
                 }
+                PixelOutputFormat::Nv12 => {
+                    cpass.set_pipeline(&self.pipeline_nv12);
+                    let blocks_x = self.width / 4;
+                    let blocks_y = self.height / 2;
+                    cpass.dispatch_workgroups(blocks_x.div_ceil(8), blocks_y.div_ceil(8), 1);
+                }
                 PixelOutputFormat::Yuv420P10Le => {
                     cpass.set_pipeline(&self.pipeline_yuv420p10);
                     let blocks_x = self.width / 4;
@@ -343,13 +355,14 @@ impl GpuReadbackRing {
         slot
     }
 
-    /// Reads back a previously enqueued slot into `dst`, blocking until the GPU copy finishes.
-    pub fn read_slot_into(
+    /// Maps a previously enqueued slot and passes its byte slice directly to `f`, avoiding an
+    /// extra full-frame CPU copy before writing to FFmpeg stdin.
+    pub fn read_slot_with<R>(
         &mut self,
         device: &wgpu::Device,
         slot: usize,
-        dst: &mut Vec<u8>,
-    ) -> Result<()> {
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R> {
         ensure!(
             slot < 2 && self.in_flight[slot],
             "Staging slot {slot} is not in flight"
@@ -364,14 +377,26 @@ impl GpuReadbackRing {
             .context("GPU readback channel dropped")?
             .context("Failed to map staging readback buffer")?;
 
-        {
+        let result = {
             let view = slice.get_mapped_range();
-            dst.clear();
-            dst.extend_from_slice(&view);
-        }
+            f(&view)
+        };
         self.staging[slot].unmap();
         self.in_flight[slot] = false;
-        Ok(())
+        Ok(result)
+    }
+
+    /// Reads back a previously enqueued slot into `dst`, blocking until the GPU copy finishes.
+    pub fn read_slot_into(
+        &mut self,
+        device: &wgpu::Device,
+        slot: usize,
+        dst: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.read_slot_with(device, slot, |view| {
+            dst.clear();
+            dst.extend_from_slice(view);
+        })
     }
 
     /// Convenience single-frame synchronous convert + readback into `Vec<u8>`.

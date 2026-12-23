@@ -3455,7 +3455,6 @@ dependencies = [
  "serde",
  "serde_json",
  "stage-types",
- "thiserror 2.0.21",
  "zip",
 ]
 
@@ -3508,6 +3507,21 @@ dependencies = [
  "tracing-subscriber",
  "wgpu",
  "zip",
+]
+
+[[package]]
+name = "stage-nvidia"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "cc",
+ "glam",
+ "hashbrown 0.15.5",
+ "stage-encode",
+ "stage-render",
+ "stage-types",
+ "wgpu",
 ]
 
 [[package]]
