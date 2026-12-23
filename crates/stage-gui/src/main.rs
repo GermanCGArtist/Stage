@@ -1044,16 +1044,6 @@ impl eframe::App for StageApp {
                         ctx.request_repaint();
                     }
 
-                    if let Some(ref msg) = self.status_notice {
-                        theme::term_badge_bordered(
-                            ui,
-                            msg,
-                            palette.focus,
-                            palette.focus_bg,
-                            palette.focus,
-                        );
-                    }
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
 
@@ -1180,6 +1170,45 @@ impl eframe::App for StageApp {
                     });
                 });
             });
+
+        if let Some(msg) = self.status_notice.clone() {
+            let mut dismiss = false;
+            egui::TopBottomPanel::top("stage_status_bar")
+                .exact_height(26.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(palette.focus_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, palette.focus))
+                        .inner_margin(egui::Margin::symmetric(10, 3)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::term_button_compact(ui, &palette, "×", ButtonTone::Subtle)
+                                .on_hover_text("Dismiss message")
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&msg)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(palette.focus),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&msg);
+                            });
+                        });
+                    });
+                });
+            if dismiss {
+                self.status_notice = None;
+            }
+        }
 
         // 2. Bottom NLE Timeline Dock
         egui::TopBottomPanel::bottom("stage_timeline_dock")

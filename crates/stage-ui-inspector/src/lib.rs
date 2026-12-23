@@ -309,7 +309,7 @@ fn ui_look_hdr_section(
     theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
         ui.set_width(ui.available_width());
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut project.look.style,
                 VisualStyle::Vibrant,
@@ -317,8 +317,13 @@ fn ui_look_hdr_section(
             );
             ui.selectable_value(&mut project.look.style, VisualStyle::Vanilla, "Vanilla");
         });
-        ui.horizontal(|ui| {
-            ui.label("Renderer");
+        ui.label(
+            RichText::new("RENDERER")
+                .monospace()
+                .size(10.0)
+                .color(palette.ink_muted),
+        );
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut project.look.renderer, RenderMode::Raster, "Raster");
             ui.add_enabled_ui(ray_tracing_available, |ui| {
                 ui.selectable_value(
@@ -724,7 +729,7 @@ fn prop_slider(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.allocate_ui(Vec2::new(48.0, 18.0), |ui| {
+        ui.allocate_ui(Vec2::new(50.0, 18.0), |ui| {
             ui.label(
                 RichText::new(label)
                     .monospace()
@@ -732,7 +737,10 @@ fn prop_slider(
                     .color(palette.ink_muted),
             );
         });
-        let slider_w = (ui.available_width() - 62.0).max(70.0);
+        let avail = ui
+            .available_width()
+            .min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
+        let slider_w = (avail - 68.0).clamp(40.0, 160.0);
         ui.spacing_mut().slider_width = slider_w;
         let resp = ui.add(
             egui::Slider::new(val, range)
@@ -764,7 +772,10 @@ fn prop_slider_u32(
                     .color(palette.ink_muted),
             );
         });
-        let slider_w = (ui.available_width() - 64.0).max(70.0);
+        let avail = ui
+            .available_width()
+            .min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
+        let slider_w = (avail - 68.0).clamp(40.0, 160.0);
         ui.spacing_mut().slider_width = slider_w;
         ui.add(
             egui::Slider::new(val, range)
