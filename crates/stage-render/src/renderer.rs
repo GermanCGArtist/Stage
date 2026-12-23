@@ -619,6 +619,7 @@ pub struct StageRenderer {
     path_tracer: Option<Box<dyn PathTracerBackend>>,
     pt_prev_view_proj: Option<Mat4>,
     pt_frame_index: u32,
+    pt_upload_buf: Vec<u16>,
     scene_depth_bgl: wgpu::BindGroupLayout,
     gizmo_pipeline: wgpu::RenderPipeline,
 
@@ -1549,6 +1550,7 @@ impl StageRenderer {
             path_tracer: None,
             pt_prev_view_proj: None,
             pt_frame_index: 0,
+            pt_upload_buf: Vec::new(),
             scene_depth_bgl,
             gizmo_pipeline,
             bloom_bright_pipeline,
@@ -2289,6 +2291,53 @@ impl StageRenderer {
             texture_footprint: 1.0,
             first: true,
         };
+        if frame.look.renderer == RenderMode::PathTracing && self.path_tracer.is_some() {
+            self.ensure_targets(device, width, height);
+            let w = self.targets.as_ref().unwrap().width;
+            let h = self.targets.as_ref().unwrap().height;
+            let needed = (w as usize) * (h as usize) * 4;
+            let mut buf = std::mem::take(&mut self.pt_upload_buf);
+            buf.resize(needed, 0);
+            let mut cfg = PathTracerConfig {
+                spp: 1,
+                max_bounces: 4,
+                denoise: true,
+                temporal: true,
+                upscale_2x: w >= 640 && h >= 360,
+                reset_history: false,
+                frame_index: self.pt_frame_index,
+            };
+            let ok = match self.render_path_traced_rgba16f(w, h, frame, &mut cfg, &mut buf) {
+                Ok(_) => {
+                    let targets = self.targets.as_ref().unwrap();
+                    queue.write_texture(
+                        targets._hdr_scene_tex.as_image_copy(),
+                        bytemuck::cast_slice(&buf),
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 8),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!("Viewport path trace failed: {err:#}");
+                    false
+                }
+            };
+            self.pt_upload_buf = buf;
+            if ok {
+                self.encode_bloom(encoder, frame);
+                self.encode_sdr_tonemap(encoder);
+                return;
+            }
+        }
         self.encode_scene(
             device,
             queue,

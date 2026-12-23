@@ -8,7 +8,12 @@ license.workspace = true
 name = "stage"
 path = "src/main.rs"
 
+[features]
+default = []
+optix-cuda = ["dep:stage-nvidia", "stage-nvidia/optix-cuda"]
+
 [dependencies]
+stage-nvidia = { path = "../stage-nvidia", optional = true }
 stage-types = { path = "../stage-types" }
 stage-replay = { path = "../stage-replay" }
 stage-render = { path = "../stage-render" }

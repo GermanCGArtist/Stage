@@ -73,6 +73,34 @@ impl StageApp {
         progress("Preparing graphics");
         let session = render_state
             .map(|rs| SessionEngine::new(rs.device, rs.queue, rs.target_format, &progress));
+        #[cfg(feature = "optix-cuda")]
+        if let Some(session) = &session {
+            progress("Initializing OptiX path tracer");
+            match stage_nvidia::OptixPathTracer::new() {
+                Ok(mut pt) => {
+                    let atlas = stage_render::AtlasUpload::default_procedural();
+                    if let Err(err) = stage_render::PathTracerBackend::upload_atlas(&mut pt, &atlas)
+                    {
+                        tracing::warn!("OptiX path tracer atlas upload failed: {err:#}");
+                    }
+                    for chunk in stage_render::build_demo_citadel_chunks() {
+                        if let Err(err) =
+                            stage_render::PathTracerBackend::upsert_chunk(&mut pt, &chunk)
+                        {
+                            tracing::warn!("OptiX path tracer demo chunk upload failed: {err:#}");
+                        }
+                    }
+                    if let Err(err) = pt.build_ias() {
+                        tracing::warn!("OptiX path tracer IAS build failed: {err:#}");
+                    }
+                    session.renderer.lock().set_path_tracer(Some(Box::new(pt)));
+                    tracing::info!("OptiX 9.1 path tracer attached to live viewport");
+                }
+                Err(err) => {
+                    tracing::warn!("OptiX path tracer unavailable: {err:#}");
+                }
+            }
+        }
 
         let mut export_state = ExportModalState::default();
         if cli.open_export_modal {
@@ -1301,9 +1329,10 @@ impl eframe::App for StageApp {
                         &mut self.inspector_tab,
                         self.selected_camera_idx,
                         &mut self.selected_keyframe_idx,
-                        self.session
-                            .as_ref()
-                            .is_some_and(|session| session.renderer.lock().supports_ray_tracing()),
+                        self.session.as_ref().is_some_and(|session| {
+                            let r = session.renderer.lock();
+                            r.supports_ray_tracing() || r.supports_path_tracing()
+                        }),
                     );
                     for act in insp_acts {
                         match act {

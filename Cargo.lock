@@ -3492,6 +3492,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "stage-encode",
+ "stage-nvidia",
  "stage-render",
  "stage-replay",
  "stage-session",
