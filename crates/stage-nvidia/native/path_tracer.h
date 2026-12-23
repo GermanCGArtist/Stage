@@ -1,0 +1,85 @@
+#pragma once
+
+#include <stdint.h>
+
+// Shared ABI between path_tracer.cu (PTX) and path_tracer_bridge.cpp (host).
+
+struct PtTerrainVertex {
+    float pos[3];
+    uint32_t normal_ao_light;
+    float uv_tile[3];
+    uint32_t tint_emissive;
+};
+
+struct PtEmissiveTri {
+    float v0[3];
+    float v1[3];
+    float v2[3];
+    float emission[3]; // linear RGB radiance * weight
+    float area;
+    float normal[3];
+    float pad;
+};
+
+struct PtHitGroupData {
+    const PtTerrainVertex* vertices;
+    const uint32_t* indices;
+    uint32_t layer; // 0 = opaque, 1 = cutout, 2 = translucent
+    uint32_t pad;
+};
+
+struct PtLaunchParams {
+    OptixTraversableHandle scene;
+    float4* beauty_out;     // render_w * render_h
+    float4* albedo_out;     // render_w * render_h (first-hit diffuse albedo)
+    float4* normal_out;     // render_w * render_h (first-hit world-space normal)
+    float2* flow_out;       // render_w * render_h (screen-space motion vectors, curr - prev px)
+
+    // Texture atlas (RGBA8 normalized, crisp point/linear lookup via manual UV wrap)
+    const uchar4* atlas_rgba;
+    uint32_t atlas_width;
+    uint32_t atlas_height;
+    float tile_size;
+    float tile_stride;
+    uint32_t atlas_cols;
+    uint32_t pad0;
+
+    // Emissive triangle list for Next Event Estimation
+    const PtEmissiveTri* emissives;
+    uint32_t emissive_count;
+    uint32_t pad1;
+
+    // Camera matrices (column-major, matching glam::Mat4)
+    float inv_view_proj[16];
+    float prev_view_proj[16];
+    float camera_pos[3];
+    float time_secs;
+
+    // Sky / Sun / Weather
+    float sun_dir[3];
+    float sun_intensity;
+    float sun_color[3];
+    float weather_rain;
+    float sky_zenith[3];
+    float fog_density;
+    float sky_horizon[3];
+    float exposure_ev;
+    float water_reflection;
+    float water_caustics;
+    uint32_t vanilla;
+    uint32_t pad2;
+
+    // Sampling & denoiser dimensions
+    uint32_t render_width;
+    uint32_t render_height;
+    uint32_t spp;
+    uint32_t max_bounces;
+    uint32_t frame_index;
+    uint32_t reset_history;
+};
+
+// Material flag bits matching stage_render::types
+static constexpr uint32_t PT_MAT_WATER   = 1u << 0;
+static constexpr uint32_t PT_MAT_FOLIAGE = 1u << 1;
+static constexpr uint32_t PT_MAT_LOD     = 1u << 2;
+static constexpr uint32_t PT_MAT_GLASS   = 1u << 3;

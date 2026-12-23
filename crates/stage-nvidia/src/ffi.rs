@@ -176,4 +176,118 @@ unsafe extern "C" {
         err_buf: *mut u8,
         err_cap: usize,
     ) -> i32;
+
+    pub fn nv_pt_create(
+        pt_ptx: *const u8,
+        pt_ptx_len: usize,
+        err_buf: *mut u8,
+        err_cap: usize,
+    ) -> *mut StageNvPtContext;
+
+    pub fn nv_pt_destroy(ctx: *mut StageNvPtContext);
+
+    pub fn nv_pt_upload_atlas(
+        ctx: *mut StageNvPtContext,
+        rgba8: *const u8,
+        width: u32,
+        height: u32,
+        tile_size: f32,
+        tile_stride: f32,
+        cols: u32,
+        err_buf: *mut u8,
+        err_cap: usize,
+    ) -> i32;
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nv_pt_upsert_chunk(
+        ctx: *mut StageNvPtContext,
+        cx: i32,
+        cz: i32,
+        opaque_verts: *const c_void,
+        opaque_vcount: u32,
+        opaque_inds: *const u32,
+        opaque_icount: u32,
+        cutout_verts: *const c_void,
+        cutout_vcount: u32,
+        cutout_inds: *const u32,
+        cutout_icount: u32,
+        trans_verts: *const c_void,
+        trans_vcount: u32,
+        trans_inds: *const u32,
+        trans_icount: u32,
+        err_buf: *mut u8,
+        err_cap: usize,
+    ) -> i32;
+
+    pub fn nv_pt_remove_chunk(ctx: *mut StageNvPtContext, cx: i32, cz: i32);
+
+    pub fn nv_pt_build_ias(
+        ctx: *mut StageNvPtContext,
+        err_buf: *mut u8,
+        err_cap: usize,
+    ) -> i32;
+
+    pub fn nv_pt_render(
+        ctx: *mut StageNvPtContext,
+        frame: *const StageNvPtFrameParams,
+        cfg: *const StageNvPtConfig,
+        out_rgba16f: *mut u16,
+        out_rgba16f_len: usize,
+        out_stats: *mut StageNvPtStats,
+        err_buf: *mut u8,
+        err_cap: usize,
+    ) -> i32;
+}
+
+#[repr(C)]
+pub struct StageNvPtContext {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct StageNvPtFrameParams {
+    pub inv_view_proj: [f32; 16],
+    pub prev_view_proj: [f32; 16],
+    pub camera_pos: [f32; 3],
+    pub time_secs: f32,
+    pub sun_dir: [f32; 3],
+    pub sun_intensity: f32,
+    pub sun_color: [f32; 3],
+    pub weather_rain: f32,
+    pub sky_zenith: [f32; 3],
+    pub fog_density: f32,
+    pub sky_horizon: [f32; 3],
+    pub exposure_ev: f32,
+    pub water_reflection: f32,
+    pub water_caustics: f32,
+    pub vanilla: u32,
+    pub pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct StageNvPtConfig {
+    pub out_width: u32,
+    pub out_height: u32,
+    pub spp: u32,
+    pub max_bounces: u32,
+    pub denoise: u32,
+    pub temporal: u32,
+    pub upscale_2x: u32,
+    pub reset_history: u32,
+    pub frame_index: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StageNvPtStats {
+    pub trace_ms: f32,
+    pub denoise_ms: f32,
+    pub total_ms: f32,
+    pub render_width: u32,
+    pub render_height: u32,
+    pub out_width: u32,
+    pub out_height: u32,
+    pub vram_used_bytes: u64,
 }

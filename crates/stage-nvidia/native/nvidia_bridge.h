@@ -163,6 +163,98 @@ int32_t nv_trace_lighting_depth_host(
     char* err_buf,
     size_t err_cap);
 
+// ===========================================================================
+// OptiX 9.1 Full Path Tracer + Built-in AI Denoiser (AOV / Temporal / 2x Upscale)
+// ===========================================================================
+
+typedef struct StageNvPtContext StageNvPtContext;
+
+typedef struct StageNvPtFrameParams {
+    float inv_view_proj[16];
+    float prev_view_proj[16];
+    float camera_pos[3];
+    float time_secs;
+    float sun_dir[3];
+    float sun_intensity;
+    float sun_color[3];
+    float weather_rain;
+    float sky_zenith[3];
+    float fog_density;
+    float sky_horizon[3];
+    float exposure_ev;
+    float water_reflection;
+    float water_caustics;
+    uint32_t vanilla;
+    uint32_t pad0;
+} StageNvPtFrameParams;
+
+typedef struct StageNvPtConfig {
+    uint32_t out_width;
+    uint32_t out_height;
+    uint32_t spp;
+    uint32_t max_bounces;
+    uint32_t denoise;
+    uint32_t temporal;
+    uint32_t upscale_2x;
+    uint32_t reset_history;
+    uint32_t frame_index;
+} StageNvPtConfig;
+
+typedef struct StageNvPtStats {
+    float trace_ms;
+    float denoise_ms;
+    float total_ms;
+    uint32_t render_width;
+    uint32_t render_height;
+    uint32_t out_width;
+    uint32_t out_height;
+    uint64_t vram_used_bytes;
+} StageNvPtStats;
+
+StageNvPtContext* nv_pt_create(
+    const char* pt_ptx,
+    size_t pt_ptx_len,
+    char* err_buf,
+    size_t err_cap);
+
+void nv_pt_destroy(StageNvPtContext* ctx);
+
+int32_t nv_pt_upload_atlas(
+    StageNvPtContext* ctx,
+    const uint8_t* rgba8,
+    uint32_t width,
+    uint32_t height,
+    float tile_size,
+    float tile_stride,
+    uint32_t cols,
+    char* err_buf,
+    size_t err_cap);
+
+/// Uploads or replaces all 3 layers (opaque=0, cutout=1, translucent=2) of a chunk.
+int32_t nv_pt_upsert_chunk(
+    StageNvPtContext* ctx,
+    int32_t cx,
+    int32_t cz,
+    const void* opaque_verts, uint32_t opaque_vcount, const uint32_t* opaque_inds, uint32_t opaque_icount,
+    const void* cutout_verts, uint32_t cutout_vcount, const uint32_t* cutout_inds, uint32_t cutout_icount,
+    const void* trans_verts,  uint32_t trans_vcount,  const uint32_t* trans_inds,  uint32_t trans_icount,
+    char* err_buf,
+    size_t err_cap);
+
+void nv_pt_remove_chunk(StageNvPtContext* ctx, int32_t cx, int32_t cz);
+
+int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t err_cap);
+
+int32_t nv_pt_render(
+    StageNvPtContext* ctx,
+    const StageNvPtFrameParams* frame,
+    const StageNvPtConfig* cfg,
+    uint16_t* out_rgba16f,
+    size_t out_rgba16f_len,
+    StageNvPtStats* out_stats,
+    char* err_buf,
+    size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

@@ -6,6 +6,7 @@
 pub mod arena;
 pub mod demo_world;
 pub mod entities;
+pub mod path_tracing;
 pub mod ray_tracing;
 pub mod renderer;
 pub mod shaders;
@@ -14,6 +15,9 @@ pub mod types;
 pub use arena::ChunkGpuArena;
 pub use demo_world::build_demo_citadel_chunks;
 pub use entities::{generate_procedural_alex_skin, generate_procedural_steve_skin};
+pub use path_tracing::{
+    PathTracerBackend, PathTracerConfig, PathTracerFrameParams, PathTracerStats,
+};
 pub use renderer::{
     HeadlessGpuContext, MAX_FRAME_SAMPLES, StageRenderer, StageViewportCallback, block_on,
     compute_world_snapped_cascade_vp, generate_per_tile_atlas_mips, paint_callback,

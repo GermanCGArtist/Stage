@@ -521,6 +521,7 @@ impl Clip {
         match request.renderer {
             1 => project.look.renderer = RenderMode::Raster,
             2 => project.look.renderer = RenderMode::RayTracing,
+            3 => project.look.renderer = RenderMode::PathTracing,
             _ => {}
         }
         if request.render_distance > 0 {

@@ -24,6 +24,9 @@ use crate::entities::{
     EntityVertex, build_entity_geometry, generate_procedural_alex_skin,
     generate_procedural_steve_skin,
 };
+use crate::path_tracing::{
+    PathTracerBackend, PathTracerConfig, PathTracerFrameParams, PathTracerStats,
+};
 use crate::ray_tracing::{self, RayScene};
 use crate::shaders::{
     FrameUniforms, PostBlurUniforms, ShadowPassUniforms, entity_shadow_wgsl, entity_wgsl,
@@ -613,6 +616,9 @@ pub struct StageRenderer {
     ray_renderer: Option<RayRenderer>,
     ray_active: bool,
     ray_build_pending: bool,
+    path_tracer: Option<Box<dyn PathTracerBackend>>,
+    pt_prev_view_proj: Option<Mat4>,
+    pt_frame_index: u32,
     scene_depth_bgl: wgpu::BindGroupLayout,
     gizmo_pipeline: wgpu::RenderPipeline,
 
@@ -1540,6 +1546,9 @@ impl StageRenderer {
             ray_renderer,
             ray_active: false,
             ray_build_pending: false,
+            path_tracer: None,
+            pt_prev_view_proj: None,
+            pt_frame_index: 0,
             scene_depth_bgl,
             gizmo_pipeline,
             bloom_bright_pipeline,
@@ -1846,6 +1855,11 @@ impl StageRenderer {
     ) {
         self.atlas_gpu =
             Self::build_atlas_gpu(device, queue, &self.atlas_bgl, &self.atlas_sampler, atlas);
+        if let Some(pt) = &mut self.path_tracer
+            && let Err(err) = pt.upload_atlas(atlas)
+        {
+            tracing::warn!("Path tracer atlas upload failed: {err:#}");
+        }
     }
 
     /// Uploads 64x64 player skin textures (`"steve"`, `"alex"`, and any custom player skin hashes).
@@ -1860,10 +1874,19 @@ impl StageRenderer {
     }
 
     pub fn upload_chunk(&mut self, device: &wgpu::Device, upload: ChunkMeshUpload, cam_pos: Vec3) {
+        if let Some(pt) = &mut self.path_tracer
+            && matches!(upload.kind, MeshKind::Full)
+            && let Err(err) = pt.upsert_chunk(&upload)
+        {
+            tracing::warn!("Path tracer chunk upload failed: {err:#}");
+        }
         self.arena.upload_chunk(device, upload, cam_pos);
     }
 
     pub fn remove_chunk(&mut self, cx: i32, cz: i32) {
+        if let Some(pt) = &mut self.path_tracer {
+            pt.remove_chunk(cx, cz);
+        }
         self.arena.remove_chunk(cx, cz);
     }
 
@@ -1881,6 +1904,75 @@ impl StageRenderer {
 
     pub fn supports_ray_tracing(&self) -> bool {
         self.ray_renderer.is_some()
+    }
+
+    /// Attaches an external hardware path tracer backend (e.g. `stage_nvidia::OptixPathTracer`).
+    pub fn set_path_tracer(&mut self, backend: Option<Box<dyn PathTracerBackend>>) {
+        self.path_tracer = backend;
+        self.pt_prev_view_proj = None;
+        self.pt_frame_index = 0;
+    }
+
+    pub fn supports_path_tracing(&self) -> bool {
+        self.path_tracer.is_some()
+    }
+
+    /// Renders a frame using the attached path tracer backend into `out_rgba16f`
+    /// (`width * height * 4` IEEE 754 f16 bits), updating temporal history state.
+    pub fn render_path_traced_rgba16f(
+        &mut self,
+        width: u32,
+        height: u32,
+        frame: &RenderFrameParams,
+        config: &mut PathTracerConfig,
+        out_rgba16f: &mut [u16],
+    ) -> Result<PathTracerStats> {
+        let pt = self
+            .path_tracer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("No path tracer backend attached"))?;
+        let aspect = width as f32 / height.max(1) as f32;
+        let view = frame.camera.view_matrix();
+        let proj = reversed_camera_projection(
+            frame.camera.fov_deg,
+            aspect,
+            frame.near_plane,
+            frame.far_plane,
+        );
+        let view_proj = proj * view;
+        let inv_view_proj = view_proj.inverse();
+        let prev_vp = self.pt_prev_view_proj.unwrap_or(view_proj);
+        if self.pt_prev_view_proj.is_none() {
+            config.reset_history = true;
+        }
+        config.frame_index = self.pt_frame_index;
+
+        let sun_dir = compute_sun_direction(&frame.look);
+        let (sky_zenith, sky_horizon, sun_color, sun_intensity) =
+            Self::compute_sky_palette(&frame.look, sun_dir);
+        let params = PathTracerFrameParams {
+            view_proj: view_proj.to_cols_array_2d(),
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            prev_view_proj: prev_vp.to_cols_array_2d(),
+            camera_pos: frame.camera.position.to_array(),
+            time_secs: frame.time_secs,
+            sun_dir: sun_dir.to_array(),
+            sun_intensity,
+            sun_color,
+            weather_rain: frame.look.weather_rain,
+            sky_zenith,
+            fog_density: frame.look.fog_density,
+            sky_horizon,
+            exposure_ev: frame.look.exposure_ev,
+            water_reflection: frame.look.water_reflection,
+            water_caustics: frame.look.water_caustics,
+            vanilla: frame.look.style == stage_types::VisualStyle::Vanilla,
+            light_mix: std::array::from_fn(|i| frame.look.lights.strength[i].clamp(0.0, 16.0)),
+        };
+        let stats = pt.render_frame(width, height, &params, config, out_rgba16f)?;
+        self.pt_prev_view_proj = Some(view_proj);
+        self.pt_frame_index = self.pt_frame_index.wrapping_add(1);
+        Ok(stats)
     }
 
     #[cfg(test)]
@@ -2361,7 +2453,10 @@ impl StageRenderer {
             self.ray_build_pending = false;
         }
         if let Some(renderer) = self.ray_renderer.as_mut().filter(|_| sample.first) {
-            if frame.look.renderer == RenderMode::RayTracing {
+            if matches!(
+                frame.look.renderer,
+                RenderMode::RayTracing | RenderMode::PathTracing
+            ) {
                 let scene = renderer.scene.get_or_insert_with(|| RayScene::new(device));
                 let (ready, pending) = scene.prepare(
                     device,

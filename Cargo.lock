@@ -3518,6 +3518,7 @@ dependencies = [
  "cc",
  "glam",
  "hashbrown 0.15.5",
+ "image",
  "stage-encode",
  "stage-render",
  "stage-types",

@@ -7,6 +7,10 @@ fn main() {
     println!("cargo:rerun-if-changed=native/nvidia_bridge.cpp");
     println!("cargo:rerun-if-changed=native/ray_lighting.cu");
     println!("cargo:rerun-if-changed=native/colorspace.cu");
+    println!("cargo:rerun-if-changed=native/path_tracer.h");
+    println!("cargo:rerun-if-changed=native/path_tracer.cu");
+    println!("cargo:rerun-if-changed=native/path_tracer_post.cu");
+    println!("cargo:rerun-if-changed=native/path_tracer_bridge.cpp");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=OPTIX_ROOT");
 
@@ -72,13 +76,31 @@ fn main() {
     run_nvcc(&nvcc, &ptx_args);
     println!("cargo:rustc-env=STAGE_OPTIX_PTX={}", ptx_path.display());
 
+    // 1b. Compile path_tracer.cu -> PTX for OptiX 9.1 full path tracer.
+    let pt_ptx_path = out_dir.join("path_tracer.ptx");
+    let mut pt_ptx_args = nvcc_common.clone();
+    pt_ptx_args.extend([
+        "-ptx".into(),
+        "-O3".into(),
+        "--use_fast_math".into(),
+        "-std=c++17".into(),
+        "-Inative".into(),
+        format!("-I{}", cuda_include.display()),
+        format!("-I{}", optix_include.display()),
+        "native/path_tracer.cu".into(),
+        "-o".into(),
+        pt_ptx_path.to_string_lossy().into_owned(),
+    ]);
+    run_nvcc(&nvcc, &pt_ptx_args);
+    println!("cargo:rustc-env=STAGE_OPTIX_PT_PTX={}", pt_ptx_path.display());
+
     // 2. Compile colorspace.cu -> object file linked into the bridge.
     let cs_obj = out_dir.join(if cfg!(windows) {
         "colorspace.obj"
     } else {
         "colorspace.o"
     });
-    let mut cs_args = nvcc_common;
+    let mut cs_args = nvcc_common.clone();
     cs_args.extend([
         "-c".into(),
         "-O3".into(),
@@ -92,13 +114,34 @@ fn main() {
     ]);
     run_nvcc(&nvcc, &cs_args);
 
-    // 3. Compile nvidia_bridge.cpp with MSVC/host compiler.
+    // 2b. Compile path_tracer_post.cu -> object file for GPU float4->half4 conversion.
+    let pt_post_obj = out_dir.join(if cfg!(windows) {
+        "path_tracer_post.obj"
+    } else {
+        "path_tracer_post.o"
+    });
+    let mut pt_post_args = nvcc_common;
+    pt_post_args.extend([
+        "-c".into(),
+        "-O3".into(),
+        "-std=c++17".into(),
+        "-arch=sm_86".into(),
+        format!("-I{}", cuda_include.display()),
+        "native/path_tracer_post.cu".into(),
+        "-o".into(),
+        pt_post_obj.to_string_lossy().into_owned(),
+    ]);
+    run_nvcc(&nvcc, &pt_post_args);
+
+    // 3. Compile nvidia_bridge.cpp + path_tracer_bridge.cpp with MSVC/host compiler.
     let mut build = cc::Build::new();
     build
         .cpp(true)
         .std("c++17")
         .file("native/nvidia_bridge.cpp")
+        .file("native/path_tracer_bridge.cpp")
         .object(&cs_obj)
+        .object(&pt_post_obj)
         .include(&cuda_include)
         .include(&optix_include)
         .include("native");

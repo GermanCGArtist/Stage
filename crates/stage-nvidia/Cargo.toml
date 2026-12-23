@@ -14,6 +14,7 @@ anyhow.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 hashbrown.workspace = true
+image.workspace = true
 stage-encode = { path = "../stage-encode" }
 stage-render = { path = "../stage-render" }
 stage-types = { path = "../stage-types" }
@@ -25,3 +26,7 @@ cc = "1.2"
 [[bin]]
 name = "bench_compare"
 path = "src/bin/bench_compare.rs"
+
+[[bin]]
+name = "pt_compare"
+path = "src/bin/pt_compare.rs"

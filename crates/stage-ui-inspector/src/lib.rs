@@ -327,6 +327,12 @@ fn ui_look_hdr_section(
                     "Ray tracing",
                 )
                 .on_hover_text("Hardware ray-traced terrain shadows and contact shading");
+                ui.selectable_value(
+                    &mut project.look.renderer,
+                    RenderMode::PathTracing,
+                    "Path tracing",
+                )
+                .on_hover_text("Full OptiX/CUDA path tracing with AI denoising and optional 2x AI upscale");
             });
         });
         if !ray_tracing_available {

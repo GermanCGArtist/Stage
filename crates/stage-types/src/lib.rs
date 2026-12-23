@@ -1305,6 +1305,7 @@ pub enum RenderMode {
     #[default]
     Raster,
     RayTracing,
+    PathTracing,
 }
 
 impl LookSettings {

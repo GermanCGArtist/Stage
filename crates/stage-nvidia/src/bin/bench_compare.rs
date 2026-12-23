@@ -246,6 +246,7 @@ fn run_wgpu_bench(
             mode: match render_mode {
                 RenderMode::Raster => "Raster",
                 RenderMode::RayTracing => "RayTracing",
+                RenderMode::PathTracing => "PathTracing",
             },
             encoder: encoder_name,
             mean_render_ms: mean_r,

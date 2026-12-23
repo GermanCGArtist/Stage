@@ -209,3 +209,172 @@ impl Drop for NvidiaContext {
 pub const fn optix_cuda_enabled() -> bool {
     cfg!(feature = "optix-cuda")
 }
+
+/// Safe wrapper over the OptiX 9.1 full path tracer + AI denoiser context.
+#[cfg(feature = "optix-cuda")]
+pub struct OptixPathTracer {
+    ptr: *mut ffi::StageNvPtContext,
+}
+
+#[cfg(feature = "optix-cuda")]
+unsafe impl Send for OptixPathTracer {}
+
+#[cfg(feature = "optix-cuda")]
+impl OptixPathTracer {
+    pub fn new() -> Result<Self> {
+        let ptx = std::fs::read(env!("STAGE_OPTIX_PT_PTX"))?;
+        let mut err = [0u8; 512];
+        let ptr = unsafe {
+            ffi::nv_pt_create(ptx.as_ptr(), ptx.len(), err.as_mut_ptr(), err.len())
+        };
+        anyhow::ensure!(!ptr.is_null(), "nv_pt_create failed: {}", err_str(&err));
+        Ok(Self { ptr })
+    }
+
+    pub fn build_ias(&mut self) -> Result<()> {
+        let mut err = [0u8; 512];
+        let rc = unsafe { ffi::nv_pt_build_ias(self.ptr, err.as_mut_ptr(), err.len()) };
+        anyhow::ensure!(rc == 0, "nv_pt_build_ias failed: {}", err_str(&err));
+        Ok(())
+    }
+}
+
+#[cfg(feature = "optix-cuda")]
+impl Drop for OptixPathTracer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::nv_pt_destroy(self.ptr) };
+        }
+    }
+}
+
+#[cfg(feature = "optix-cuda")]
+fn flatten_mat4(m: [[f32; 4]; 4]) -> [f32; 16] {
+    [
+        m[0][0], m[0][1], m[0][2], m[0][3],
+        m[1][0], m[1][1], m[1][2], m[1][3],
+        m[2][0], m[2][1], m[2][2], m[2][3],
+        m[3][0], m[3][1], m[3][2], m[3][3],
+    ]
+}
+
+#[cfg(feature = "optix-cuda")]
+impl stage_render::PathTracerBackend for OptixPathTracer {
+    fn name(&self) -> &str {
+        "OptiX 9.1 Path Tracer + AI Denoiser"
+    }
+
+    fn upload_atlas(&mut self, atlas: &stage_render::AtlasUpload) -> Result<()> {
+        let mut err = [0u8; 512];
+        let rc = unsafe {
+            ffi::nv_pt_upload_atlas(
+                self.ptr,
+                atlas.albedo_rgba.as_ptr(),
+                atlas.width,
+                atlas.height,
+                atlas.tile_size as f32,
+                atlas.tile_stride as f32,
+                atlas.cols.max(1),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        anyhow::ensure!(rc == 0, "nv_pt_upload_atlas failed: {}", err_str(&err));
+        Ok(())
+    }
+
+    fn upsert_chunk(&mut self, upload: &stage_render::ChunkMeshUpload) -> Result<()> {
+        let mut err = [0u8; 512];
+        let rc = unsafe {
+            ffi::nv_pt_upsert_chunk(
+                self.ptr,
+                upload.cx,
+                upload.cz,
+                upload.opaque.vertices.as_ptr().cast(),
+                upload.opaque.vertices.len() as u32,
+                upload.opaque.indices.as_ptr(),
+                upload.opaque.indices.len() as u32,
+                upload.cutout.vertices.as_ptr().cast(),
+                upload.cutout.vertices.len() as u32,
+                upload.cutout.indices.as_ptr(),
+                upload.cutout.indices.len() as u32,
+                upload.translucent.vertices.as_ptr().cast(),
+                upload.translucent.vertices.len() as u32,
+                upload.translucent.indices.as_ptr(),
+                upload.translucent.indices.len() as u32,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        anyhow::ensure!(rc == 0, "nv_pt_upsert_chunk failed: {}", err_str(&err));
+        Ok(())
+    }
+
+    fn remove_chunk(&mut self, cx: i32, cz: i32) {
+        unsafe { ffi::nv_pt_remove_chunk(self.ptr, cx, cz) };
+    }
+
+    fn render_frame(
+        &mut self,
+        out_width: u32,
+        out_height: u32,
+        params: &stage_render::PathTracerFrameParams,
+        config: &stage_render::PathTracerConfig,
+        out_rgba16f: &mut [u16],
+    ) -> Result<stage_render::PathTracerStats> {
+        let fp = ffi::StageNvPtFrameParams {
+            inv_view_proj: flatten_mat4(params.inv_view_proj),
+            prev_view_proj: flatten_mat4(params.prev_view_proj),
+            camera_pos: params.camera_pos,
+            time_secs: params.time_secs,
+            sun_dir: params.sun_dir,
+            sun_intensity: params.sun_intensity,
+            sun_color: params.sun_color,
+            weather_rain: params.weather_rain,
+            sky_zenith: params.sky_zenith,
+            fog_density: params.fog_density,
+            sky_horizon: params.sky_horizon,
+            exposure_ev: params.exposure_ev,
+            water_reflection: params.water_reflection,
+            water_caustics: params.water_caustics,
+            vanilla: u32::from(params.vanilla),
+            pad0: 0,
+        };
+        let cfg = ffi::StageNvPtConfig {
+            out_width,
+            out_height,
+            spp: config.spp,
+            max_bounces: config.max_bounces,
+            denoise: u32::from(config.denoise),
+            temporal: u32::from(config.temporal),
+            upscale_2x: u32::from(config.upscale_2x),
+            reset_history: u32::from(config.reset_history),
+            frame_index: config.frame_index,
+        };
+        let mut st = ffi::StageNvPtStats::default();
+        let mut err = [0u8; 512];
+        let rc = unsafe {
+            ffi::nv_pt_render(
+                self.ptr,
+                &fp,
+                &cfg,
+                out_rgba16f.as_mut_ptr(),
+                out_rgba16f.len(),
+                &mut st,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        anyhow::ensure!(rc == 0, "nv_pt_render failed: {}", err_str(&err));
+        Ok(stage_render::PathTracerStats {
+            trace_ms: st.trace_ms,
+            denoise_ms: st.denoise_ms,
+            total_ms: st.total_ms,
+            render_width: st.render_width,
+            render_height: st.render_height,
+            out_width: st.out_width,
+            out_height: st.out_height,
+            vram_used_bytes: st.vram_used_bytes,
+        })
+    }
+}
