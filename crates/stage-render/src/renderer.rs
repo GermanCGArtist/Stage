@@ -24,9 +24,11 @@ use crate::entities::{
     EntityVertex, build_entity_geometry, generate_procedural_alex_skin,
     generate_procedural_steve_skin,
 };
+use crate::particles::{ParticleContext, build_particle_mesh_with_context};
 use crate::path_tracing::{
     PathTracerBackend, PathTracerConfig, PathTracerFrameParams, PathTracerStats,
 };
+use crate::pt_worker::{PtRenderRequest, PtWorker};
 use crate::ray_tracing::{self, RayScene};
 use crate::shaders::{
     FrameUniforms, PostBlurUniforms, ShadowPassUniforms, entity_shadow_wgsl, entity_wgsl,
@@ -647,7 +649,9 @@ pub struct StageRenderer {
     ray_renderer: Option<RayRenderer>,
     ray_active: bool,
     ray_build_pending: bool,
-    path_tracer: Option<Box<dyn PathTracerBackend>>,
+    /// Per-chunk particle anchor summary for context-aware leaves, embers, and fireflies.
+    particle_anchors: HashMap<(i32, i32), ChunkParticleAnchors>,
+    pt_worker: Option<PtWorker>,
     pt_prev_view_proj: Option<Mat4>,
     pt_prev_inv_view_proj: Option<Mat4>,
     pt_prev_camera_pos: Option<Vec3>,
@@ -659,6 +663,8 @@ pub struct StageRenderer {
     pt_accum_key: u64,
     pt_accum_size: (u32, u32),
     pt_scene_rev: u64,
+    pt_generation: u64,
+    pt_in_flight: bool,
     pt_entities_cleared: bool,
     pt_last_stats: Option<PathTracerStats>,
     pt_last_render_ms: f32,
@@ -1640,7 +1646,8 @@ impl StageRenderer {
             ray_renderer,
             ray_active: false,
             ray_build_pending: false,
-            path_tracer: None,
+            particle_anchors: HashMap::new(),
+            pt_worker: None,
             pt_prev_view_proj: None,
             pt_prev_inv_view_proj: None,
             pt_prev_camera_pos: None,
@@ -1652,6 +1659,8 @@ impl StageRenderer {
             pt_accum_key: 0,
             pt_accum_size: (0, 0),
             pt_scene_rev: 0,
+            pt_generation: 0,
+            pt_in_flight: false,
             pt_entities_cleared: true,
             pt_last_stats: None,
             pt_last_render_ms: 0.0,
@@ -1980,10 +1989,8 @@ impl StageRenderer {
     ) {
         self.atlas_gpu =
             Self::build_atlas_gpu(device, queue, &self.atlas_bgl, &self.atlas_sampler, atlas);
-        if let Some(pt) = &mut self.path_tracer
-            && let Err(err) = pt.upload_atlas(atlas)
-        {
-            tracing::warn!("Path tracer atlas upload failed: {err:#}");
+        if let Some(worker) = &self.pt_worker {
+            worker.upload_atlas(atlas.clone());
         }
         self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
     }
@@ -2060,10 +2067,10 @@ impl StageRenderer {
 
     pub fn upload_chunk(&mut self, device: &wgpu::Device, upload: ChunkMeshUpload, cam_pos: Vec3) {
         if matches!(upload.kind, MeshKind::Full) {
-            if let Some(pt) = &mut self.path_tracer
-                && let Err(err) = pt.upsert_chunk(&upload)
-            {
-                tracing::warn!("Path tracer chunk upload failed: {err:#}");
+            let anchors = extract_chunk_particle_anchors(&upload);
+            self.particle_anchors.insert((upload.cx, upload.cz), anchors);
+            if let Some(worker) = &self.pt_worker {
+                worker.upsert_chunk(upload.clone());
             }
             self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
@@ -2071,8 +2078,9 @@ impl StageRenderer {
     }
 
     pub fn remove_chunk(&mut self, cx: i32, cz: i32) {
-        if let Some(pt) = &mut self.path_tracer {
-            pt.remove_chunk(cx, cz);
+        self.particle_anchors.remove(&(cx, cz));
+        if let Some(worker) = &self.pt_worker {
+            worker.remove_chunk(cx, cz);
             self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
         self.arena.remove_chunk(cx, cz);
@@ -2080,26 +2088,29 @@ impl StageRenderer {
 
     /// Removes only the specified mesh tier (`Full` or `Lod`) at `(cx, cz)`.
     pub fn remove_chunk_kind(&mut self, cx: i32, cz: i32, kind: MeshKind) {
-        if matches!(kind, MeshKind::Full)
-            && let Some(pt) = &mut self.path_tracer
-        {
-            pt.remove_chunk(cx, cz);
-            self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
+        if matches!(kind, MeshKind::Full) {
+            self.particle_anchors.remove(&(cx, cz));
+            if let Some(worker) = &self.pt_worker {
+                worker.remove_chunk(cx, cz);
+                self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
+            }
         }
         self.arena.remove_chunk_kind(cx, cz, kind);
     }
 
     pub fn clear_chunks(&mut self) {
         self.arena.clear();
+        self.particle_anchors.clear();
         if let Some(renderer) = &mut self.ray_renderer {
             renderer.scene = None;
             renderer.cached_trace_bg = None;
         }
-        if let Some(pt) = &mut self.path_tracer {
-            pt.clear_chunks();
-            pt.clear_entities();
+        if let Some(worker) = &self.pt_worker {
+            worker.clear_chunks();
         }
         self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
+        self.pt_generation = self.pt_generation.wrapping_add(1);
+        self.pt_in_flight = false;
         self.pt_prev_view_proj = None;
         self.pt_prev_inv_view_proj = None;
         self.pt_prev_camera_pos = None;
@@ -2116,9 +2127,15 @@ impl StageRenderer {
         self.ray_renderer.is_some()
     }
 
-    /// Attaches an external hardware path tracer backend (e.g. `stage_nvidia::OptixPathTracer`).
+    /// Attaches an external hardware path tracer backend (e.g. `stage_nvidia::OptixPathTracer`)
+    /// running on a dedicated background worker thread.
     pub fn set_path_tracer(&mut self, backend: Option<Box<dyn PathTracerBackend>>) {
-        self.path_tracer = backend;
+        if let Some(old) = self.pt_worker.take() {
+            old.shutdown();
+        }
+        self.pt_worker = backend.map(PtWorker::spawn);
+        self.pt_generation = self.pt_generation.wrapping_add(1);
+        self.pt_in_flight = false;
         self.pt_prev_view_proj = None;
         self.pt_prev_inv_view_proj = None;
         self.pt_prev_camera_pos = None;
@@ -2134,13 +2151,14 @@ impl StageRenderer {
         self.skin_gpu.cpu_dirty = true;
     }
 
-    /// Cleanly detaches and drops the hardware path tracer backend so OptiX tears down
-    /// safely before the wgpu device and window context exit.
+    /// Cleanly shuts down and joins the background path tracer worker thread so OptiX
+    /// tears down safely before the wgpu device and window context exit.
     pub fn detach_path_tracer(&mut self) {
-        if let Some(mut pt) = self.path_tracer.take() {
-            pt.clear_entities();
-            pt.clear_chunks();
+        if let Some(worker) = self.pt_worker.take() {
+            worker.shutdown();
         }
+        self.pt_generation = self.pt_generation.wrapping_add(1);
+        self.pt_in_flight = false;
         self.pt_prev_view_proj = None;
         self.pt_prev_inv_view_proj = None;
         self.pt_prev_camera_pos = None;
@@ -2166,42 +2184,65 @@ impl StageRenderer {
     }
 
     pub fn supports_path_tracing(&self) -> bool {
-        self.path_tracer.is_some()
+        self.pt_worker.is_some()
     }
 
     /// Returns `true` while the viewport path tracer is progressively refining a still frame.
     pub fn pt_is_converging(&self) -> bool {
-        self.path_tracer.is_some()
-            && self.pt_accum_frames > 0
-            && self.pt_accum_frames < self.pt_target_samples.max(1)
+        self.pt_worker.is_some()
+            && (self.pt_in_flight
+                || (self.pt_accum_frames > 0
+                    && self.pt_accum_samples < self.pt_target_samples.max(1)))
     }
 
     /// Returns `(current_samples, target_samples)` for the Blender-style sample progress HUD.
     pub fn pt_progress(&self) -> Option<(u32, u32)> {
-        if self.path_tracer.is_some() && self.pt_target_samples > 0 {
-            Some((self.pt_accum_samples.min(self.pt_target_samples), self.pt_target_samples))
+        if self.pt_worker.is_some() && self.pt_target_samples > 0 {
+            Some((
+                self.pt_accum_samples.min(self.pt_target_samples),
+                self.pt_target_samples,
+            ))
         } else {
             None
         }
     }
 
-    /// Renders a frame using the attached path tracer backend into `out_rgba16f`
-    /// (`width * height * 4` IEEE 754 f16 bits), updating temporal history state.
-    pub fn render_path_traced_rgba16f(
+    /// Builds a lightweight `ParticleContext` from loaded chunks near `cam_pos`.
+    fn build_particle_context(&self, cam_pos: Vec3) -> ParticleContext {
+        let mut ctx = ParticleContext::default();
+        if self.particle_anchors.is_empty() {
+            return ctx;
+        }
+        let cam_cx = (cam_pos.x / 16.0).floor() as i32;
+        let cam_cz = (cam_pos.z / 16.0).floor() as i32;
+        const RADIUS_CHUNKS: i32 = 4;
+        for dz in -RADIUS_CHUNKS..=RADIUS_CHUNKS {
+            for dx in -RADIUS_CHUNKS..=RADIUS_CHUNKS {
+                if let Some(a) = self.particle_anchors.get(&(cam_cx + dx, cam_cz + dz)) {
+                    ctx.has_land |= a.has_land;
+                    ctx.has_water |= a.has_water;
+                    ctx.leaf_anchors.extend_from_slice(&a.leaf_anchors);
+                    ctx.emissive_anchors.extend_from_slice(&a.emissive_anchors);
+                    ctx.land_anchors.extend_from_slice(&a.land_anchors);
+                }
+            }
+        }
+        ctx
+    }
+
+    /// Builds a `PtRenderRequest` snapshot on the UI thread for the background worker.
+    fn build_pt_render_request(
         &mut self,
         width: u32,
         height: u32,
         frame: &RenderFrameParams,
         config: &mut PathTracerConfig,
-        out_rgba16f: &mut [u16],
-    ) -> Result<PathTracerStats> {
-        let pt = self
-            .path_tracer
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("No path tracer backend attached"))?;
-
-        // Forward dynamic entity / player / mob geometry + unified particle billboards (plus updated 64x64 player skins)
-        let particles = crate::particles::build_particle_mesh(
+        generation: u64,
+        added_samples: u32,
+        progressive: bool,
+    ) -> PtRenderRequest {
+        let particle_ctx = self.build_particle_context(frame.camera.position);
+        let particles = build_particle_mesh_with_context(
             frame.camera.position.to_array(),
             frame.camera.right().to_array(),
             frame.camera.up().to_array(),
@@ -2209,47 +2250,33 @@ impl StageRenderer {
             &frame.look.weather,
             &frame.look.wind,
             &frame.look.particles,
+            Some(&particle_ctx),
         );
-        if frame.entities.is_empty() && particles.is_empty() {
-            if !self.pt_entities_cleared {
-                pt.clear_entities();
-                self.pt_entities_cleared = true;
-            }
+
+        let has_entities = !(frame.entities.is_empty() && particles.is_empty());
+        let (mut ent_verts, mut ent_inds) = if !has_entities || frame.entities.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
-            let (mut ent_verts, mut ent_inds) = if frame.entities.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                build_entity_geometry(&frame.entities, frame.time_secs, &self.skin_gpu.lookup)
-            };
-            if !particles.is_empty() {
-                let base_v = ent_verts.len() as u32;
-                ent_verts.extend_from_slice(&particles.vertices);
-                ent_inds.extend(particles.indices.iter().map(|&idx| idx + base_v));
-            }
-            let skin_atlas_rgba = if self.skin_gpu.cpu_dirty && self.skin_gpu.next_layer > 0 {
-                Some(self.skin_gpu.cpu_layers.as_slice())
-            } else {
-                None
-            };
-            let skin_count = if skin_atlas_rgba.is_some() {
-                self.skin_gpu.next_layer
-            } else {
-                0
-            };
-            if let Err(err) = pt.upload_entities(&crate::path_tracing::EntityUpload {
-                vertices: &ent_verts,
-                indices: &ent_inds,
-                skin_atlas_rgba,
-                skin_count,
-            }) {
-                tracing::warn!("Path tracer entity upload failed: {err:#}");
-            } else {
-                self.pt_entities_cleared = false;
-                if skin_atlas_rgba.is_some() {
-                    self.skin_gpu.cpu_dirty = false;
-                }
-            }
+            build_entity_geometry(&frame.entities, frame.time_secs, &self.skin_gpu.lookup)
+        };
+        if !particles.is_empty() {
+            let base_v = ent_verts.len() as u32;
+            ent_verts.extend_from_slice(&particles.vertices);
+            ent_inds.extend(particles.indices.iter().map(|&idx| idx + base_v));
         }
+        let skin_atlas_rgba = if has_entities && self.skin_gpu.cpu_dirty && self.skin_gpu.next_layer > 0
+        {
+            self.skin_gpu.cpu_dirty = false;
+            Some(self.skin_gpu.cpu_layers.clone())
+        } else {
+            None
+        };
+        let skin_count = if skin_atlas_rgba.is_some() {
+            self.skin_gpu.next_layer
+        } else {
+            0
+        };
+
         let aspect = width as f32 / height.max(1) as f32;
         let view = frame.camera.view_matrix();
         let proj = reversed_camera_projection(
@@ -2322,17 +2349,68 @@ impl StageRenderer {
             wind_direction_deg: frame.look.wind.direction_deg,
             wind_gustiness: frame.look.wind.gustiness,
         };
-        let t0 = std::time::Instant::now();
-        let stats = pt.render_frame(width, height, &params, config, out_rgba16f)?;
-        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        self.pt_last_render_ms = elapsed_ms;
-        self.last_render_ms = elapsed_ms;
-        self.pt_last_stats = Some(stats);
-        self.pt_last_launch = Some(std::time::Instant::now());
+
         self.pt_prev_view_proj = Some(view_proj);
         self.pt_prev_inv_view_proj = Some(inv_view_proj);
         self.pt_prev_camera_pos = Some(frame.camera.position);
         self.pt_frame_index = self.pt_frame_index.wrapping_add(1);
+        self.pt_last_launch = Some(std::time::Instant::now());
+        self.pt_entities_cleared = !has_entities;
+
+        PtRenderRequest {
+            generation,
+            width,
+            height,
+            params,
+            config: *config,
+            entities: ent_verts,
+            entity_indices: ent_inds,
+            skin_atlas_rgba,
+            skin_count,
+            has_entities,
+            added_samples,
+            progressive,
+        }
+    }
+
+    /// Renders a frame synchronously using the background path tracer worker into `out_rgba16f`
+    /// (`width * height * 4` IEEE 754 f16 bits). Used by offscreen export and benchmarks.
+    pub fn render_path_traced_rgba16f(
+        &mut self,
+        width: u32,
+        height: u32,
+        frame: &RenderFrameParams,
+        config: &mut PathTracerConfig,
+        out_rgba16f: &mut [u16],
+    ) -> Result<PathTracerStats> {
+        if self.pt_worker.is_none() {
+            anyhow::bail!("No path tracer backend attached");
+        }
+        self.pt_generation = self.pt_generation.wrapping_add(1);
+        let req_gen = self.pt_generation;
+        let req = self.build_pt_render_request(
+            width,
+            height,
+            frame,
+            config,
+            req_gen,
+            config.spp,
+            config.accumulate,
+        );
+        let res = self
+            .pt_worker
+            .as_ref()
+            .unwrap()
+            .render_sync(req)?;
+        if let Some(err) = res.err {
+            anyhow::bail!("{err}");
+        }
+        let stats = res.stats.unwrap_or_default();
+        self.pt_last_render_ms = res.render_ms;
+        self.last_render_ms = res.render_ms;
+        self.pt_last_stats = Some(stats);
+        let copy_len = out_rgba16f.len().min(res.buf.len());
+        out_rgba16f[..copy_len].copy_from_slice(&res.buf[..copy_len]);
         Ok(stats)
     }
 
@@ -2650,13 +2728,54 @@ impl StageRenderer {
             texture_footprint: 1.0,
             first: true,
         };
-        if frame.look.renderer == RenderMode::PathTracing && self.path_tracer.is_some() {
+        if frame.look.renderer == RenderMode::PathTracing && self.pt_worker.is_some() {
             self.ensure_targets(device, width, height);
             let w = self.targets.as_ref().unwrap().width;
             let h = self.targets.as_ref().unwrap().height;
-            let needed = (w as usize) * (h as usize) * 4;
 
-            // Compute a lightweight state key to detect camera / sun / scene / Cycles knob changes.
+            // 1. Non-blocking harvest of any completed HDR buffer from the background PT worker.
+            let maybe_res = self.pt_worker.as_ref().and_then(|wk| wk.try_recv_latest());
+            if let Some(res) = maybe_res {
+                self.pt_in_flight = false;
+                if res.generation == self.pt_generation && res.width == w && res.height == h {
+                    if let Some(err) = res.err {
+                        tracing::warn!("Viewport path trace failed: {err}");
+                    } else if res.buf.len() == (w as usize) * (h as usize) * 4 {
+                        let targets = self.targets.as_ref().unwrap();
+                        queue.write_texture(
+                            targets._hdr_scene_tex.as_image_copy(),
+                            bytemuck::cast_slice(&res.buf),
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(w * 8),
+                                rows_per_image: Some(h),
+                            },
+                            wgpu::Extent3d {
+                                width: w,
+                                height: h,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        if res.progressive {
+                            let prev_spp = self.pt_accum_samples.saturating_sub(1);
+                            self.pt_accum_samples = if self.pt_accum_frames <= 1 || prev_spp == 0 {
+                                res.added_samples
+                            } else {
+                                self.pt_accum_samples + res.added_samples
+                            };
+                        } else {
+                            self.pt_accum_samples = res.added_samples;
+                        }
+                        self.pt_accum_frames = self.pt_accum_frames.saturating_add(1);
+                        self.pt_last_stats = res.stats;
+                        self.pt_last_render_ms = res.render_ms;
+                        self.last_render_ms = res.render_ms;
+                    }
+                }
+            }
+
+            // 2. Hash EVERY camera, look, PT, weather, wave, wind, particle, and entity parameter
+            //    so any Inspector slider change immediately cancels stale accumulation.
             let pt_cfg = frame.look.path_tracer;
             let sun_dir = compute_sun_direction(&frame.look);
             let max_samples = pt_cfg.max_samples.clamp(4, 512);
@@ -2678,33 +2797,63 @@ impl StageRenderer {
                 frame.camera.roll_deg,
                 frame.camera.fov_deg,
                 frame.look.time_of_day,
+                frame.look.sun_elevation_deg,
+                frame.look.sun_azimuth_deg,
                 frame.look.weather_rain,
                 frame.look.exposure_ev,
+                frame.look.fog_density,
+                frame.look.cloud_coverage,
+                frame.look.cloud_density,
+                frame.look.water_reflection,
+                frame.look.water_caustics,
                 sun_dir.x,
                 sun_dir.y,
                 sun_dir.z,
+                pt_cfg.dof_f_stop,
+                pt_cfg.dof_focal_distance,
+                pt_cfg.adaptive_threshold,
+                pt_cfg.bloom_intensity,
+                pt_cfg.bloom_threshold,
+                pt_cfg.caustics_strength,
+                pt_cfg.motion_blur_shutter,
+                frame.look.weather.intensity,
+                frame.look.weather.wetness,
+                frame.look.weather.puddle_coverage,
+                frame.look.waves.height,
+                frame.look.waves.choppiness,
+                frame.look.waves.speed,
+                frame.look.wind.strength,
+                frame.look.wind.direction_deg,
+                frame.look.wind.gustiness,
+                frame.look.particles.density,
+                frame.look.particles.rain,
+                frame.look.particles.snow,
+                frame.look.particles.embers,
+                frame.look.particles.fireflies,
+                frame.look.particles.dust,
+                frame.look.particles.leaves,
+                frame.look.particles.splashes,
             ] {
                 mix(&mut key, v.to_bits() as u64);
             }
-            mix(&mut key, u64::from(w));
-            mix(&mut key, u64::from(h));
+            for &s in &frame.look.lights.strength {
+                mix(&mut key, s.to_bits() as u64);
+            }
             mix(&mut key, u64::from(frame.look.custom_sun));
+            mix(&mut key, frame.look.style as u64);
             mix(&mut key, u64::from(pt_cfg.denoiser));
             mix(&mut key, u64::from(pt_cfg.upscale_2x));
             mix(&mut key, u64::from(pt_cfg.denoise_still));
+            mix(&mut key, u64::from(pt_cfg.adaptive_sampling));
             mix(&mut key, u64::from(max_bounces));
             mix(&mut key, u64::from(spp_per_pass));
             mix(&mut key, u64::from(max_samples));
             mix(&mut key, u64::from(pt_cfg.dof_enabled));
-            mix(&mut key, pt_cfg.dof_f_stop.to_bits() as u64);
-            mix(&mut key, pt_cfg.dof_focal_distance.to_bits() as u64);
             mix(&mut key, u64::from(pt_cfg.dof_aperture_blades));
-            mix(&mut key, pt_cfg.bloom_intensity.to_bits() as u64);
-            mix(&mut key, pt_cfg.bloom_threshold.to_bits() as u64);
-            mix(&mut key, pt_cfg.caustics_strength.to_bits() as u64);
             mix(&mut key, u64::from(pt_cfg.volumetric_fog_steps));
+            mix(&mut key, frame.look.weather.kind as u64);
             mix(&mut key, u64::from(frame.look.particles.enabled));
-            mix(&mut key, frame.look.weather.intensity.to_bits() as u64);
+            mix(&mut key, u64::from(frame.look.particles.max_particles));
             mix(&mut key, frame.entities.len() as u64);
             for ent in &frame.entities {
                 mix(&mut key, ent.id as u32 as u64);
@@ -2719,98 +2868,53 @@ impl StageRenderer {
             if moved {
                 self.pt_accum_key = key;
                 self.pt_accum_size = (w, h);
+                self.pt_generation = self.pt_generation.wrapping_add(1);
                 self.pt_accum_frames = 0;
                 self.pt_accum_samples = 0;
             }
 
+            // 3. Submit next async PT pass if the background worker is free and not yet converged.
             let converged = !moved && self.pt_accum_samples >= max_samples;
-            if converged {
-                // Skip GPU trace, D2H readback, and H2D texture re-upload; `_hdr_scene_tex` already holds the converged frame.
-                self.write_pt_post_uniforms(queue, w, h, frame, fxaa_convert_to_linear);
-                self.encode_bloom(encoder, frame);
-                self.encode_sdr_tonemap(encoder);
-                return;
-            }
-
-            // Pace progressive OptiX launches when frames are heavy (> 35 ms) so egui stays
-            // responsive at 60 FPS while presenting the cached HDR target on intermediate UI frames.
-            if !moved && self.pt_accum_frames >= 1 && self.pt_last_render_ms > 35.0 {
-                let min_interval_ms = (self.pt_last_render_ms * 0.5).clamp(16.0, 250.0);
-                if self
-                    .pt_last_launch
-                    .is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < min_interval_ms)
-                {
-                    self.write_pt_post_uniforms(queue, w, h, frame, fxaa_convert_to_linear);
-                    self.encode_bloom(encoder, frame);
-                    self.encode_sdr_tonemap(encoder);
-                    return;
-                }
-            }
-
-            let mut buf = std::mem::take(&mut self.pt_upload_buf);
-            buf.resize(needed, 0);
-            let progressive = !moved && self.pt_accum_frames >= 1;
-            let can_upscale = pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
-            let use_denoise = if progressive {
-                pt_cfg.denoise_still && pt_cfg.denoiser
-            } else {
-                pt_cfg.denoiser
-            };
-            let mut cfg = PathTracerConfig {
-                spp: if progressive { spp_per_pass } else { 1 },
-                max_bounces,
-                denoise: use_denoise,
-                temporal: !progressive && use_denoise,
-                upscale_2x: !progressive && use_denoise && can_upscale,
-                reset_history: moved,
-                frame_index: self.pt_frame_index,
-                accumulate: progressive,
-            };
-            let added_samples = cfg.spp;
-            let ok = match self.render_path_traced_rgba16f(w, h, frame, &mut cfg, &mut buf) {
-                Ok(_) => {
-                    if progressive {
-                        let prev_spp = self.pt_accum_samples.saturating_sub(1);
-                        self.pt_accum_samples = if self.pt_accum_frames <= 1 || prev_spp == 0 {
-                            added_samples
-                        } else {
-                            self.pt_accum_samples + added_samples
-                        };
-                    } else {
-                        self.pt_accum_samples = added_samples;
-                    }
-                    self.pt_accum_frames = self.pt_accum_frames.saturating_add(1);
-                    true
-                }
-                Err(err) => {
-                    tracing::warn!("Viewport path trace failed: {err:#}");
-                    false
-                }
-            };
-            if ok {
-                let targets = self.targets.as_ref().unwrap();
-                queue.write_texture(
-                    targets._hdr_scene_tex.as_image_copy(),
-                    bytemuck::cast_slice(&buf),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(w * 8),
-                        rows_per_image: Some(h),
-                    },
-                    wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
+            if !self.pt_in_flight && !converged {
+                let progressive = !moved && self.pt_accum_frames >= 1;
+                let can_upscale =
+                    pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
+                let use_denoise = if progressive {
+                    pt_cfg.denoise_still && pt_cfg.denoiser
+                } else {
+                    pt_cfg.denoiser
+                };
+                let mut cfg = PathTracerConfig {
+                    spp: if progressive { spp_per_pass } else { 1 },
+                    max_bounces,
+                    denoise: use_denoise,
+                    temporal: !progressive && use_denoise,
+                    upscale_2x: !progressive && use_denoise && can_upscale,
+                    reset_history: !progressive,
+                    frame_index: self.pt_frame_index,
+                    accumulate: progressive,
+                };
+                let added_samples = cfg.spp;
+                let req = self.build_pt_render_request(
+                    w,
+                    h,
+                    frame,
+                    &mut cfg,
+                    self.pt_generation,
+                    added_samples,
+                    progressive,
                 );
+                if self.pt_worker.as_ref().is_some_and(|wk| wk.submit_render(req)) {
+                    self.pt_in_flight = true;
+                }
             }
-            self.pt_upload_buf = buf;
-            if ok {
-                self.write_pt_post_uniforms(queue, w, h, frame, fxaa_convert_to_linear);
-                self.encode_bloom(encoder, frame);
-                self.encode_sdr_tonemap(encoder);
-                return;
-            }
+
+            // 4. Always run the fast wgpu bloom/lens/tonemap pass on the latest completed HDR
+            //    texture immediately so the egui UI runs smoothly at 60–144 FPS.
+            self.write_pt_post_uniforms(queue, w, h, frame, fxaa_convert_to_linear);
+            self.encode_bloom(encoder, frame);
+            self.encode_sdr_tonemap(encoder);
+            return;
         }
         let raster_t0 = std::time::Instant::now();
         self.encode_scene(
@@ -3503,8 +3607,9 @@ impl StageRenderer {
             self.entity_index_count = 0;
         }
 
-        // Build per-frame unified particle billboards (rain, snow, embers, fireflies, dust, leaves, splashes)
-        let particles = crate::particles::build_particle_mesh(
+        // Build per-frame context-aware particle billboards (rain, snow, embers, fireflies, dust, leaves, splashes)
+        let particle_ctx = self.build_particle_context(frame.camera.position);
+        let particles = build_particle_mesh_with_context(
             frame.camera.position.to_array(),
             frame.camera.right().to_array(),
             frame.camera.up().to_array(),
@@ -3512,6 +3617,7 @@ impl StageRenderer {
             &frame.look.weather,
             &frame.look.wind,
             &frame.look.particles,
+            Some(&particle_ctx),
         );
         if !particles.is_empty() {
             let v_bytes = bytemuck::cast_slice(&particles.vertices);
@@ -3743,7 +3849,7 @@ impl StageRenderer {
         let w = width.max(16);
         let h = height.max(16);
         let use_optix = frame.look.renderer == stage_types::RenderMode::PathTracing
-            && self.path_tracer.is_some();
+            && self.pt_worker.is_some();
         if use_optix {
             self.ensure_targets(device, w, h);
             let needed = (w as usize) * (h as usize) * 4;
@@ -3949,4 +4055,66 @@ fn viewport_callback(
             frame,
         },
     )
+}
+
+#[derive(Debug, Clone, Default)]
+struct ChunkParticleAnchors {
+    leaf_anchors: Vec<[f32; 3]>,
+    emissive_anchors: Vec<[f32; 3]>,
+    land_anchors: Vec<[f32; 3]>,
+    has_land: bool,
+    has_water: bool,
+}
+
+/// Samples a compact set of world-space leaf, emissive, and land/water anchors from a chunk mesh
+/// so particles only spawn where they belong (leaves near trees, embers near torches/lava,
+/// fireflies over land/foliage instead of open ocean).
+fn extract_chunk_particle_anchors(upload: &ChunkMeshUpload) -> ChunkParticleAnchors {
+    use crate::types::{MAT_FLAG_FOLIAGE, MAT_FLAG_LOD, MAT_FLAG_WATER};
+
+    const MAX_PER_BUCKET: usize = 24;
+    let mut out = ChunkParticleAnchors::default();
+
+    // Sample cutout vertices for foliage (leaves) and emissive blocks (torches/lanterns)
+    let cutout_step = (upload.cutout.vertices.len() / (MAX_PER_BUCKET * 4)).max(4);
+    for v in upload.cutout.vertices.iter().step_by(cutout_step) {
+        let flags = ((v.normal_ao_light >> 24) & 0xff) as u8;
+        let emissive = ((v.tint_emissive >> 24) & 0xff) as u8;
+        if (flags & MAT_FLAG_FOLIAGE) != 0 && out.leaf_anchors.len() < MAX_PER_BUCKET {
+            out.leaf_anchors.push(v.pos);
+            out.has_land = true;
+        }
+        if emissive >= 128 && out.emissive_anchors.len() < MAX_PER_BUCKET {
+            out.emissive_anchors.push(v.pos);
+        }
+    }
+
+    // Sample opaque vertices for emissive blocks (lava/glowstone/sea lanterns) and solid land
+    let opaque_step = (upload.opaque.vertices.len() / (MAX_PER_BUCKET * 8)).max(4);
+    for v in upload.opaque.vertices.iter().step_by(opaque_step) {
+        let flags = ((v.normal_ao_light >> 24) & 0xff) as u8;
+        let emissive = ((v.tint_emissive >> 24) & 0xff) as u8;
+        if (flags & MAT_FLAG_LOD) == 0 && (flags & MAT_FLAG_WATER) == 0 {
+            let normal_id = v.normal_ao_light & 7;
+            if normal_id == 0 {
+                out.has_land = true;
+                if out.land_anchors.len() < MAX_PER_BUCKET {
+                    out.land_anchors.push(v.pos);
+                }
+            }
+        }
+        if emissive >= 128 && out.emissive_anchors.len() < MAX_PER_BUCKET {
+            out.emissive_anchors.push(v.pos);
+        }
+    }
+
+    // Check translucent mesh for water
+    if upload.translucent.vertices.iter().any(|v| {
+        let flags = ((v.normal_ao_light >> 24) & 0xff) as u8;
+        (flags & MAT_FLAG_WATER) != 0
+    }) {
+        out.has_water = true;
+    }
+
+    out
 }

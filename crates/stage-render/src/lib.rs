@@ -6,8 +6,10 @@
 pub mod arena;
 pub mod demo_world;
 pub mod entities;
+pub mod gpu_mesher;
 pub mod particles;
 pub mod path_tracing;
+pub mod pt_worker;
 pub mod ray_tracing;
 pub mod renderer;
 pub mod shaders;
@@ -16,6 +18,7 @@ pub mod types;
 pub use arena::ChunkGpuArena;
 pub use demo_world::build_demo_citadel_chunks;
 pub use entities::{generate_procedural_alex_skin, generate_procedural_steve_skin};
+pub use particles::ParticleContext;
 pub use path_tracing::{
     PathTracerBackend, PathTracerConfig, PathTracerFrameParams, PathTracerStats,
 };

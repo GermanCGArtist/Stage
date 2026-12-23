@@ -97,6 +97,7 @@ __device__ __forceinline__ float3 offset_ray(float3 p, float3 n) {
 }
 
 // Multi-octave animated procedural water ripples driven by wave & wind uniforms.
+// Uses irrational-angle domain-warped wave directions so water never produces grid/checkerboard moire.
 __device__ __forceinline__ float3 perturb_water_normal(float3 pos, float3 base_n, float time_secs) {
     float wave_h = clampf(pt_params.wave_height, 0.0f, 3.0f);
     float chop = clampf(pt_params.wave_choppiness, 0.0f, 2.5f);
@@ -110,32 +111,49 @@ __device__ __forceinline__ float3 perturb_water_normal(float3 pos, float3 base_n
     float freq = 0.75f + chop * 0.55f;
     float t = time_secs * fmaxf(speed, 0.05f);
 
-    float2 wp = make_float2(pos.x, pos.z);
     if (fabsf(base_n.y) > 0.5f) {
-        // 4 directional wave octaves aligned with wind direction
-        float p0 = (wp.x * (1.05f * wx - 0.25f * wz) + wp.y * (1.05f * wz + 0.25f * wx)) * freq + t * 1.60f;
-        float p1 = (wp.x * (-0.58f * wx + 0.85f * wz) + wp.y * (-0.58f * wz - 0.85f * wx)) * freq - t * 1.30f;
-        float p2 = (wp.x * 2.70f + wp.y * -2.05f) * freq + t * 2.25f;
-        float p3 = (wp.x * 4.50f + wp.y * 5.20f) * freq - t * 2.80f;
+        // Gentle domain warp breaks any periodic interference across long water expanses.
+        float warp_x = 0.37f * sinf(pos.z * 0.23f + t * 0.41f) + 0.19f * cosf(pos.x * 0.17f - t * 0.33f);
+        float warp_z = 0.31f * cosf(pos.x * 0.29f - t * 0.37f) + 0.23f * sinf(pos.z * 0.19f + t * 0.29f);
+        float x = pos.x + warp_x;
+        float z = pos.z + warp_z;
 
-        float d0 = cosf(p0) * 0.038f * amp;
-        float d1 = cosf(p1) * 0.025f * amp;
-        float d2 = cosf(p2) * 0.012f * amp * (0.5f + 0.5f * chop);
-        float d3 = cosf(p3) * 0.006f * amp * (0.5f + 0.5f * chop);
+        // 4 irrational-angle wave directions rotated gently by the wind direction.
+        const float dir_x[4] = { 0.83f, -0.47f,  0.29f, -0.91f };
+        const float dir_z[4] = { 0.55f,  0.88f, -0.95f, -0.41f };
+        const float oct_f[4] = { 0.93f,  1.61f,  2.73f,  4.19f };
+        const float oct_s[4] = { 1.47f, -1.21f,  2.13f, -2.79f };
+        const float oct_a[4] = {
+            0.036f * amp,
+            0.023f * amp,
+            0.011f * amp * (0.5f + 0.5f * chop),
+            0.0055f * amp * (0.5f + 0.5f * chop)
+        };
 
-        float sx = (d0 * 1.05f + d1 * -0.58f + d2 * 2.70f + d3 * 4.50f) * freq;
-        float sz = (d0 * 0.42f + d1 * 1.48f + d2 * -2.05f + d3 * 5.20f) * freq;
+        float sx = 0.0f;
+        float sz = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            // Rotate base direction by wind angle to keep waves wind-driven without axis alignment.
+            float dx = dir_x[i] * wx - dir_z[i] * wz;
+            float dz = dir_x[i] * wz + dir_z[i] * wx;
+            float k = oct_f[i] * freq;
+            float phase = (x * dx + z * dz) * k + t * oct_s[i];
+            float d = cosf(phase) * oct_a[i] * k;
+            sx += d * dx;
+            sz += d * dz;
+        }
         float sign_y = (base_n.y >= 0.0f) ? 1.0f : -1.0f;
         return normalize3(f3(-sx * sign_y, base_n.y, -sz * sign_y));
     } else {
         // Vertical flowing water side face
-        float p0 = pos.y * 3.2f + (pos.x + pos.z) * 1.4f + t * 2.4f;
-        float p1 = pos.y * 6.5f - (pos.x - pos.z) * 2.3f + t * 3.6f;
+        float p0 = pos.y * 3.17f + (pos.x * 0.83f + pos.z * 0.55f) * 1.41f + t * 2.37f;
+        float p1 = pos.y * 6.43f - (pos.x * 0.47f - pos.z * 0.88f) * 2.29f + t * 3.53f;
         float ripple = (cosf(p0) * 0.04f + cosf(p1) * 0.02f) * amp;
         float3 side_t = normalize3(cross3(f3(0.0f, 1.0f, 0.0f), base_n));
         return normalize3(base_n + f3(0.0f, ripple, 0.0f) + side_t * (ripple * 0.5f));
     }
 }
+
 
 // ---------------------------------------------------------------------------
 // Procedural noise helpers (clouds, rain puddles, ripples, water caustics)
@@ -316,6 +334,16 @@ __device__ __forceinline__ float3 sample_cosine_hemisphere(float3 n, float u1, f
     float3 t, b;
     build_onb(n, t, b);
     return normalize3(t * x + b * y + n * z);
+}
+
+// Soft sun disk cone sampling (~0.8 deg angular radius) for natural penumbras and reflections.
+static constexpr float PT_SUN_HALF_ANGLE_RAD = 0.014f;
+__device__ __forceinline__ float3 sample_sun_cone(float3 sun_dir, uint32_t& rng) {
+    float3 st, sb;
+    build_onb(sun_dir, st, sb);
+    float sr = PT_SUN_HALF_ANGLE_RAD * sqrtf(randf(rng));
+    float sp = 2.0f * PT_PI * randf(rng);
+    return normalize3(sun_dir + st * (sr * cosf(sp)) + sb * (sr * sinf(sp)));
 }
 
 // ---------------------------------------------------------------------------
@@ -723,10 +751,11 @@ extern "C" __global__ void __raygen__pathtrace() {
             }
         }
 
-        // Physical Thin-Lens Depth of Field with polygonal aperture blades.
+        // Physical Thin-Lens Depth of Field with polygonal aperture blades (uniform area sampling).
         if (pt_params.dof_enabled != 0u && pt_params.dof_f_stop > 0.1f && pt_params.dof_focal_distance > 0.1f) {
             float focus_dist = pt_params.dof_focal_distance;
-            float aperture_r = clampf(0.18f / pt_params.dof_f_stop, 0.0f, 0.45f);
+            // focal_length / (2 * f_stop) scaled cleanly for Minecraft block units
+            float aperture_r = clampf(0.35f / fmaxf(pt_params.dof_f_stop, 0.25f), 0.0f, 0.65f);
             uint32_t blades = max(3u, min(pt_params.dof_aperture_blades, 12u));
             float u_r = sqrtf(randf(rng));
             float u_a = randf(rng);
@@ -735,8 +764,10 @@ extern "C" __global__ void __raygen__pathtrace() {
             float frac = u_a * float(blades) - idx_b;
             float a0 = idx_b * sector;
             float a1 = a0 + sector;
-            float lx = lerp3(f3(cosf(a0), sinf(a0), 0.0f), f3(cosf(a1), sinf(a1), 0.0f), frac).x * u_r * aperture_r;
-            float ly = lerp3(f3(cosf(a0), sinf(a0), 0.0f), f3(cosf(a1), sinf(a1), 0.0f), frac).y * u_r * aperture_r;
+            float vx = cosf(a0) * (1.0f - frac) + cosf(a1) * frac;
+            float vy = sinf(a0) * (1.0f - frac) + sinf(a1) * frac;
+            float lx = vx * u_r * aperture_r;
+            float ly = vy * u_r * aperture_r;
             float3 focal_pt = ray_orig + ray_dir * focus_dist;
             float3 cam_r, cam_u;
             build_onb(ray_dir, cam_r, cam_u);
@@ -868,16 +899,18 @@ extern "C" __global__ void __raygen__pathtrace() {
                 float fresnel = clampf(r0 + (1.0f - r0) * powf(1.0f - cosi, 5.0f), 0.04f, 0.88f);
                 float3 glass_tint = lerp3(f3(1.0f, 1.0f, 1.0f), pay.albedo, clampf(pay.alpha * 0.75f, 0.05f, 0.75f));
 
-                // Clamped sun specular glint on glass (avoids white firefly sparkles)
+                // Sun specular glint on glass (soft sun disk cone)
                 float3 sun_dir = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
                 if (sun_dir.y > -0.04f && dot3(n, sun_dir) > 0.0f) {
-                    float3 hvec = normalize3(sun_dir - ray_dir);
+                    float3 s_jitter = sample_sun_cone(sun_dir, rng);
+                    float3 hvec = normalize3(s_jitter - ray_dir);
                     float spec = powf(fmaxf(dot3(n, hvec), 0.0f), 128.0f);
                     if (spec > 1e-4f) {
-                        float3 sun_tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), sun_dir, 400.0f);
+                        float3 sun_tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, 400.0f);
                         float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
                         float3 glint = sun_col * sun_tr * (spec * pt_params.sun_intensity * 1.1f);
-                        sample_rad = sample_rad + throughput * clamp3(glint, 0.0f, 4.0f);
+                        float glint_max = (pt_params.dof_enabled != 0u) ? 16.0f : 4.0f;
+                        sample_rad = sample_rad + throughput * clamp3(glint, 0.0f, glint_max);
                     }
                 }
 
@@ -925,13 +958,14 @@ extern "C" __global__ void __raygen__pathtrace() {
 
                 float3 surface_tint = lerp3(f3(0.82f, 0.94f, 0.98f), pay.albedo, 0.15f);
 
-                // Direct sun glint on water
+                // Direct sun glint on water (sampled across soft sun disk cone)
                 float3 sun_dir = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
                 if (entering && sun_dir.y > -0.04f && dot3(n, sun_dir) > 0.0f) {
-                    float3 hvec = normalize3(sun_dir - ray_dir);
+                    float3 s_jitter = sample_sun_cone(sun_dir, rng);
+                    float3 hvec = normalize3(s_jitter - ray_dir);
                     float spec = powf(fmaxf(dot3(n, hvec), 0.0f), 96.0f);
                     if (spec > 1e-4f) {
-                        float3 sun_tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), sun_dir, 400.0f);
+                        float3 sun_tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, 400.0f);
                         float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
                         sample_rad = sample_rad + throughput * sun_col * sun_tr * (spec * pt_params.sun_intensity * 1.6f);
                     }
@@ -978,14 +1012,10 @@ extern "C" __global__ void __raygen__pathtrace() {
                 sample_rad = sample_rad + throughput * albedo * (1.0f - metallic) * bl_col * 1.45f;
             }
 
-            // Direct Sun Next Event Estimation (soft jittered disk) with GGX BRDF, cloud shadow & caustics
+            // Direct Sun Next Event Estimation (soft ~0.8 deg disk cone) with GGX BRDF, cloud shadow & caustics
             float3 sun_dir = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
             if (sun_dir.y > -0.06f) {
-                float3 st, sb;
-                build_onb(sun_dir, st, sb);
-                float sr = 0.018f * sqrtf(randf(rng));
-                float sp = 2.0f * PT_PI * randf(rng);
-                float3 s_jitter = normalize3(sun_dir + st * (sr * cosf(sp)) + sb * (sr * sinf(sp)));
+                float3 s_jitter = sample_sun_cone(sun_dir, rng);
                 float ndl = dot3(n, s_jitter);
                 if (ndl > 0.0f) {
                     float3 tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, 450.0f);
@@ -1105,10 +1135,11 @@ extern "C" __global__ void __raygen__pathtrace() {
             ++bounce;
         }
 
-        // Volumetric height-fog single scattering & god rays (stratified jittered shadow marching)
+        // Volumetric height-fog single scattering & god rays (quadratic physical curve so 0.01 is faint haze, 0.25 mist, 1.0 dense)
         uint32_t fog_steps = min(pt_params.volumetric_fog_steps, 16u);
-        float base_fog = pt_params.fog_density * (1.0f + clampf(pt_params.weather_intensity, 0.0f, 1.5f) * 1.4f);
-        if (fog_steps > 0u && base_fog > 1e-5f && primary_hit_t > 0.2f) {
+        float fd = clampf(pt_params.fog_density, 0.0f, 2.0f);
+        float base_fog = fd * fd * 0.004f * (1.0f + clampf(pt_params.weather_intensity, 0.0f, 1.5f) * 1.4f);
+        if (fog_steps > 0u && base_fog > 1e-6f && primary_hit_t > 0.2f) {
             float3 sun_dir = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
             if (sun_dir.y > -0.05f) {
                 float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
@@ -1124,7 +1155,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                     float3 p_s = primary_orig + primary_dir * t_s;
                     float height_atten = expf(-fmaxf(p_s.y - 62.0f, 0.0f) * 0.032f);
                     float sigma = base_fog * height_atten;
-                    if (sigma > 1e-5f) {
+                    if (sigma > 1e-6f) {
                         float3 tr_sun = trace_shadow_transmittance(p_s, sun_dir, 300.0f);
                         float tr_cloud = eval_cloud_transmittance(p_s, sun_dir);
                         scatter = scatter + sun_col * tr_sun * (trans * sigma * dt * phase * tr_cloud * pt_params.sun_intensity * rain_att * sun_mix);
@@ -1135,8 +1166,9 @@ extern "C" __global__ void __raygen__pathtrace() {
             }
         }
 
-        // Firefly suppression clamp per sample
-        accum_radiance = accum_radiance + clamp3(sample_rad, 0.0f, 24.0f);
+        // Preserve HDR highlights for crisp polygonal DoF bokeh while still clamping extreme fireflies.
+        float sample_clamp = (pt_params.dof_enabled != 0u) ? 96.0f : 24.0f;
+        accum_radiance = accum_radiance + clamp3(sample_rad, 0.0f, sample_clamp);
     }
 
     float3 final_rad = accum_radiance / float(spp);

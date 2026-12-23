@@ -1794,14 +1794,29 @@ impl eframe::App for StageApp {
             }
         }
 
-        if !exporting
+        let bg_active = self.mub_scan_rx.is_some()
+            || self.pack_reload_rx.is_some()
+            || self
+                .session
+                .as_ref()
+                .is_some_and(SessionEngine::is_probing_encoders);
+        let pt_converging = !exporting
+            && self.project.look.renderer == stage_types::RenderMode::PathTracing
+            && self.session.as_ref().is_some_and(|session| {
+                session
+                    .renderer
+                    .lock()
+                    .pt_progress()
+                    .is_some_and(|(cur, total)| cur < total)
+            });
+        let streaming_or_rt_pending = !exporting
             && self.session.as_ref().is_some_and(|session| {
                 session.is_streaming()
                     || self.project.look.renderer == stage_types::RenderMode::RayTracing
                         && session.renderer.lock().ray_build_pending()
-            })
-        {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            });
+        if bg_active || pt_converging || streaming_or_rt_pending {
+            ctx.request_repaint();
         }
 
         if self

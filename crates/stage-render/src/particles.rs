@@ -9,6 +9,18 @@ use crate::entities::{ENTITY_UNTEXTURED_LAYER, EntityVertex};
 /// Maximum particle count permitted regardless of user settings.
 pub const MAX_PARTICLE_CAP: u32 = 120_000;
 
+/// Nearby world-space anchor hints sampled from loaded chunks around the camera so
+/// leaves only fall from trees, embers only rise from torches/lava, and fireflies
+/// only hover over land/foliage instead of open ocean.
+#[derive(Debug, Clone, Default)]
+pub struct ParticleContext {
+    pub leaf_anchors: Vec<[f32; 3]>,
+    pub emissive_anchors: Vec<[f32; 3]>,
+    pub land_anchors: Vec<[f32; 3]>,
+    pub has_land: bool,
+    pub has_water: bool,
+}
+
 /// Generated world-space particle billboard mesh ready for raster or path-traced upload.
 #[derive(Debug, Clone, Default)]
 pub struct ParticleMesh {
@@ -109,6 +121,35 @@ pub fn build_particle_mesh(
     wind: &WindSettings,
     settings: &ParticleSettings,
 ) -> ParticleMesh {
+    build_particle_mesh_with_context(
+        camera_pos,
+        camera_right,
+        camera_up,
+        time_secs,
+        weather,
+        wind,
+        settings,
+        None,
+    )
+}
+
+/// Builds a deterministic, context-aware world-space particle mesh.
+/// When `context` is provided:
+/// - **Leaves** spawn only around nearby leaf block anchors (0 if no trees nearby).
+/// - **Embers** spawn only around nearby emissive block anchors (0 if no torches/lava nearby).
+/// - **Fireflies** spawn only over land/foliage (0 over open ocean).
+/// - Rain, snow, splashes, and dust remain weather-aware.
+#[allow(clippy::too_many_arguments)]
+pub fn build_particle_mesh_with_context(
+    camera_pos: [f32; 3],
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    time_secs: f32,
+    weather: &WeatherSettings,
+    wind: &WindSettings,
+    settings: &ParticleSettings,
+    context: Option<&ParticleContext>,
+) -> ParticleMesh {
     let mut mesh = ParticleMesh::default();
     let density = settings.density.clamp(0.0, 5.0);
     let cap = settings.max_particles.min(MAX_PARTICLE_CAP) as usize;
@@ -139,6 +180,10 @@ pub fn build_particle_mesh(
 
     let storm_boost = if is_storm { 1.45 } else { 1.0 };
 
+    let allow_embers = context.is_none_or(|c| !c.emissive_anchors.is_empty());
+    let allow_fireflies = context.is_none_or(|c| c.has_land || !c.leaf_anchors.is_empty());
+    let allow_leaves = context.is_none_or(|c| !c.leaf_anchors.is_empty());
+
     // Base per-type counts at density = 1.0 (before cap scaling).
     let mut desired = [
         // 0: rain streaks
@@ -153,14 +198,26 @@ pub fn build_particle_mesh(
         } else {
             0
         },
-        // 2: torch/lava embers & sparks
-        (260.0 * settings.embers.max(0.0) * density).round() as usize,
-        // 3: fireflies
-        (160.0 * settings.fireflies.max(0.0) * density).round() as usize,
+        // 2: torch/lava embers & sparks (only when emissive blocks exist nearby)
+        if allow_embers {
+            (260.0 * settings.embers.max(0.0) * density).round() as usize
+        } else {
+            0
+        },
+        // 3: fireflies (only over land/foliage, never open ocean)
+        if allow_fireflies {
+            (160.0 * settings.fireflies.max(0.0) * density).round() as usize
+        } else {
+            0
+        },
         // 4: ambient dust / spores
         (520.0 * settings.dust.max(0.0) * density).round() as usize,
-        // 5: falling leaves
-        (220.0 * settings.leaves.max(0.0) * density).round() as usize,
+        // 5: falling leaves (only when leaf blocks exist nearby)
+        if allow_leaves {
+            (220.0 * settings.leaves.max(0.0) * density).round() as usize
+        } else {
+            0
+        },
         // 6: rain splashes
         if is_rain {
             (1100.0 * settings.splashes.max(0.0) * weather_i * storm_boost * density).round()
@@ -269,7 +326,7 @@ pub fn build_particle_mesh(
         );
     }
 
-    // 2: Torch / lava embers & sparks (rising warm glowing flecks)
+    // 2: Torch / lava embers & sparks (rising warm glowing flecks anchored to nearby emissive blocks)
     for i in 0..desired[2] {
         if mesh.particle_count >= cap {
             break;
@@ -279,14 +336,28 @@ pub fn build_particle_mesh(
         let w = wind_vector(wind, t, phase);
         let rise = 1.8 + rand01(seed, 4) * 2.4;
         let flutter = (t * 3.4 + phase * 12.566).sin() * 0.45;
-        let bx = (rand01(seed, 1) - 0.5) * 44.0 + w.x * 2.2 * t + flutter;
-        let bz = (rand01(seed, 2) - 0.5) * 44.0 + w.z * 2.2 * t - flutter * 0.7;
-        let by = rand01(seed, 3) * 22.0 + rise * t;
-        let pos = Vec3::new(
-            wrap_centered(bx, cam.x, 44.0),
-            wrap_centered(by, cam.y + 1.0, 22.0),
-            wrap_centered(bz, cam.z, 44.0),
-        );
+        let pos = if let Some(ctx) = context
+            && !ctx.emissive_anchors.is_empty()
+        {
+            let anchor_idx = (splitmix64(seed ^ 0xA11CE) as usize) % ctx.emissive_anchors.len();
+            let a = ctx.emissive_anchors[anchor_idx];
+            let life = (t * (0.45 + rand01(seed, 8) * 0.35) + phase).fract();
+            let height = life * (2.6 + rise * 0.9);
+            Vec3::new(
+                a[0] + (rand01(seed, 1) - 0.5) * 1.1 + w.x * 0.85 * life + flutter * 0.6,
+                a[1] + 0.15 + height,
+                a[2] + (rand01(seed, 2) - 0.5) * 1.1 + w.z * 0.85 * life - flutter * 0.45,
+            )
+        } else {
+            let bx = (rand01(seed, 1) - 0.5) * 44.0 + w.x * 2.2 * t + flutter;
+            let bz = (rand01(seed, 2) - 0.5) * 44.0 + w.z * 2.2 * t - flutter * 0.7;
+            let by = rand01(seed, 3) * 22.0 + rise * t;
+            Vec3::new(
+                wrap_centered(bx, cam.x, 44.0),
+                wrap_centered(by, cam.y + 1.0, 22.0),
+                wrap_centered(bz, cam.z, 44.0),
+            )
+        };
         let size = 0.032 + rand01(seed, 6) * 0.038;
         let heat = rand01(seed, 7);
         let hdr = 2.6 + heat * 2.2;
@@ -301,7 +372,7 @@ pub fn build_particle_mesh(
         );
     }
 
-    // 3: Fireflies (slowly bobbing warm-green/amber glowing orbs)
+    // 3: Fireflies (slowly bobbing warm-green/amber glowing orbs over land/foliage)
     for i in 0..desired[3] {
         if mesh.particle_count >= cap {
             break;
@@ -309,14 +380,40 @@ pub fn build_particle_mesh(
         let seed = splitmix64(0x0400_0000_0000_0004 ^ (i as u64));
         let phase = rand01(seed, 5) * 6.283_185;
         let orbit_r = 0.6 + rand01(seed, 4) * 1.8;
-        let bx = (rand01(seed, 1) - 0.5) * 48.0 + (t * 0.55 + phase).cos() * orbit_r;
-        let bz = (rand01(seed, 2) - 0.5) * 48.0 + (t * 0.43 + phase * 1.3).sin() * orbit_r;
-        let by = (rand01(seed, 3) - 0.35) * 16.0 + (t * 1.1 + phase).sin() * 0.65;
-        let pos = Vec3::new(
-            wrap_centered(bx, cam.x, 48.0),
-            wrap_centered(by, cam.y - 1.5, 16.0),
-            wrap_centered(bz, cam.z, 48.0),
-        );
+        let pos = if let Some(ctx) = context {
+            let pool = if !ctx.land_anchors.is_empty() {
+                &ctx.land_anchors
+            } else {
+                &ctx.leaf_anchors
+            };
+            if !pool.is_empty() {
+                let anchor_idx = (splitmix64(seed ^ 0xF1F1_E5) as usize) % pool.len();
+                let a = pool[anchor_idx];
+                Vec3::new(
+                    a[0] + (rand01(seed, 1) - 0.5) * 4.5 + (t * 0.55 + phase).cos() * orbit_r,
+                    a[1] + 0.6 + rand01(seed, 3) * 3.8 + (t * 1.1 + phase).sin() * 0.55,
+                    a[2] + (rand01(seed, 2) - 0.5) * 4.5 + (t * 0.43 + phase * 1.3).sin() * orbit_r,
+                )
+            } else {
+                let bx = (rand01(seed, 1) - 0.5) * 48.0 + (t * 0.55 + phase).cos() * orbit_r;
+                let bz = (rand01(seed, 2) - 0.5) * 48.0 + (t * 0.43 + phase * 1.3).sin() * orbit_r;
+                let by = (rand01(seed, 3) - 0.35) * 16.0 + (t * 1.1 + phase).sin() * 0.65;
+                Vec3::new(
+                    wrap_centered(bx, cam.x, 48.0),
+                    wrap_centered(by, cam.y - 1.5, 16.0),
+                    wrap_centered(bz, cam.z, 48.0),
+                )
+            }
+        } else {
+            let bx = (rand01(seed, 1) - 0.5) * 48.0 + (t * 0.55 + phase).cos() * orbit_r;
+            let bz = (rand01(seed, 2) - 0.5) * 48.0 + (t * 0.43 + phase * 1.3).sin() * orbit_r;
+            let by = (rand01(seed, 3) - 0.35) * 16.0 + (t * 1.1 + phase).sin() * 0.65;
+            Vec3::new(
+                wrap_centered(bx, cam.x, 48.0),
+                wrap_centered(by, cam.y - 1.5, 16.0),
+                wrap_centered(bz, cam.z, 48.0),
+            )
+        };
         let pulse = 0.35 + 0.65 * (0.5 + 0.5 * (t * (1.8 + rand01(seed, 6)) + phase).sin());
         let size = 0.055 + rand01(seed, 7) * 0.04;
         let tint = rand01(seed, 8);
@@ -360,7 +457,7 @@ pub fn build_particle_mesh(
         );
     }
 
-    // 5: Falling leaves (tumbling wind-blown quads)
+    // 5: Falling leaves (tumbling wind-blown quads anchored to nearby leaf blocks)
     for i in 0..desired[5] {
         if mesh.particle_count >= cap {
             break;
@@ -371,14 +468,27 @@ pub fn build_particle_mesh(
         let fall = 0.9 + rand01(seed, 4) * 1.1;
         let spin = t * (1.8 + rand01(seed, 7) * 2.2) + phase;
         let sway = spin.sin() * 1.35;
-        let bx = (rand01(seed, 1) - 0.5) * 48.0 + w.x * 4.2 * t + sway;
-        let bz = (rand01(seed, 2) - 0.5) * 48.0 + w.z * 4.2 * t + sway * 0.5;
-        let by = rand01(seed, 3) * 24.0 - fall * t;
-        let pos = Vec3::new(
-            wrap_centered(bx, cam.x, 48.0),
-            wrap_centered(by, cam.y + 2.0, 24.0),
-            wrap_centered(bz, cam.z, 48.0),
-        );
+        let pos = if let Some(ctx) = context
+            && !ctx.leaf_anchors.is_empty()
+        {
+            let anchor_idx = (splitmix64(seed ^ 0x1EAF) as usize) % ctx.leaf_anchors.len();
+            let a = ctx.leaf_anchors[anchor_idx];
+            let life = (t * (0.14 + rand01(seed, 8) * 0.12) + rand01(seed, 3)).fract();
+            Vec3::new(
+                a[0] + (rand01(seed, 1) - 0.5) * 2.8 + w.x * 3.2 * life + sway * 0.65,
+                a[1] + 0.2 - life * (4.5 + fall * 3.5),
+                a[2] + (rand01(seed, 2) - 0.5) * 2.8 + w.z * 3.2 * life + sway * 0.35,
+            )
+        } else {
+            let bx = (rand01(seed, 1) - 0.5) * 48.0 + w.x * 4.2 * t + sway;
+            let bz = (rand01(seed, 2) - 0.5) * 48.0 + w.z * 4.2 * t + sway * 0.5;
+            let by = rand01(seed, 3) * 24.0 - fall * t;
+            Vec3::new(
+                wrap_centered(bx, cam.x, 48.0),
+                wrap_centered(by, cam.y + 2.0, 24.0),
+                wrap_centered(bz, cam.z, 48.0),
+            )
+        };
         let s = spin.sin();
         let c = spin.cos();
         let leaf_u = (right * c + up * s) * 0.14;
@@ -620,5 +730,55 @@ mod tests {
                 .iter()
                 .all(|v| v.pos.iter().all(|c| c.is_finite()))
         );
+    }
+
+    #[test]
+    fn context_aware_particles_respect_empty_ocean_vs_forest_and_torches() {
+        let weather = test_weather(WeatherKind::Clear, 0.0);
+        let wind = WindSettings::default();
+        let settings = ParticleSettings {
+            enabled: true,
+            dust: 0.0,
+            ..Default::default()
+        };
+
+        // Open ocean: no leaves, no emissive blocks, no land -> 0 particles!
+        let ocean = ParticleContext {
+            has_water: true,
+            ..Default::default()
+        };
+        let ocean_mesh = build_particle_mesh_with_context(
+            [0.0, 64.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            2.0,
+            &weather,
+            &wind,
+            &settings,
+            Some(&ocean),
+        );
+        assert_eq!(ocean_mesh.particle_count, 0);
+
+        // Forest with torches: emits leaves, embers, and fireflies near anchors!
+        let forest = ParticleContext {
+            leaf_anchors: vec![[5.0, 74.0, 5.0]],
+            emissive_anchors: vec![[-3.0, 66.0, 2.0]],
+            land_anchors: vec![[0.0, 64.0, 0.0]],
+            has_land: true,
+            has_water: false,
+        };
+        let forest_mesh = build_particle_mesh_with_context(
+            [0.0, 68.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            2.0,
+            &weather,
+            &wind,
+            &settings,
+            Some(&forest),
+        );
+        assert!(forest_mesh.particle_count > 0);
+        assert!(forest_mesh.emissive_flags.iter().any(|&f| f == 1));
+        assert!(forest_mesh.emissive_flags.iter().any(|&f| f == 0));
     }
 }
