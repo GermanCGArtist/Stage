@@ -7,19 +7,20 @@ use stage_assets::{
     load_player_skins_from_packs,
 };
 use stage_render::{
-    HeadlessGpuContext, RenderFrameParams, StageRenderer, build_demo_citadel_chunks,
+    EntityRenderInstance, HeadlessGpuContext, RenderFrameParams, ShutterMoment, StageRenderer,
+    build_demo_citadel_chunks,
 };
 use stage_replay::{EntitySnapshot, VirtualTimelinePlayer};
 use stage_types::{
     CameraPose, CameraTrack, ClipSourceKind, EvaluatedCamera, ExportSettings, LensEffects,
     LookPresetKind, LookSettings, RenderMode, SceneVisibility, SkyPreset, StageProject,
-    TonemapperKind, VisualStyle, evaluate_camera_shot, output_time_to_replay_tick,
+    TonemapperKind, VisualStyle, output_time_to_replay_tick,
 };
 use stage_world::{SavedWorld, WorldMeshManager};
 
 use crate::replay_feed::ReplayFeed;
 use crate::session::{
-    atlas_to_upload, convert_chunk_upload, convert_entities, demo_entities,
+    LIMB_SPEED, atlas_to_upload, convert_chunk_upload, convert_entities, demo_entities,
     enabled_extra_pack_paths, mc_ticks_to_hours, skin_bank_to_uploads,
 };
 
@@ -192,7 +193,7 @@ impl FrameAdjustments {
     ) -> Option<(&'a CameraTrack, EvaluatedCamera)> {
         let chosen = self.camera.and_then(|index| {
             let track = project.camera_tracks.get(index)?;
-            Some((track, evaluate_camera_shot(track, time)?))
+            Some((track, project.camera_shot(track, time)?))
         });
         chosen.or_else(|| project.active_camera_at(time))
     }
@@ -225,15 +226,15 @@ impl FrameAdjustments {
         (camera, track)
     }
 
-    /// Camera poses spread evenly over the open shutter, or nothing when the camera is still.
+    /// Camera poses spread evenly over the open shutter, and whether the camera moves.
     fn shutter_path(
         &self,
         project: &StageProject,
         time: f64,
         sampling: &FrameSampling,
-    ) -> Vec<(CameraPose, f32)> {
+    ) -> (Vec<ShutterMoment>, bool) {
         if sampling.shutter_secs <= 0.0 {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let (centre, track) = self.camera_at(project, time);
         let count = sampling.samples.max(FrameSampling::MIN_BLUR_SAMPLES);
@@ -254,17 +255,21 @@ impl FrameAdjustments {
                 let (pose, moment_track) = moved.camera_at(project, moment);
                 // A shutter that spans a cut must not blend two cameras.
                 let pose = if moment_track == track { pose } else { centre };
-                (pose, moment as f32)
+                ShutterMoment {
+                    camera: pose,
+                    time_secs: moment as f32,
+                    entities: None,
+                }
             })
             .collect();
-        let moving = path.iter().any(|(pose, _)| {
+        let moving = path.iter().any(|ShutterMoment { camera: pose, .. }| {
             pose.position.distance(centre.position) > 1e-4
                 || (pose.yaw_deg - centre.yaw_deg).abs() > 1e-3
                 || (pose.pitch_deg - centre.pitch_deg).abs() > 1e-3
                 || (pose.roll_deg - centre.roll_deg).abs() > 1e-3
                 || (pose.fov_deg - centre.fov_deg).abs() > 1e-3
         });
-        if moving { path } else { Vec::new() }
+        (path, moving)
     }
 
     fn apply_to_look(&self, look: &mut LookSettings) {
@@ -355,7 +360,30 @@ struct ReplayScene {
     feed: Option<ReplayFeed>,
     entities: Vec<EntitySnapshot>,
     last_tick: Option<u64>,
+    /// Everybody at the tick when the shutter opened, and the ticks of its opening and middle.
+    opening: Option<(u64, u64, Vec<EntitySnapshot>)>,
     sky: Option<(f32, f32)>,
+}
+
+impl ReplayScene {
+    fn advance(&mut self, tick: u64) -> Result<()> {
+        if self.last_tick == Some(tick) {
+            return Ok(());
+        }
+        let Some(feed) = &mut self.feed else {
+            return Ok(());
+        };
+        for step in feed.read(tick)? {
+            self.world.apply_prepared_delta(&step.delta, step.chunks);
+            self.sky = Some((
+                mc_ticks_to_hours(step.delta.time_of_day_ticks),
+                step.delta.rain_level,
+            ));
+            self.entities = step.delta.entities;
+        }
+        self.last_tick = Some(tick);
+        Ok(())
+    }
 }
 
 pub struct OffscreenScene {
@@ -457,6 +485,7 @@ impl OffscreenScene {
                 feed: player.map(ReplayFeed::new),
                 entities: Vec::new(),
                 last_tick: None,
+                opening: None,
                 sky: None,
             })
         };
@@ -506,23 +535,31 @@ impl OffscreenScene {
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<RenderFrameParams>> {
         let (camera, _) = adjustments.camera_at(project, time);
+        let visibility = adjustments.visibility(project.visibility);
+        let opens = time - sampling.shutter_secs * 0.5;
+        let mut opening_entities = None;
         let (entities, sky) = if let Some(replay) = &mut self.replay {
             let mut sub_alpha = 1.0;
-            if let Some(feed) = &mut replay.feed {
-                let total_ticks = feed.total_ticks();
-                let exact_tick = output_time_to_replay_tick(time, &project.timeline, total_ticks);
-                let tick = exact_tick.floor().max(0.0) as u64;
-                sub_alpha = (exact_tick - tick as f64).clamp(0.0, 1.0) as f32;
-                if replay.last_tick != Some(tick) {
-                    let steps = feed.read(tick)?;
-                    for step in steps {
-                        replay.world.apply_prepared_delta(&step.delta, step.chunks);
-                        replay.sky = Some((
-                            mc_ticks_to_hours(step.delta.time_of_day_ticks),
-                            step.delta.rain_level,
-                        ));
-                        replay.entities = step.delta.entities;
-                    }
+            if let Some(total_ticks) = replay.feed.as_ref().map(ReplayFeed::total_ticks) {
+                let tick_at = |time: f64| {
+                    let exact = output_time_to_replay_tick(time, &project.timeline, total_ticks);
+                    let tick = exact.floor().max(0.0) as u64;
+                    (tick, (exact - tick as f64).clamp(0.0, 1.0) as f32)
+                };
+                let (tick, alpha) = tick_at(time);
+                sub_alpha = alpha;
+                let (first, first_alpha) = tick_at(opens);
+                // Entity numbers mean somebody else in the next recording.
+                let clip = |tick: u64| Some(project.locate_clip_at_tick(tick as f64)?.0);
+                let blurred = sampling.shutter_secs > 0.0 && clip(first) == clip(tick);
+                let known = |opening: &(u64, u64, Vec<_>)| opening.0 == first && opening.1 == tick;
+                if blurred && first != tick && !replay.opening.as_ref().is_some_and(known) {
+                    replay.advance(first)?;
+                    replay.opening = Some((first, tick, replay.entities.clone()));
+                }
+                let before = replay.last_tick;
+                replay.advance(tick)?;
+                if before != Some(tick) {
                     for entity in &replay.entities {
                         if entity.is_player || entity.is_local_player {
                             let name = entity.username.as_deref().or(entity.name.as_deref());
@@ -541,13 +578,20 @@ impl OffscreenScene {
                             &skin_bank_to_uploads(&self.skins),
                         );
                     }
-                    replay.last_tick = Some(tick);
                 }
-                feed.look_ahead(time, tick, |time| {
-                    output_time_to_replay_tick(time, &project.timeline, total_ticks)
-                        .floor()
-                        .max(0.0) as u64
-                });
+                if blurred {
+                    let snapshots = match &replay.opening {
+                        Some((.., snapshots)) if first != tick => snapshots,
+                        _ => &replay.entities,
+                    };
+                    let there = convert_entities(snapshots, opens as f32, first_alpha, visibility);
+                    opening_entities = Some((there, tick - first));
+                }
+                if let Some(feed) = &mut replay.feed {
+                    // The next frame begins when its shutter opens.
+                    let lead = sampling.shutter_secs * 0.5;
+                    feed.look_ahead(time, tick, |time| tick_at(time - lead).0);
+                }
             }
             replay
                 .world
@@ -568,12 +612,7 @@ impl OffscreenScene {
                 );
             }
             (
-                convert_entities(
-                    &replay.entities,
-                    time as f32,
-                    sub_alpha,
-                    adjustments.visibility(project.visibility),
-                ),
+                convert_entities(&replay.entities, time as f32, sub_alpha, visibility),
                 replay.sky,
             )
         } else {
@@ -588,7 +627,13 @@ impl OffscreenScene {
                 .as_ref(),
         );
         adjustments.apply_to_look(&mut look);
-        let shutter = adjustments.shutter_path(project, time, &sampling);
+        let (mut shutter, mut moving) = adjustments.shutter_path(project, time, &sampling);
+        if let Some((there, ticks)) = &opening_entities {
+            moving |= spread_entities(&mut shutter, &entities, there, *ticks, time as f32);
+        }
+        if !moving {
+            shutter.clear();
+        }
         Ok(Some(RenderFrameParams {
             camera,
             orthographic_height: None,
@@ -603,8 +648,59 @@ impl OffscreenScene {
             far_plane: (project.world.render_distance_chunks as f32 * 16.0 + 256.0).max(1024.0),
             samples: sampling.samples.max(shutter.len() as u32),
             shutter,
+            passes: false,
         }))
     }
+}
+
+/// Lets everybody move on a straight line while the shutter is open. `here` is the middle of it,
+/// `there` is its beginning, `ticks` earlier. Returns whether anybody moves.
+fn spread_entities(
+    shutter: &mut [ShutterMoment],
+    here: &[EntityRenderInstance],
+    there: &[EntityRenderInstance],
+    ticks: u64,
+    time: f32,
+) -> bool {
+    /// Nobody goes faster than this many blocks in a tick, so it was a teleport.
+    const FASTEST: f32 = 5.0;
+    let earlier: std::collections::HashMap<i32, &EntityRenderInstance> =
+        there.iter().map(|entity| (entity.id, entity)).collect();
+    let turn = |from: f32, to: f32| {
+        let full = std::f32::consts::TAU;
+        (to - from + full * 0.5).rem_euclid(full) - full * 0.5
+    };
+    let ways: Vec<Option<(Vec3, f32, f32)>> = here
+        .iter()
+        .map(|entity| {
+            let from = earlier.get(&entity.id)?;
+            let way = Vec3::from(entity.position) - Vec3::from(from.position);
+            let yaw = turn(from.yaw_rad, entity.yaw_rad);
+            let body = turn(from.body_yaw_rad, entity.body_yaw_rad);
+            let still = way.length() < 1e-3 && yaw.abs() < 1e-2 && body.abs() < 1e-2;
+            let jumped = way.length() > FASTEST * (ticks + 1) as f32;
+            (!still && !jumped).then_some((way, yaw, body))
+        })
+        .collect();
+    if ways.iter().all(Option::is_none) {
+        return false;
+    }
+    let count = shutter.len() as f32;
+    for (index, moment) in shutter.iter_mut().enumerate() {
+        // -1 when the shutter opens, 0 in the middle, 1 when it closes.
+        let part = (index as f32 + 0.5) / count * 2.0 - 1.0;
+        let mut entities = here.to_vec();
+        for (entity, way) in entities.iter_mut().zip(&ways) {
+            if let Some((way, yaw, body)) = way {
+                entity.position = (Vec3::from(entity.position) + *way * part).into();
+                entity.yaw_rad += yaw * part;
+                entity.body_yaw_rad += body * part;
+                entity.limb_swing += (moment.time_secs - time) * LIMB_SPEED;
+            }
+        }
+        moment.entities = Some(entities);
+    }
+    true
 }
 
 /// Reading one recording can take a second, so long projects are sampled.
@@ -714,21 +810,54 @@ mod tests {
         let adjustments = FrameAdjustments::default();
         let cut = project.camera_cuts[1].start_secs;
         let (centre, track) = adjustments.camera_at(&project, cut + 0.1);
-        let path = adjustments.shutter_path(&project, cut + 0.1, &blurred(16));
+        let (path, moving) = adjustments.shutter_path(&project, cut + 0.1, &blurred(16));
+        assert!(moving);
         assert_eq!(path.len(), 16);
-        for (pose, moment) in &path {
-            let (expected, other) = adjustments.camera_at(&project, f64::from(*moment));
+        for moment in &path {
+            let time = f64::from(moment.time_secs);
+            let (expected, other) = adjustments.camera_at(&project, time);
             let expected = if other == track { expected } else { centre };
-            assert!(pose.position.distance(expected.position) < 0.01);
+            assert!(moment.camera.position.distance(expected.position) < 0.01);
         }
-        assert!(path.iter().any(|(_, moment)| f64::from(*moment) < cut));
+        assert!(path.iter().any(|moment| f64::from(moment.time_secs) < cut));
 
         // No shutter, no blur.
-        assert!(
-            adjustments
-                .shutter_path(&project, 5.0, &FrameSampling::default())
-                .is_empty()
-        );
+        let (path, _) = adjustments.shutter_path(&project, 5.0, &FrameSampling::default());
+        assert!(path.is_empty());
+    }
+
+    #[test]
+    fn players_smear_along_their_way_but_not_when_they_teleport() {
+        let at = |id, x: f32, yaw_deg: f32| EntityRenderInstance {
+            id,
+            position: [x, 64.0, 0.0],
+            yaw_rad: yaw_deg.to_radians(),
+            ..Default::default()
+        };
+        let camera = FrameAdjustments::default()
+            .camera_at(&StageProject::demo_citadel(), 0.0)
+            .0;
+        let open = |_| ShutterMoment {
+            camera,
+            time_secs: 1.0,
+            entities: None,
+        };
+        let mut shutter: Vec<_> = (0..4).map(open).collect();
+        // One walks and turns across north, one teleports, one has just appeared.
+        let there = [at(1, 10.0, 170.0), at(2, 0.0, 0.0)];
+        let here = [at(1, 12.0, -170.0), at(2, 900.0, 0.0), at(3, 5.0, 0.0)];
+        assert!(spread_entities(&mut shutter, &here, &there, 4, 1.0));
+        let seen = |id: usize| -> Vec<f32> {
+            let entities = shutter.iter().map(|moment| moment.entities.as_ref());
+            entities.map(|all| all.unwrap()[id].position[0]).collect()
+        };
+        assert_eq!(seen(0), [10.5, 11.5, 12.5, 13.5]);
+        assert_eq!(seen(1), [900.0; 4]);
+        assert_eq!(seen(2), [5.0; 4]);
+        let last = shutter[3].entities.as_ref().unwrap()[0].yaw_rad;
+        assert!((last.to_degrees() - -155.0).abs() < 0.01, "{last}");
+
+        assert!(!spread_entities(&mut shutter, &here, &here, 0, 1.0));
     }
 
     #[test]
@@ -736,16 +865,14 @@ mod tests {
         let mut project = StageProject::demo_citadel();
         project.camera_tracks.clear();
         let adjustments = FrameAdjustments::default();
-        assert!(
-            adjustments
-                .shutter_path(&project, 5.0, &blurred(4))
-                .is_empty()
-        );
+        let (_, moving) = adjustments.shutter_path(&project, 5.0, &blurred(4));
+        assert!(!moving);
         let mut sampling = blurred(4);
         sampling.drift[0] = 8.0;
-        let path = adjustments.shutter_path(&project, 5.0, &sampling);
+        let (path, moving) = adjustments.shutter_path(&project, 5.0, &sampling);
+        assert!(moving);
         assert_eq!(path.len(), FrameSampling::MIN_BLUR_SAMPLES as usize);
-        let travel = path[7].0.position.x - path[0].0.position.x;
+        let travel = path[7].camera.position.x - path[0].camera.position.x;
         assert!((travel - 7.0).abs() < 0.01, "travelled {travel}");
     }
 

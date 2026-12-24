@@ -18,8 +18,8 @@ use tracing::warn;
 
 use crate::archive::{FlashbackArchive, ParsedSegment, RawAction};
 use crate::protocol::{
-    BinReader, DecodedFlashbackAction, DecodedPlayPacket, ProtocolTable,
-    decode_cached_chunk_packet, decode_flashback_action, peek_chunk_coords,
+    DecodedFlashbackAction, DecodedPlayPacket, ProtocolTable, decode_cached_chunk_packet,
+    decode_flashback_action, peek_chunk_coords,
 };
 use crate::types::{
     BlockUpdate, DecodedChunk, EntityEvent, EntityKind, EntitySnapshot, LocalPlayerPov,
@@ -528,8 +528,8 @@ impl VirtualTimelinePlayer {
     /// Seek or step the virtual timeline to `target_global_tick`, emitting a [`ReplayFrameDelta`].
     ///
     /// - Stepping forward coalesces chunk loads per `(cx, cz)`, skips already-loaded unmodified
-    ///   `cache_idx`s, decodes genuinely new/changed chunks in parallel via Rayon, and skips
-    ///   transient intermediate entity moves when stepping `> 4` ticks.
+    ///   `cache_idx`s, decodes genuinely new/changed chunks in parallel via Rayon, and records
+    ///   no undo steps for intermediate ticks when stepping `> 4` ticks.
     /// - Stepping backward within the active segment's undo window unwinds [`TickUndoLog`]
     ///   in < 5 ms with `full_reset = false`.
     /// - Jumping across segments within the same clip deduplicates unchanged `cache_idx`s
@@ -620,16 +620,8 @@ impl VirtualTimelinePlayer {
             self.active_segment = Some(Arc::clone(&seg));
 
             // 1. Apply the segment's initial Flashback snapshot atomically
-            let skip_snap_moves = target_tick_in_seg > 4;
             for &act in &seg.snapshot_actions {
-                self.apply_action(
-                    target_clip_idx,
-                    &seg,
-                    act,
-                    skip_snap_moves,
-                    None,
-                    &mut batch,
-                );
+                self.apply_action(target_clip_idx, &seg, act, None, &mut batch);
             }
 
             // 1b. Apply tick-0 actions prior to the first `next_tick` so initial chunk bursts
@@ -640,14 +632,7 @@ impl VirtualTimelinePlayer {
                     break;
                 }
                 self.current_action_idx += 1;
-                self.apply_action(
-                    target_clip_idx,
-                    &seg,
-                    act,
-                    skip_snap_moves,
-                    None,
-                    &mut batch,
-                );
+                self.apply_action(target_clip_idx, &seg, act, None, &mut batch);
             }
 
             self.sync_entity_prev_poses();
@@ -918,11 +903,10 @@ impl VirtualTimelinePlayer {
             && self.current_segment_tick < target_tick_in_seg
         {
             let next_tick_num = self.current_segment_tick + 1;
-            // When fast-forwarding > 4 ticks, skip transient entity moves & undo recording until
-            // the last 2 ticks (so prev_position and position are both fresh on the final tick).
-            let skip_transient_moves =
-                fast_forward && next_tick_num < target_tick_in_seg.saturating_sub(1);
-            let record_undo = !skip_transient_moves;
+            // When fast-forwarding > 4 ticks, only the last 2 ticks record undo steps and previous
+            // poses. Moves always count: whoever stands still at the end has no later ones.
+            let record_undo =
+                !fast_forward || next_tick_num >= target_tick_in_seg.saturating_sub(1);
 
             let mut undo_entry = if record_undo {
                 Some(TickUndoEntry {
@@ -939,7 +923,7 @@ impl VirtualTimelinePlayer {
                 None
             };
 
-            if !skip_transient_moves {
+            if record_undo {
                 self.snapshot_entity_prev_poses();
             }
 
@@ -961,7 +945,6 @@ impl VirtualTimelinePlayer {
                         clip_idx,
                         seg,
                         act,
-                        skip_transient_moves,
                         undo_entry.as_mut().map(|u| &mut u.ops),
                         batch,
                     );
@@ -986,7 +969,6 @@ impl VirtualTimelinePlayer {
                     clip_idx,
                     seg,
                     act,
-                    skip_transient_moves,
                     undo_entry.as_mut().map(|u| &mut u.ops),
                     batch,
                 );
@@ -1274,7 +1256,6 @@ impl VirtualTimelinePlayer {
         clip_idx: usize,
         seg: &ParsedSegment,
         act: RawAction,
-        skip_transient_moves: bool,
         mut undo_ops: Option<&mut Vec<UndoOp>>,
         batch: &mut SeekBatch,
     ) {
@@ -1282,35 +1263,7 @@ impl VirtualTimelinePlayer {
             return;
         };
 
-        // Fast-forward skip: ignore transient entity movement actions on intermediate skipped ticks
-        if skip_transient_moves
-            && matches!(
-                name,
-                "flashback:action/move_entities"
-                    | "flashback:action/accurate_player_position_optional"
-            )
-        {
-            return;
-        }
-
         let payload = seg.payload(act);
-
-        // Fast-forward skip for transient entity movement play packets (peek 1-2 byte packet ID)
-        if skip_transient_moves && name == "flashback:action/game_packet" && !payload.is_empty() {
-            let mut r = BinReader::new(payload);
-            if let Ok(pid) = r.read_varint() {
-                let ids = &self.clips[clip_idx].protocol.play_ids;
-                if pid == ids.move_entity_pos
-                    || pid == ids.move_entity_pos_rot
-                    || pid == ids.move_entity_rot
-                    || pid == ids.rotate_head
-                    || pid == ids.teleport_entity
-                    || (ids.entity_position_sync >= 0 && pid == ids.entity_position_sync)
-                {
-                    return;
-                }
-            }
-        }
 
         let clip = &self.clips[clip_idx];
         let proto = &clip.protocol;

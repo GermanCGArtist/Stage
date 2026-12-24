@@ -192,6 +192,8 @@ fn run_wgpu_bench(
                 output_path: out_path.to_string_lossy().into_owned(),
                 samples: 1,
                 shutter_degrees: 0.0,
+                depth_pass: false,
+                mask_pass: false,
             },
             total_frames: args.frames as u64,
             peak_nits: look.peak_nits,

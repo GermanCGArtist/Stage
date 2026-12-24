@@ -9,10 +9,11 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use stage_edit::{Applied, Author, EditError, EditGroup, History};
+use stage_edit::{Applied, Author, EditCommand, EditError, EditGroup, History};
 use stage_session::render_queue::{JobState, RenderJob, RenderQueue};
 use stage_session::still::{StillEvent, StillImage, StillJob};
-use stage_types::StageProject;
+use stage_session::{Reading, Recordings, Survey};
+use stage_types::{CameraFollow, StageProject, TimelapseSettings};
 
 use crate::protocol::{Code, Failure, Request, Response};
 
@@ -36,6 +37,7 @@ pub trait Host {
     fn queue(&mut self) -> &mut RenderQueue;
     fn ffmpeg(&self) -> Option<String>;
     fn still(&self, time: f64, size: (u32, u32)) -> anyhow::Result<StillJob>;
+    fn recordings(&mut self) -> &mut Recordings;
 }
 
 const WAITING: u8 = 0;
@@ -100,16 +102,19 @@ struct Preview {
     details: Value,
 }
 
-/// Turns requests into calls to a [`Host`]. Previews are answered later, from [`Self::poll`].
+/// Turns requests into calls to a [`Host`]. Previews and questions about recordings are answered
+/// later, from [`Self::poll`].
 #[derive(Default)]
 pub struct Dispatcher {
     preview: Option<Preview>,
+    /// Requests that wait until the recordings are read.
+    surveys: Vec<Call>,
 }
 
 impl Dispatcher {
-    /// A preview is being rendered, so [`Self::poll`] has to be called again soon.
+    /// A request waits, so [`Self::poll`] has to be called again soon.
     pub fn is_busy(&self) -> bool {
-        self.preview.is_some()
+        self.preview.is_some() || !self.surveys.is_empty()
     }
 
     pub fn handle(&mut self, host: &mut dyn Host, call: Call) {
@@ -126,6 +131,11 @@ impl Dispatcher {
                 Ok((job, details)) => self.preview = Some(Preview { call, job, details }),
                 Err(failure) => call.answer(Err(failure)),
             }
+            return;
+        }
+        if SURVEYS.contains(&call.request.method.as_str()) {
+            self.surveys.push(call);
+            self.poll_surveys(host);
             return;
         }
         let answer = answer(host, &call);
@@ -166,7 +176,23 @@ impl Dispatcher {
         Ok((job, details))
     }
 
-    pub fn poll(&mut self) {
+    fn poll_surveys(&mut self, host: &mut dyn Host) {
+        if self.surveys.is_empty() {
+            return;
+        }
+        let clips = host.project().clips.clone();
+        if let Reading::Ready(survey) = host.recordings().read(&clips) {
+            for call in std::mem::take(&mut self.surveys) {
+                // Another project may have been opened meanwhile.
+                let answer = check_project(host, &call.request)
+                    .and_then(|()| answer_from_survey(host, &call, &survey));
+                call.answer(answer);
+            }
+        }
+    }
+
+    pub fn poll(&mut self, host: &mut dyn Host) {
+        self.poll_surveys(host);
         while let Some(preview) = &self.preview {
             let result = match preview.job.poll() {
                 None => return,
@@ -318,6 +344,94 @@ fn answer(host: &mut dyn Host, call: &Call) -> Answer {
     }
 }
 
+/// Methods that need the recordings to be read.
+const SURVEYS: [&str; 3] = ["list_players", "follow_player", "skip_idle_time"];
+
+fn answer_from_survey(host: &mut dyn Host, call: &Call, survey: &Survey) -> Answer {
+    let params = &call.request.params;
+    match call.request.method.as_str() {
+        "list_players" => {
+            parse::<None>(params)?;
+            let players: Vec<Value> = (survey.players.iter())
+                .map(|player| {
+                    json!({
+                        "name": player.name,
+                        "is_recorder": player.is_recorder,
+                        "clips": player.path.0
+                            .iter()
+                            .filter(|path| !path.points.is_empty())
+                            .map(|path| &path.clip)
+                            .collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            Ok(json!({ "players": players }))
+        }
+        "follow_player" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Params {
+                camera: String,
+                player: String,
+                #[serde(default)]
+                time_secs: f64,
+                smoothing_secs: Option<f32>,
+                #[serde(default)]
+                turns: bool,
+                aims: Option<bool>,
+            }
+            let params: Params = parse(params)?;
+            let found = survey
+                .players
+                .iter()
+                .find(|player| player.name.eq_ignore_ascii_case(&params.player));
+            let Some(player) = found else {
+                return Err(Failure::new(
+                    Code::NotFound,
+                    format!("no recording shows {}, see list_players", params.player),
+                ));
+            };
+            let project = host.project();
+            let follow = CameraFollow::starting_at(
+                project,
+                params.time_secs,
+                player.name.clone(),
+                player.path.clone(),
+            );
+            let Some(mut follow) = follow else {
+                return Err(Failure::new(Code::Failed, "the project has no recordings"));
+            };
+            follow.turns = params.turns;
+            follow.aims = params.aims.unwrap_or(true);
+            if let Some(smoothing) = params.smoothing_secs {
+                follow.smoothing_secs = smoothing;
+            }
+            let command = EditCommand::SetFollow {
+                camera: params.camera,
+                follow: Some(Box::new(follow)),
+            };
+            edit(
+                host,
+                &EditGroup::new("follow player", vec![command]),
+                call.author,
+            )
+        }
+        _ => {
+            let settings: TimelapseSettings = parse(params)?;
+            let mut project = host.project().clone();
+            let Some(summary) = project.skip_idle_time(&survey.activity, settings) else {
+                return Err(Failure::new(Code::Failed, "the project has no recordings"));
+            };
+            let points = project.timeline.time_remap;
+            let command = EditCommand::SetTimeRemap { points };
+            let group = EditGroup::new("skip idle time", vec![command]);
+            let mut answer = edit(host, &group, call.author)?;
+            answer["recorded_time"] = json!(summary);
+            Ok(answer)
+        }
+    }
+}
+
 fn project_info(host: &mut dyn Host) -> Value {
     let queue = host.queue();
     let count = |state| queue.jobs().iter().filter(|job| job.state == state).count();
@@ -392,6 +506,16 @@ fn get_project(host: &dyn Host, params: &Value) -> Answer {
     }
     let params: Params = parse(params)?;
     let mut project = serde_json::to_value(host.project()).map_err(Failure::failed)?;
+    // Thousands of positions that no reader of the project needs.
+    for camera in project["camera_tracks"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(follow) = camera["follow"].as_object_mut() {
+            follow.remove("path");
+        }
+    }
     if !params.parts.is_empty() {
         let all = project.as_object_mut().expect("a project is an object");
         if let Some(wrong) = params.parts.iter().find(|part| !all.contains_key(*part)) {

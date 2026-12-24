@@ -15,6 +15,17 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "Deletes a camera with its keyframes and cuts.",
     ),
     (
+        r#"{"type":"add_camera_move","camera":"Flyover","move":"orbit","time_secs":0,"duration_secs":8,"centre":[0,70,0]}"#,
+        "Replaces the keyframes in this span with a ready-made move that starts at what the camera \
+         shows then. move is orbit, half_orbit, dolly_in, pull_back, crane_up, crane_down, \
+         slide_left or slide_right. Without centre it is about the player that the camera follows, \
+         or what is in focus.",
+    ),
+    (
+        r#"{"type":"set_follow","camera":"Flyover","follow":null}"#,
+        "Stops following a player. Use the tool follow_player to start.",
+    ),
+    (
         r#"{"type":"set_keyframe","camera":"cam_01","time_secs":4.5,"position":[12,82,-18],"roll_deg":0,"focal_length_mm":35,"focus_distance":20,"aperture_fstop":2.8,"easing":"EaseInOut"}"#,
         "Adds a keyframe or changes the one at this time. Values that are left out follow the \
          camera's path.",

@@ -783,7 +783,7 @@ struct EntityVsIn {{
 }};
 
 struct EntityVsOut {{
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
@@ -801,6 +801,16 @@ fn vs_entity(in: EntityVsIn) -> EntityVsOut {{
     out.color = in.color;
     out.skin_layer = in.skin_layer;
     return out;
+}}
+
+/// Coverage of players and mobs, for masks. Uses the depth that the picture was drawn with.
+@fragment
+fn fs_entity_mask(in: EntityVsOut) -> @location(0) vec4<f32> {{
+    if (in.skin_layer != 0xFFFFFFFFu
+        && textureSampleLevel(player_skins, skin_sampler, in.uv, i32(in.skin_layer), 0.0).a < 0.12) {{
+        discard;
+    }}
+    return vec4<f32>(1.0);
 }}
 
 @fragment

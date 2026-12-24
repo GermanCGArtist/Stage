@@ -405,6 +405,8 @@ fn probe_single_ffmpeg(
                 };
                 build_cap(codec, hw, sw, true, note)
             }
+            // Written without FFmpeg.
+            VideoCodec::PngSequence | VideoCodec::ExrSequence => continue,
             VideoCodec::ProRes422 => {
                 let hw = if vt_prores_ok {
                     Some((

@@ -1,14 +1,18 @@
 //! Core data model, deterministic time-remap math, and camera spline evaluation for Stage.
 
 mod camera_edit;
+mod follow;
 pub mod paths;
 mod preview;
 mod sky;
+mod timelapse;
 
+pub use follow::{CameraFollow, CameraMove, ClipPath, PathPoint, PlayerPath};
 use glam::{Mat4, Vec3};
 pub use preview::{PreviewMode, PreviewSettings, TraceQuality};
 use serde::{Deserialize, Serialize};
 pub use sky::{SkyPreset, SkySettings};
+pub use timelapse::{ClipActivity, Moment, TimelapseSettings, TimelapseSummary};
 
 /// WGSL tone mapping functions shared by the viewport and the video encoder.
 pub const TONEMAP_WGSL: &str = include_str!("tonemap.wgsl");
@@ -335,6 +339,7 @@ impl StageProject {
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
             motion: CameraMotion::default(),
+            follow: None,
             keyframes: vec![k1, k2, k3],
         }];
         proj.camera_cuts = vec![CameraCut {
@@ -429,7 +434,7 @@ impl StageProject {
                     .find(|t| &t.id == id && !t.keyframes.is_empty())
             })
             .or_else(|| self.camera_tracks.iter().find(|t| !t.keyframes.is_empty()))?;
-        Some((track, evaluate_camera_shot(track, time_secs)?))
+        Some((track, self.camera_shot(track, time_secs)?))
     }
 
     /// Evaluates interpolated time-of-day and weather from look keyframes if not manually overridden.
@@ -679,6 +684,7 @@ impl StageProject {
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
             motion: CameraMotion::default(),
+            follow: None,
             keyframes: vec![
                 CameraKeyframe {
                     id: "kf_101".into(),
@@ -743,6 +749,7 @@ impl StageProject {
             locked: false,
             interpolation: CameraInterpolation::CubicBezier,
             motion: CameraMotion::default(),
+            follow: None,
             keyframes: vec![
                 CameraKeyframe {
                     id: "kf_201".into(),
@@ -781,6 +788,7 @@ impl StageProject {
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
             motion: CameraMotion::default(),
+            follow: None,
             keyframes: vec![
                 CameraKeyframe {
                     id: "kf_301".into(),
@@ -960,6 +968,8 @@ impl StageProject {
             output_path: r"F:\Renders\Citadel_MegaBuild_4K60_HDR10.mp4".into(),
             samples: default_export_samples(),
             shutter_degrees: 0.0,
+            depth_pass: false,
+            mask_pass: false,
         };
 
         let telemetry = RenderTelemetry {
@@ -1064,6 +1074,9 @@ pub struct CameraTrack {
     pub interpolation: CameraInterpolation,
     #[serde(default)]
     pub motion: CameraMotion,
+    /// The player that carries this camera along.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<CameraFollow>,
     pub keyframes: Vec<CameraKeyframe>,
 }
 
@@ -1095,15 +1108,8 @@ impl CameraMotion {
     }
 
     fn apply(&self, camera: &mut EvaluatedCamera, time_secs: f64) {
-        if let Some(way) = self.look_at.map(|point| point - camera.position)
-            && way.length_squared() > 1e-6
-        {
-            let way = way.normalize();
-            // Straight up or down has no direction, so the keyframes keep theirs.
-            if way.x.hypot(way.z) > 1e-4 {
-                camera.yaw_deg = way.x.atan2(-way.z).to_degrees();
-            }
-            camera.pitch_deg = way.y.asin().to_degrees();
+        if let Some(point) = self.look_at {
+            camera.aim(point - camera.position);
         }
         if self.shake > 0.0 {
             let time = time_secs * f64::from(self.shake_speed.max(0.0));
@@ -1146,6 +1152,21 @@ pub struct EvaluatedCamera {
     pub focal_length_mm: f32,
     pub focus_distance: f32,
     pub aperture_fstop: f32,
+}
+
+impl Default for EvaluatedCamera {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            fov_deg: 68.0,
+            focal_length_mm: 35.0,
+            focus_distance: 120.0,
+            aperture_fstop: 2.8,
+        }
+    }
 }
 
 impl From<&CameraKeyframe> for EvaluatedCamera {
@@ -2007,6 +2028,12 @@ pub struct ExportSettings {
     /// How long the shutter stays open, where 360 is a whole frame. 0 turns motion blur off.
     #[serde(default)]
     pub shutter_degrees: f32,
+    /// Adds the distance of every pixel to image sequences.
+    #[serde(default)]
+    pub depth_pass: bool,
+    /// Adds masks of players and mobs to image sequences.
+    #[serde(default)]
+    pub mask_pass: bool,
 }
 
 const fn default_export_samples() -> u32 {
@@ -2027,6 +2054,20 @@ impl ExportSettings {
     }
 
     pub fn estimated_file_size_mb(&self, duration_secs: f64) -> f64 {
+        if self.codec.is_image_sequence() {
+            // Bytes per pixel, measured with a recording at 1080p. It hardly compresses.
+            let (width, height) = self.dimensions();
+            let exr = self.codec == VideoCodec::ExrSequence;
+            let mut bytes = if exr { 3.3 } else { 4.4 };
+            if self.depth_pass {
+                bytes += if exr { 2.5 } else { 0.25 };
+            }
+            if self.mask_pass {
+                bytes += 0.02;
+            }
+            let frames = duration_secs * f64::from(self.fps.max(1));
+            return f64::from(width) * f64::from(height) * bytes * frames / 1e6;
+        }
         let mbps = match self.codec {
             VideoCodec::ProRes422 => self.bitrate_mbps.max(180) as f64,
             VideoCodec::ProRes4444 => self.bitrate_mbps.max(330) as f64,
@@ -2043,15 +2084,21 @@ pub enum VideoCodec {
     Av1,
     ProRes422,
     ProRes4444,
+    /// 16-bit pictures, one file per frame.
+    PngSequence,
+    /// Linear light, one file per frame.
+    ExrSequence,
 }
 
 impl VideoCodec {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::H264,
         Self::Hevc,
         Self::Av1,
         Self::ProRes422,
         Self::ProRes4444,
+        Self::PngSequence,
+        Self::ExrSequence,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -2061,18 +2108,27 @@ impl VideoCodec {
             Self::Av1 => "AV1 10-bit",
             Self::ProRes422 => "ProRes 422 HQ",
             Self::ProRes4444 => "ProRes 4444 XQ",
+            Self::PngSequence => "PNG sequence",
+            Self::ExrSequence => "EXR sequence",
         }
     }
 
     pub const fn extension(self) -> &'static str {
         match self {
             Self::ProRes422 | Self::ProRes4444 => "mov",
+            Self::PngSequence => "png",
+            Self::ExrSequence => "exr",
             _ => "mp4",
         }
     }
 
     pub const fn supports_hdr10(self) -> bool {
-        !matches!(self, Self::H264)
+        !matches!(self, Self::H264 | Self::PngSequence | Self::ExrSequence)
+    }
+
+    /// Writes a folder with one file per frame, without FFmpeg.
+    pub const fn is_image_sequence(self) -> bool {
+        matches!(self, Self::PngSequence | Self::ExrSequence)
     }
 }
 
@@ -2160,8 +2216,13 @@ pub fn eval_time_remap_norm(points: &[TimeRemapPoint], output_norm: f64) -> f64 
         return points[0].replay_norm.clamp(0.0, 1.0);
     }
 
-    let mut sorted = points.to_vec();
-    sorted.sort_by(|a, b| a.output_norm.total_cmp(&b.output_norm));
+    let ordered = points.is_sorted_by(|a, b| a.output_norm <= b.output_norm);
+    let mut sorted = std::borrow::Cow::Borrowed(points);
+    if !ordered {
+        sorted
+            .to_mut()
+            .sort_by(|a, b| a.output_norm.total_cmp(&b.output_norm));
+    }
 
     if u <= sorted[0].output_norm {
         return sorted[0].replay_norm.clamp(0.0, 1.0);
@@ -2258,7 +2319,6 @@ fn cubic_bezier_vec3(p0: Vec3, c1: Vec3, c2: Vec3, p3: Vec3, t: f32) -> Vec3 {
     p0 * (u2 * u) + c1 * (3.0 * u2 * t) + c2 * (3.0 * u * t2) + p3 * (t2 * t)
 }
 
-/// Evaluates a camera track deterministically at `time_secs` using its interpolation mode.
 impl EvaluatedCamera {
     /// The point in the middle of the picture that is in focus.
     pub fn focus_point(&self) -> Vec3 {
@@ -2272,13 +2332,7 @@ impl EvaluatedCamera {
     }
 }
 
-/// What the camera shows: its path with [`CameraMotion`] on top.
-pub fn evaluate_camera_shot(track: &CameraTrack, time_secs: f64) -> Option<EvaluatedCamera> {
-    let mut camera = evaluate_camera_track(track, time_secs)?;
-    track.motion.apply(&mut camera, time_secs);
-    Some(camera)
-}
-
+/// Evaluates the keyframes of a camera, without what it follows and without its motion.
 pub fn evaluate_camera_track(track: &CameraTrack, time_secs: f64) -> Option<EvaluatedCamera> {
     if track.keyframes.is_empty() {
         return None;
@@ -2428,6 +2482,7 @@ mod tests {
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
             motion: CameraMotion::default(),
+            follow: None,
             keyframes: vec![
                 CameraKeyframe {
                     id: "a".into(),

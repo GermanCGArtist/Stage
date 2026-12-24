@@ -2,8 +2,8 @@
 //!
 //! Every job owns a copy of the project from the moment it was added, so later edits do not reach
 //! it. The list and the copies are files in the user's Stage folder. A video is written next to
-//! its destination under a temporary name and moved there when it is complete. An existing file
-//! is never replaced.
+//! its destination under a temporary name and moved there when it is complete. Image sequences
+//! are folders and treated the same. An existing file or folder is never replaced.
 
 use std::fs::{File, TryLockError};
 use std::io;
@@ -555,16 +555,20 @@ impl RenderQueue {
         let partial = job.partial.clone().context("The video has no file")?;
         for _ in 0..100 {
             let target = self.free_path(&wanted, Some(id));
+            if partial.is_dir() {
+                std::fs::rename(&partial, &target).with_context(|| {
+                    format!(
+                        "The images are in {} but the folder could not be renamed to {}",
+                        partial.display(),
+                        target.display()
+                    )
+                })?;
+                return self.published(id, &wanted, target);
+            }
             let file = tempfile::TempPath::try_from_path(&partial)?;
             match file.persist_noclobber(&target) {
                 Ok(()) => {
-                    let job = self.job_mut(id)?;
-                    job.partial = None;
-                    if target != wanted {
-                        job.message = Some(kept_existing(&wanted));
-                        job.output = target;
-                    }
-                    return Ok(());
+                    return self.published(id, &wanted, target);
                 }
                 Err(error) => {
                     let kind = error.error.kind();
@@ -584,6 +588,16 @@ impl RenderQueue {
             }
         }
         bail!("There is no free file name next to {}", wanted.display())
+    }
+
+    fn published(&mut self, id: u64, wanted: &Path, target: PathBuf) -> Result<()> {
+        let job = self.job_mut(id)?;
+        job.partial = None;
+        if target != wanted {
+            job.message = Some(kept_existing(wanted));
+            job.output = target;
+        }
+        Ok(())
     }
 
     fn fail(&mut self, id: u64, message: String) {
@@ -723,24 +737,37 @@ fn interrupt(job: &mut RenderJob) {
 
 fn partial_path(output: &Path, id: u64) -> PathBuf {
     let stem = output.file_stem().unwrap_or_default().to_string_lossy();
-    let extension = output.extension().unwrap_or_default().to_string_lossy();
+    // Folders of images have no extension.
+    let extension = output
+        .extension()
+        .map_or("images".into(), |extension| extension.to_string_lossy());
     let process = std::process::id();
     output.with_file_name(format!("{stem}.stage-{process}-{id}.partial.{extension}"))
 }
 
-/// Deletes an unfinished video. The name is checked because it comes from a file. False when it
-/// is still there.
+/// Deletes an unfinished video or folder of images. The name is checked because it comes from a
+/// file, and a folder loses only images. False when it is still there.
 fn remove_partial(path: &Path) -> bool {
     let ours = path.file_name().is_some_and(|name| {
         let name = name.to_string_lossy();
         name.contains(".stage-") && name.contains(".partial.")
     });
+    if ours && path.is_dir() {
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            let file = entry.path();
+            let extension = file.extension().unwrap_or_default();
+            if extension == "png" || extension == "exr" {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+        return std::fs::remove_dir(path).is_ok();
+    }
     !ours || std::fs::remove_file(path).is_ok() || !path.exists()
 }
 
 fn kept_existing(wanted: &Path) -> String {
     let name = wanted.file_name().unwrap_or_default().to_string_lossy();
-    format!("{name} already exists or is reserved, so this video gets another name")
+    format!("{name} already exists or is reserved, so this export gets another name")
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -757,11 +784,12 @@ fn output_path(project: &StageProject) -> Result<PathBuf> {
     if path.as_os_str().is_empty() || path.file_name().is_none() {
         bail!("Choose where to save the video");
     }
-    if path.is_dir() {
+    let images = export.codec.is_image_sequence();
+    if path.is_dir() && !images {
         bail!("{} is a folder, add a file name", path.display());
     }
     let mut path = std::path::absolute(path)?;
-    if path.extension().is_none() {
+    if path.extension().is_none() && !images {
         path.set_extension(export.codec.extension());
     }
     // The deepest folder that exists shows whether the drive is there.

@@ -6,6 +6,7 @@ mod live_preview;
 mod live_world;
 mod loader;
 pub mod offscreen_scene;
+pub mod recordings;
 pub mod render_queue;
 mod replay_feed;
 pub mod session;
@@ -14,5 +15,7 @@ pub mod video_export;
 pub mod video_tools;
 
 pub use loader::{LoadEvent, LoadPhase, LoadedScene, SceneAssets, SceneLoad};
+pub use recordings::{Reading, Recordings};
 pub use session::{SessionEngine, enabled_extra_pack_paths};
+pub use stage_replay::survey::{PlayerTrail, Survey};
 pub use still::{CachedAssets, StillEvent, StillImage, StillJob, StillPhase, render_still};

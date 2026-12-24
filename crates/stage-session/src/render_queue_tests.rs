@@ -9,6 +9,13 @@ fn input(_: &StageProject) -> ExportInput {
 fn fake() -> Renderer {
     Arc::new(|project, output, _, progress, cancel| {
         let hold = output.with_file_name("hold");
+        let folder = output;
+        let output = &if project.export.codec.is_image_sequence() {
+            std::fs::create_dir(folder)?;
+            folder.join("frame_00001.png")
+        } else {
+            folder.to_owned()
+        };
         std::fs::write(output, "half")?;
         for frame in 1..=3 {
             let _ = progress.send(ExportProgress {
@@ -119,6 +126,33 @@ fn jobs_render_the_project_as_it_was_when_added_and_never_replace_a_file() {
     );
     assert_eq!(read("video (3).mp4"), "Second");
     assert_eq!(bench.files().len(), 4, "{:?}", bench.files());
+}
+
+#[test]
+fn image_sequences_become_folders_that_never_mix_with_others() {
+    let mut bench = Bench::new();
+    bench.project.export.codec = stage_types::VideoCodec::PngSequence;
+    std::fs::create_dir(bench.out("video")).unwrap();
+    std::fs::write(bench.out("video/frame_00001.png"), "precious").unwrap();
+    let mut queue = bench.open();
+    queue.add(&bench.project, None).unwrap();
+    bench.project.name = "Broken".into();
+    queue.add(&bench.project, None).unwrap();
+    wait(&mut queue, |queue| !queue.is_busy());
+    assert_eq!(states(&queue), [JobState::Completed, JobState::Failed]);
+    let read = |name: &str| std::fs::read_to_string(bench.out(name)).unwrap();
+    assert_eq!(read("video/frame_00001.png"), "precious");
+    assert_eq!(read("video (2)/frame_00001.png"), "First");
+    // The folder of the failed job is gone.
+    assert_eq!(bench.files(), ["video", "video (2)"]);
+
+    // Files of somebody else are never deleted.
+    let partial = bench.out("x.stage-1-1.partial.images");
+    std::fs::create_dir(&partial).unwrap();
+    std::fs::write(partial.join("notes.txt"), "mine").unwrap();
+    std::fs::write(partial.join("frame_00001.png"), "").unwrap();
+    assert!(!remove_partial(&partial));
+    assert_eq!(std::fs::read_dir(&partial).unwrap().count(), 1);
 }
 
 #[test]

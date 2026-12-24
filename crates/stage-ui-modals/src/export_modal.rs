@@ -5,7 +5,7 @@ use stage_encode::{
     EncoderCapabilityReport, ExportJobConfig, ResolvedBackend, build_ffmpeg_command, select_encoder,
 };
 use stage_types::{
-    EncodeBackend, HdrMode, RenderMode, ResolutionPreset, StageProject, VideoCodec,
+    EncodeBackend, ExportSettings, HdrMode, RenderMode, ResolutionPreset, StageProject, VideoCodec,
     WorldRenderSettings,
 };
 
@@ -136,11 +136,13 @@ pub fn show_export_modal(
             export_settings(ui, palette, project, state, caps, &mut action);
             ui.add_space(6.0);
             output_row(ui, palette, project);
-            egui::CollapsingHeader::new("FFmpeg command")
-                .id_salt("export_command")
-                .show(ui, |ui| {
-                    note(ui, &state.cached_cmd_preview, palette.ink_dim);
-                });
+            if !project.export.codec.is_image_sequence() {
+                egui::CollapsingHeader::new("FFmpeg command")
+                    .id_salt("export_command")
+                    .show(ui, |ui| {
+                        note(ui, &state.cached_cmd_preview, palette.ink_dim);
+                    });
+            }
         },
         |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -268,14 +270,16 @@ fn export_settings(
             [24, 30, 60, 120].map(|fps| (fps, format!("{fps} fps"))),
         );
     });
-    field(ui, palette, "Color", |ui| {
-        choice(
-            ui,
-            palette,
-            &mut export.hdr_mode,
-            HdrMode::ALL.map(|mode| (mode, mode.short_badge().into())),
-        );
-    });
+    if !export.codec.is_image_sequence() {
+        field(ui, palette, "Color", |ui| {
+            choice(
+                ui,
+                palette,
+                &mut export.hdr_mode,
+                HdrMode::ALL.map(|mode| (mode, mode.short_badge().into())),
+            );
+        });
+    }
     field(ui, palette, "Anti-aliasing", |ui| {
         let label = |count: u32| match count {
             1 => "Off".to_owned(),
@@ -301,7 +305,9 @@ fn export_settings(
                 .step_by(5.0)
                 .suffix("°"),
         )
-        .on_hover_text("Shutter angle for camera movement. 180° looks like film. 0° is off.");
+        .on_hover_text(
+            "Shutter angle for the camera, players and mobs. 180° looks like film. 0° is off.",
+        );
     });
 
     ui.add_space(6.0);
@@ -319,65 +325,11 @@ fn export_settings(
             }
         }
     });
-    field(ui, palette, "Quality", |ui| {
-        ui.spacing_mut().slider_width = 110.0;
-        ui.add(
-            egui::Slider::new(&mut export.crf_or_cq, 12..=32).clamping(egui::SliderClamping::Edits),
-        )
-        .on_hover_text("Lower values keep more detail and make larger files.");
-    });
-    field(ui, palette, "Bit rate", |ui| {
-        ui.spacing_mut().slider_width = 110.0;
-        ui.add(
-            egui::Slider::new(&mut export.bitrate_mbps, 15..=250)
-                .clamping(egui::SliderClamping::Edits)
-                .suffix(" Mbit/s"),
-        );
-    });
-    field(ui, palette, "Encoder", |ui| {
-        choice(
-            ui,
-            palette,
-            &mut export.backend,
-            EncodeBackend::ALL.map(|backend| (backend, backend.label().into())),
-        );
-    });
-    let (ref badge, foreground, background) = state.cached_badge;
-    ui.horizontal_wrapped(|ui| {
-        theme::term_badge(ui, badge, foreground, background);
-        for text in [
-            caps.and_then(|caps| caps.gpu_name.clone()),
-            caps.and_then(|caps| caps.ffmpeg_version.as_ref())
-                .map(|version| format!("FFmpeg {version}")),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            theme::term_badge_bordered(ui, &text, palette.ink_dim, palette.bg, palette.border);
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        if theme::term_button_compact(ui, palette, "Choose FFmpeg…", ButtonTone::Subtle).clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("Select the FFmpeg program")
-                .pick_file()
-        {
-            state.custom_ffmpeg_path = Some(path.display().to_string());
-            state.invalidate_cache();
-            *action = Some(ExportModalAction::ReprobeEncoders(
-                state.custom_ffmpeg_path.clone(),
-            ));
-        }
-        if theme::term_button_compact(ui, palette, "Check again", ButtonTone::Subtle)
-            .on_hover_text("Look for FFmpeg and hardware encoders again")
-            .clicked()
-        {
-            state.invalidate_cache();
-            *action = Some(ExportModalAction::ReprobeEncoders(
-                state.custom_ffmpeg_path.clone(),
-            ));
-        }
-    });
+    if export.codec.is_image_sequence() {
+        image_settings(ui, export);
+    } else {
+        encoder_settings(ui, palette, project, state, caps, action);
+    }
 
     ui.add_space(6.0);
     theme::section_header(ui, "Renderer", palette.focus);
@@ -460,6 +412,91 @@ fn export_settings(
         });
     });
     terrain_settings(ui, palette, &mut project.world);
+}
+
+fn image_settings(ui: &mut egui::Ui, export: &mut ExportSettings) {
+    ui.checkbox(&mut export.depth_pass, "Depth").on_hover_text(
+        "The distance of every pixel, for fog and blur in other programs. EXR files get a Z \
+             channel in blocks, PNG a second picture with 32 steps per block",
+    );
+    ui.checkbox(&mut export.mask_pass, "Masks of players and mobs")
+        .on_hover_text("EXR files get mask channels, PNG extra pictures");
+    let about = if export.codec == VideoCodec::ExrSequence {
+        "Linear light before tone mapping, one file per frame in a new folder"
+    } else {
+        "16-bit pictures, one file per frame in a new folder"
+    };
+    ui.label(RichText::new(about).size(11.0));
+}
+
+fn encoder_settings(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    state: &mut ExportModalState,
+    caps: Option<&EncoderCapabilityReport>,
+    action: &mut Option<ExportModalAction>,
+) {
+    let export = &mut project.export;
+    field(ui, palette, "Quality", |ui| {
+        ui.spacing_mut().slider_width = 110.0;
+        ui.add(
+            egui::Slider::new(&mut export.crf_or_cq, 12..=32).clamping(egui::SliderClamping::Edits),
+        )
+        .on_hover_text("Lower values keep more detail and make larger files.");
+    });
+    field(ui, palette, "Bit rate", |ui| {
+        ui.spacing_mut().slider_width = 110.0;
+        ui.add(
+            egui::Slider::new(&mut export.bitrate_mbps, 15..=250)
+                .clamping(egui::SliderClamping::Edits)
+                .suffix(" Mbit/s"),
+        );
+    });
+    field(ui, palette, "Encoder", |ui| {
+        choice(
+            ui,
+            palette,
+            &mut export.backend,
+            EncodeBackend::ALL.map(|backend| (backend, backend.label().into())),
+        );
+    });
+    let (ref badge, foreground, background) = state.cached_badge;
+    ui.horizontal_wrapped(|ui| {
+        theme::term_badge(ui, badge, foreground, background);
+        for text in [
+            caps.and_then(|caps| caps.gpu_name.clone()),
+            caps.and_then(|caps| caps.ffmpeg_version.as_ref())
+                .map(|version| format!("FFmpeg {version}")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            theme::term_badge_bordered(ui, &text, palette.ink_dim, palette.bg, palette.border);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if theme::term_button_compact(ui, palette, "Choose FFmpeg…", ButtonTone::Subtle).clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .set_title("Select the FFmpeg program")
+                .pick_file()
+        {
+            state.custom_ffmpeg_path = Some(path.display().to_string());
+            state.invalidate_cache();
+            *action = Some(ExportModalAction::ReprobeEncoders(
+                state.custom_ffmpeg_path.clone(),
+            ));
+        }
+        if theme::term_button_compact(ui, palette, "Check again", ButtonTone::Subtle)
+            .on_hover_text("Look for FFmpeg and hardware encoders again")
+            .clicked()
+        {
+            state.invalidate_cache();
+            *action = Some(ExportModalAction::ReprobeEncoders(
+                state.custom_ffmpeg_path.clone(),
+            ));
+        }
+    });
 }
 
 fn terrain_settings(ui: &mut egui::Ui, palette: &Palette, world: &mut WorldRenderSettings) {

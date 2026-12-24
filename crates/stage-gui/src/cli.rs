@@ -114,6 +114,8 @@ pub(crate) fn parse_cli_args() -> CliArgs {
                         "av1" => Some(stage_types::VideoCodec::Av1),
                         "prores" | "prores422" => Some(stage_types::VideoCodec::ProRes422),
                         "prores4444" => Some(stage_types::VideoCodec::ProRes4444),
+                        "png" => Some(stage_types::VideoCodec::PngSequence),
+                        "exr" => Some(stage_types::VideoCodec::ExrSequence),
                         _ => None,
                     };
                 }

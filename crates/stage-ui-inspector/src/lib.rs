@@ -2,16 +2,19 @@
 //! Camera & Keyframe Transform/FOV/DOF/Easing, Vibrant Visuals & HDR, and World/Streaming Performance.
 
 mod look_tab;
+mod motion_section;
 mod preview_section;
 mod sky_section;
 mod widgets;
 mod world_tab;
 
 use eframe::egui::{self, Margin, RichText, Vec2};
-use stage_types::{CameraInterpolation, EasingKind, StageProject};
+use stage_types::{CameraInterpolation, CameraMove, EasingKind, StageProject};
 use stage_ui::{self as theme, ButtonTone, Icon, Palette};
 
 use crate::look_tab::ui_look_hdr_section;
+pub use crate::motion_section::KnownPlayers;
+use crate::motion_section::{ui_follow, ui_moves};
 use crate::widgets::{prop_slider, prop_slider_prefix, section_header};
 use crate::world_tab::ui_world_section;
 
@@ -33,13 +36,21 @@ impl InspectorTab {
     ];
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InspectorAction {
     JumpToPlayer,
     FrameWorld,
     OpenWorld,
     AttachWorld,
     RemoveWorld,
+    /// Find out which players there are.
+    ReadRecordings,
+    /// Lets the selected camera follow this player, or nobody.
+    Follow(Option<String>),
+    /// Reads the way of the player again and keeps the settings.
+    UpdateFollow(String),
+    /// A move of so many seconds for the selected camera, from the playhead on.
+    AddMove(CameraMove, f64),
 }
 
 /// Renderers that this computer and this build can use besides raster.
@@ -49,6 +60,7 @@ pub struct RendererSupport {
     pub path_tracing: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_inspector(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -57,6 +69,7 @@ pub fn show_inspector(
     selected_camera_idx: usize,
     selected_keyframe_idx: &mut usize,
     support: RendererSupport,
+    players: &KnownPlayers,
 ) -> Vec<InspectorAction> {
     let mut actions = Vec::new();
     let mut changed = false;
@@ -82,6 +95,7 @@ pub fn show_inspector(
                     project,
                     selected_camera_idx,
                     selected_keyframe_idx,
+                    players,
                     &mut actions,
                 );
                 ui.add_space(6.0);
@@ -107,6 +121,7 @@ fn ui_camera_section(
     project: &mut StageProject,
     selected_camera_idx: usize,
     selected_keyframe_idx: &mut usize,
+    players: &KnownPlayers,
     actions: &mut Vec<InspectorAction>,
 ) -> bool {
     let mut changed = false;
@@ -125,7 +140,7 @@ fn ui_camera_section(
     ui.add_space(4.0);
 
     let playhead = project.timeline.playhead_secs;
-    let Some(track) = project.camera_tracks.get_mut(selected_camera_idx) else {
+    let Some(track) = project.camera_tracks.get(selected_camera_idx) else {
         ui.label(
             RichText::new("No camera track selected.")
                 .monospace()
@@ -134,6 +149,13 @@ fn ui_camera_section(
         );
         return changed;
     };
+
+    if !track.locked {
+        ui_moves(ui, palette, project, actions);
+        changed |= ui_follow(ui, palette, project, selected_camera_idx, players, actions);
+        ui.add_space(4.0);
+    }
+    let track = &mut project.camera_tracks[selected_camera_idx];
 
     theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
         ui.set_width(ui.available_width());

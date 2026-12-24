@@ -11,6 +11,7 @@ mod layout;
 mod loading;
 mod preferences;
 mod queue;
+mod recordings;
 mod startup;
 mod toolbar;
 mod updates;
@@ -36,7 +37,9 @@ use stage_types::{
     ResourcePackEntry, StageProject,
 };
 use stage_ui::{self as theme, ButtonTone, Palette, ThemePreset};
-use stage_ui_inspector::{InspectorAction, InspectorTab, RendererSupport, show_inspector};
+use stage_ui_inspector::{
+    InspectorAction, InspectorTab, KnownPlayers, RendererSupport, show_inspector,
+};
 use stage_ui_left_rail::{LeftRailAction, LeftTab, show_left_rail};
 use stage_ui_modals::export_modal::{self, ExportModalAction, ExportModalState, show_export_modal};
 use stage_ui_modals::minimap::{MinimapAction, MinimapSnapshot, MinimapState, show_minimap_window};
@@ -87,6 +90,8 @@ struct StageApp {
     render: QueueView,
     automation: Automation,
     autosave: Autosave,
+    recordings: stage_session::Recordings,
+    after_survey: Option<recordings::AfterSurvey>,
     show_mub_modal: bool,
     mub_modal_state: MubImportModalState,
     show_minimap: bool,
@@ -195,6 +200,8 @@ impl StageApp {
             render: QueueView::new(cli.open_render_queue),
             automation,
             autosave,
+            recordings: Default::default(),
+            after_survey: None,
             show_mub_modal: cli.open_mub_modal,
             mub_modal_state: MubImportModalState::default(),
             show_minimap: false,
@@ -1003,6 +1010,7 @@ impl eframe::App for StageApp {
         self.poll_automation(ctx);
         self.poll_render_queue(ctx);
         self.autosave(ctx);
+        self.poll_recordings(ctx);
 
         let palette = Palette::for_preset(self.theme);
         theme::paint_dot_grid_backdrop(ctx, &palette);
@@ -1138,6 +1146,8 @@ impl eframe::App for StageApp {
                             self.viewport.follow_director();
                         }
                         TimelineAction::AddCut => self.add_cut_at_playhead(),
+                        TimelineAction::SkipIdleTime(settings) => self.skip_idle_time(settings),
+                        TimelineAction::ConstantSpeed => self.constant_speed(),
                         TimelineAction::AddClip => self.browse_add_clip_dialog(),
                         TimelineAction::SelectClip(i) => {
                             self.selected_clip_idx = i;
@@ -1209,6 +1219,7 @@ impl eframe::App for StageApp {
 
         // 4. Inspector, or its icon strip
         self.inspect_selection();
+        let players = self.known_players();
         if !solved.inspector.open {
             let picked = side_strip(
                 ctx,
@@ -1243,6 +1254,7 @@ impl eframe::App for StageApp {
                                     path_tracing: renderer.supports_path_tracing(),
                                 }
                             }),
+                        &players,
                     );
                     let panel = ui.max_rect().expand(8.0);
                     self.workspace
@@ -1254,6 +1266,12 @@ impl eframe::App for StageApp {
                             InspectorAction::OpenWorld => self.browse_world_folder(false),
                             InspectorAction::AttachWorld => self.browse_world_folder(true),
                             InspectorAction::RemoveWorld => self.remove_saved_world(),
+                            InspectorAction::ReadRecordings => {
+                                self.recordings.read(&self.project.clips);
+                            }
+                            InspectorAction::Follow(player) => self.follow_player(player),
+                            InspectorAction::UpdateFollow(player) => self.update_follow(player),
+                            InspectorAction::AddMove(kind, secs) => self.add_move(kind, secs),
                         }
                     }
                 });

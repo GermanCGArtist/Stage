@@ -133,6 +133,21 @@ fn entity_color(e: &EntitySnapshot) -> [u8; 4] {
     }
 }
 
+/// How far arms and legs swing in a second.
+pub(crate) const LIMB_SPEED: f32 = 6.0;
+
+const fn is_mob(kind: EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::Villager
+            | EntityKind::Zombie
+            | EntityKind::Skeleton
+            | EntityKind::Creeper
+            | EntityKind::Quadruped
+            | EntityKind::GenericMob
+    )
+}
+
 pub fn convert_entities(
     snaps: &[EntitySnapshot],
     anim_secs: f32,
@@ -148,12 +163,7 @@ pub fn convert_entities(
             }
             match entity.kind {
                 EntityKind::Player => visibility.players,
-                EntityKind::Villager
-                | EntityKind::Zombie
-                | EntityKind::Skeleton
-                | EntityKind::Creeper
-                | EntityKind::Quadruped
-                | EntityKind::GenericMob => visibility.mobs,
+                kind if is_mob(kind) => visibility.mobs,
                 _ => visibility.other_entities,
             }
         })
@@ -170,7 +180,7 @@ pub fn convert_entities(
                 yaw_rad: yaw_deg.to_radians(),
                 pitch_rad: e.pitch_deg.to_radians(),
                 body_yaw_rad: e.head_yaw_deg.to_radians(),
-                limb_swing: anim_secs * 6.0 + (e.entity_id as f32 * 0.7),
+                limb_swing: anim_secs * LIMB_SPEED + (e.entity_id as f32 * 0.7),
                 limb_swing_amount: (motion * 2.5).clamp(0.0, 1.0),
                 scale: 1.0,
                 color_rgba: entity_color(e),
@@ -178,6 +188,7 @@ pub fn convert_entities(
                 skin_hash: e.skin_hash.clone(),
                 slim_arms: e.slim_arms,
                 username: e.username.clone().or_else(|| e.name.clone()),
+                is_mob: is_mob(e.kind),
             }
         })
         .collect()
@@ -202,6 +213,7 @@ pub(crate) fn demo_entities(project: &StageProject, anim_secs: f32) -> Vec<Entit
         skin_hash: None,
         slim_arms: false,
         username: Some("Steve".into()),
+        is_mob: false,
     }]
 }
 
@@ -979,12 +991,7 @@ impl SessionEngine {
         let active_eval = project
             .active_camera_at(project.timeline.playhead_secs)
             .map(|(_, e)| e);
-        let gizmos = build_camera_gizmos(
-            &project.camera_tracks,
-            active_eval.as_ref(),
-            show_splines,
-            show_frustum,
-        );
+        let gizmos = build_camera_gizmos(project, active_eval.as_ref(), show_splines, show_frustum);
 
         let far_plane =
             (project.preview.world.render_distance_chunks as f32 * 16.0 + 256.0).max(1024.0);

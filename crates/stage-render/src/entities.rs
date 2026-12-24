@@ -362,13 +362,15 @@ fn resolve_skin_layer(ent: &EntityRenderInstance, skin_lookup: &HashMap<String, 
 
 /// Builds articulated 3D Minecraft box meshes (with 64x64 skins + 3D overlays for players)
 /// for all active entities in the current frame.
-pub fn build_entity_geometry(
-    entities: &[EntityRenderInstance],
+pub fn build_entity_geometry<'a>(
+    entities: impl IntoIterator<Item = &'a EntityRenderInstance>,
     time_secs: f32,
     skin_lookup: &HashMap<String, u32>,
 ) -> (Vec<EntityVertex>, Vec<u32>) {
-    let mut verts = Vec::with_capacity(entities.len() * 288);
-    let mut indices = Vec::with_capacity(entities.len() * 432);
+    let entities = entities.into_iter();
+    let count = entities.size_hint().1.unwrap_or(0);
+    let mut verts = Vec::with_capacity(count * 288);
+    let mut indices = Vec::with_capacity(count * 432);
 
     for ent in entities {
         let s = ent.scale.clamp(0.15, 6.0);

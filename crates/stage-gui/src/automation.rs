@@ -71,7 +71,7 @@ impl StageApp {
             dispatcher.handle(self, call);
             ctx.request_repaint();
         }
-        dispatcher.poll();
+        dispatcher.poll(self);
         if dispatcher.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -131,6 +131,10 @@ impl Host for StageApp {
 
     fn ffmpeg(&self) -> Option<String> {
         self.export_state.custom_ffmpeg_path.clone()
+    }
+
+    fn recordings(&mut self) -> &mut stage_session::Recordings {
+        &mut self.recordings
     }
 
     fn still(&self, time: f64, size: (u32, u32)) -> anyhow::Result<StillJob> {

@@ -6,6 +6,7 @@ pub mod async_player;
 pub mod mub_import;
 pub mod protocol;
 pub mod stitcher;
+pub mod survey;
 pub mod types;
 
 pub use archive::{
@@ -24,6 +25,7 @@ pub use protocol::{
     parse_skin_from_textures_b64, peek_chunk_coords, unpack_block_pos, unpack_section_pos,
 };
 pub use stitcher::{VirtualClip, VirtualTimelinePlayer};
+pub use survey::{PlayerTrail, Survey, SurveyProgress};
 pub use types::{
     BlockUpdate, ChunkSection, DecodedChunk, EntityEvent, EntityKind, EntitySnapshot,
     FlashbackMetadata, LocalPlayerPov, PlayerProfile, ReplayError, ReplayFrameDelta, ReplayMarker,

@@ -105,6 +105,56 @@ fn tools() -> Vec<Tool> {
             &["commands"],
         ),
         tool(
+            "list_players",
+            "List players",
+            "Lists the players in the recordings of the project, those that are there the longest \
+             first. Reads all recordings, which takes a while the first time.",
+        )
+        .reads(),
+        tool(
+            "follow_player",
+            "Follow a player",
+            "Lets a player carry a camera along. The camera keeps the distance it has to the player \
+             at time_secs, and its keyframes move with the player. Replaces what it followed before.",
+        )
+        .takes(
+            json!({
+                "camera": { "type": "string", "description": "Id or name" },
+                "player": { "type": "string" },
+                "time_secs": { "type": "number", "description": "0 if left out" },
+                "smoothing_secs": {
+                    "type": "number",
+                    "description": "Seconds of video over which the way is evened out, 0 to 60. 1 \
+                                    if left out, timelapses need more",
+                },
+                "turns": { "type": "boolean", "description": "Swing around with the player" },
+                "aims": {
+                    "type": "boolean",
+                    "description": "Keep the player in the middle and in focus. True if left out",
+                },
+            }),
+            &["camera", "player"],
+        ),
+        tool(
+            "skip_idle_time",
+            "Skip idle time",
+            "Replaces the time curve so that the video hurries through parts in which nobody builds \
+             or moves. The length of the video stays. Also tells how the recorded time was spent.",
+        )
+        .takes(
+            json!({
+                "idle_speed": {
+                    "type": "number",
+                    "description": "How many times faster idle time passes than building. 20 if left out",
+                },
+                "walk_speed": {
+                    "type": "number",
+                    "description": "The same for walking around. 2 if left out",
+                },
+            }),
+            &[],
+        ),
+        tool(
             "undo",
             "Undo",
             "Takes back your latest edit. Fails when the user changed something after it.",

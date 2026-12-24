@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use stage_edit::{Applied, Author, EditError, EditGroup, History};
+use stage_session::Recordings;
 use stage_session::render_queue::RenderQueue;
 use stage_session::still::StillJob;
 use stage_session::video_export::ExportInput;
@@ -23,6 +24,7 @@ struct Document {
     /// What the file held when it was read or saved last.
     on_disk: Vec<u8>,
     queue: RenderQueue,
+    recordings: Recordings,
 }
 
 pub struct Headless {
@@ -58,6 +60,7 @@ impl Headless {
                 file,
                 on_disk,
                 queue: queue(),
+                recordings: Recordings::default(),
             },
             dispatcher: Dispatcher::default(),
         })
@@ -79,7 +82,7 @@ impl Headless {
         if let Some(problem) = self.document.queue.take_problem() {
             tracing::warn!("{problem}");
         }
-        self.dispatcher.poll();
+        self.dispatcher.poll(&mut self.document);
     }
 
     /// Answers one request. Exports continue meanwhile.
@@ -149,6 +152,10 @@ impl Host for Document {
 
     fn ffmpeg(&self) -> Option<String> {
         None
+    }
+
+    fn recordings(&mut self) -> &mut Recordings {
+        &mut self.recordings
     }
 
     fn still(&self, time: f64, size: (u32, u32)) -> anyhow::Result<StillJob> {

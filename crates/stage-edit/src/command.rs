@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use stage_types::{
-    CameraInterpolation, CameraKeyframe, CameraMotion, CameraPose, CueLook, EasingKind,
-    LookKeyframe, LookPresetKind, StageProject, TimeRemapPoint, TraceQuality,
-    evaluate_camera_track,
+    CameraFollow, CameraInterpolation, CameraKeyframe, CameraMotion, CameraMove, CameraPose,
+    CueLook, EasingKind, EvaluatedCamera, LookKeyframe, LookPresetKind, StageProject,
+    TimeRemapPoint, TraceQuality, evaluate_camera_track,
 };
 
 /// One change to a project. Cameras are named by id or by their exact name, everything else by id.
@@ -36,6 +36,25 @@ pub enum EditCommand {
     },
     RemoveCamera {
         camera: String,
+    },
+    /// Lets a player carry the camera along, or stops that. The keyframes stay.
+    SetFollow {
+        camera: String,
+        follow: Option<Box<CameraFollow>>,
+    },
+    /// Replaces the keyframes in a span of time with a ready-made move. It starts at what the
+    /// camera shows then, or at `from`, and is about `centre`, the player it follows, or what is
+    /// in focus.
+    AddCameraMove {
+        camera: String,
+        #[serde(rename = "move")]
+        kind: CameraMove,
+        time_secs: f64,
+        duration_secs: f64,
+        #[serde(default)]
+        centre: Option<[f32; 3]>,
+        #[serde(default)]
+        from: Option<KeyValues>,
     },
     /// Adds a keyframe, or changes the one already at that time. Values left out keep following
     /// the camera's path.
@@ -299,6 +318,22 @@ fn at<T>(project: &mut StageProject, time: f64, edit: impl FnOnce(&mut StageProj
     result
 }
 
+fn key_of(camera: &EvaluatedCamera) -> CameraKeyframe {
+    CameraKeyframe {
+        id: String::new(),
+        time_secs: 0.0,
+        position: camera.position,
+        yaw_deg: camera.yaw_deg,
+        pitch_deg: camera.pitch_deg,
+        roll_deg: camera.roll_deg,
+        fov_deg: camera.fov_deg,
+        focal_length_mm: camera.focal_length_mm,
+        focus_distance: camera.focus_distance,
+        aperture_fstop: camera.aperture_fstop,
+        easing: EasingKind::EaseInOut,
+    }
+}
+
 fn set_values(key: &mut CameraKeyframe, values: &KeyValues) -> Result<()> {
     let numbers = [
         values.yaw_deg,
@@ -545,6 +580,62 @@ impl EditCommand {
             Self::RemoveCamera { camera } => {
                 let index = unlocked_camera(project, camera)?;
                 project.delete_camera(index);
+            }
+            Self::SetFollow { camera, follow } => {
+                let index = unlocked_camera(project, camera)?;
+                if let Some(follow) = follow {
+                    check(
+                        (0.0..=60.0).contains(&follow.smoothing_secs)
+                            && follow.anchor.is_finite()
+                            && follow.anchor_yaw_deg.is_finite(),
+                        "smoothing_secs must be between 0 and 60",
+                    )?;
+                }
+                project.camera_tracks[index].follow = follow.as_deref().cloned();
+                selected.camera = Some(project.camera_tracks[index].id.clone());
+            }
+            Self::AddCameraMove {
+                camera,
+                kind,
+                time_secs,
+                duration_secs,
+                centre,
+                from,
+            } => {
+                let index = unlocked_camera(project, camera)?;
+                let time = valid_time(project, *time_secs)?;
+                let end = valid_time(project, *time_secs + *duration_secs)?;
+                let shot = project.camera_shot(&project.camera_tracks[index], time);
+                let mut key = match shot {
+                    Some(shot) => key_of(&shot),
+                    None => {
+                        check(
+                            from.as_ref().is_some_and(|from| from.position.is_some()),
+                            "the camera has no keyframe to start from",
+                        )?;
+                        CameraKeyframe {
+                            focus_distance: 20.0,
+                            ..key_of(&EvaluatedCamera::default())
+                        }
+                    }
+                };
+                if let Some(from) = from {
+                    set_values(&mut key, from)?;
+                }
+                let start = EvaluatedCamera::from(&key);
+                let centre = centre.map_or_else(|| start.focus_point(), Into::into);
+                check(centre.is_finite(), "centre must be finite")?;
+                let added = at(project, time, |project| {
+                    project.add_camera_move(index, *kind, start.into(), centre, end - time)
+                });
+                check(added, "the move needs more time")?;
+                let track = &project.camera_tracks[index];
+                selected.camera = Some(track.id.clone());
+                selected.keyframes = (track.keyframes.iter())
+                    .filter(|key| (time - 1e-6..=end + 1e-6).contains(&key.time_secs))
+                    .map(|key| key.id.clone())
+                    .collect();
+                selected.time_secs = Some(time);
             }
             Self::SetKeyframe {
                 camera,

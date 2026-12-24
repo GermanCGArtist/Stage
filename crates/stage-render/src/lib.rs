@@ -24,15 +24,15 @@ pub use path_tracing::{
     PathTracerBackend, PathTracerConfig, PathTracerFrameParams, PathTracerStats,
 };
 pub use renderer::{
-    HeadlessGpuContext, MAX_FRAME_SAMPLES, StageRenderer, StageViewportCallback, block_on,
-    compute_world_snapped_cascade_vp, generate_per_tile_atlas_mips, paint_callback,
+    FramePasses, HeadlessGpuContext, MAX_FRAME_SAMPLES, StageRenderer, StageViewportCallback,
+    block_on, compute_world_snapped_cascade_vp, generate_per_tile_atlas_mips, paint_callback,
 };
 pub use types::{
     AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, Frustum, GizmoVertex,
     LiveBackends, MAT_FLAG_FOLIAGE, MAT_FLAG_GLASS, MAT_FLAG_LOD, MAT_FLAG_WATER, MeshBufferData,
     MeshKind, NORMAL_NEG_X, NORMAL_NEG_Y, NORMAL_NEG_Z, NORMAL_POS_X, NORMAL_POS_Y, NORMAL_POS_Z,
-    NORMAL_UP_FOLIAGE, PlayerSkinUpload, RenderFrameParams, RendererStats, TerrainVertex,
-    build_camera_gizmos, camera_projection, compute_sun_direction,
+    NORMAL_UP_FOLIAGE, PlayerSkinUpload, RenderFrameParams, RendererStats, ShutterMoment,
+    TerrainVertex, build_camera_gizmos, camera_projection, compute_sun_direction,
 };
 
 #[cfg(test)]
@@ -266,7 +266,7 @@ mod tests {
 
         let proj = StageProject::demo_citadel();
         let gizmos = build_camera_gizmos(
-            &proj.camera_tracks,
+            &proj,
             proj.active_camera_at(10.0).map(|(_, e)| e).as_ref(),
             true,
             true,
@@ -382,6 +382,7 @@ mod tests {
                 skin_hash: None,
                 slim_arms: false,
                 username: None,
+                is_mob: false,
             };
             let (verts, indices) = entities::build_entity_geometry(&[inst], 1.25, &lookup);
             assert_eq!(

@@ -88,6 +88,18 @@ pub fn normalize_output_path(raw_path: &str, codec: VideoCodec) -> String {
         pb.set_extension("mov");
         return pb.to_string_lossy().into_owned();
     }
+    if codec.is_image_sequence() {
+        // The name of a folder.
+        let known = VideoCodec::ALL.map(VideoCodec::extension);
+        let path = PathBuf::from(trimmed);
+        let extension = path.extension().unwrap_or_default().to_string_lossy();
+        if known
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+        {
+            return path.with_extension("").to_string_lossy().into_owned();
+        }
+    }
     trimmed.to_string()
 }
 
@@ -391,7 +403,7 @@ pub fn build_ffmpeg_command(
 }
 
 /// Downsamples an already-converted raw frame buffer into a `320x180` SDR RGBA8 live preview thumbnail.
-fn build_preview_thumbnail(
+pub(crate) fn build_preview_thumbnail(
     raw: &[u8],
     src_w: u32,
     src_h: u32,

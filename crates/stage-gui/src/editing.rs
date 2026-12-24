@@ -39,7 +39,7 @@ impl StageApp {
     }
 
     /// Runs one command for the user. Explains in the status bar why it did not work.
-    fn command(&mut self, label: &str, command: EditCommand) -> Option<Applied> {
+    pub(crate) fn command(&mut self, label: &str, command: EditCommand) -> Option<Applied> {
         match self.apply_edits(&EditGroup::new(label, vec![command]), USER) {
             Ok(applied) => Some(applied),
             Err(error) => {
@@ -98,7 +98,7 @@ impl StageApp {
         changed
     }
 
-    fn camera_id(&self, index: usize) -> String {
+    pub(crate) fn camera_id(&self, index: usize) -> String {
         self.project
             .camera_tracks
             .get(index)
@@ -115,7 +115,7 @@ impl StageApp {
             .unwrap_or_default()
     }
 
-    fn key_index(&self, track: usize, id: &str) -> usize {
+    pub(crate) fn key_index(&self, track: usize, id: &str) -> usize {
         self.project
             .camera_tracks
             .get(track)
@@ -431,7 +431,17 @@ mod tests {
                     path_tracing: available,
                 };
                 show(name, &mut |ui, project| {
-                    show_inspector(ui, &palette, project, &mut tab.clone(), 0, &mut 0, support);
+                    let names = KnownPlayers::Names(vec!["Ann".into()]);
+                    show_inspector(
+                        ui,
+                        &palette,
+                        project,
+                        &mut tab.clone(),
+                        0,
+                        &mut 0,
+                        support,
+                        &names,
+                    );
                 });
             }
         }

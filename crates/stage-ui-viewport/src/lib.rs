@@ -9,7 +9,7 @@ use eframe::egui::{
 use glam::Vec3;
 use stage_types::{
     CameraPose, CameraTrack, EvaluatedCamera, FlyCamState, PreviewMode, RenderMode, StageProject,
-    eval_time_remap_norm, evaluate_camera_shot,
+    eval_time_remap_norm,
 };
 
 use stage_session::session::SessionEngine;
@@ -188,7 +188,7 @@ impl ViewportState {
         if !self.timeline_camera
             && let Some(id) = &self.preview_track_id
             && let Some(track) = project.camera_tracks.iter().find(|track| &track.id == id)
-            && let Some(eval) = evaluate_camera_shot(track, time)
+            && let Some(eval) = project.camera_shot(track, time)
         {
             return Some((track, eval));
         }
@@ -239,6 +239,21 @@ impl ViewportState {
             }
             true
         });
+    }
+
+    /// What the view is about: the middle of an orbit, or else what a camera has in focus.
+    pub fn subject(&self, project: &StageProject) -> Vec3 {
+        if self.manual_orbit_active && !self.timeline_camera {
+            return self.orbit_target;
+        }
+        let pose = self.current_camera_pose(project);
+        let distance = match self.evaluated_camera(project) {
+            Some((_, camera)) if !self.fly_cam_mode || self.timeline_camera => {
+                camera.focus_distance
+            }
+            _ => 24.0,
+        };
+        pose.position + pose.forward() * distance.clamp(2.0, 400.0)
     }
 
     /// Returns the live camera pose currently viewed in the viewport.

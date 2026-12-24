@@ -7,15 +7,15 @@ use eframe::egui::{
     Vec2,
 };
 use stage_types::{
-    StageProject, average_timelapse_speed, effective_speed_multiplier, eval_time_remap_norm,
-    format_replay_hms, format_timecode, output_time_to_replay_tick,
+    StageProject, TimelapseSettings, average_timelapse_speed, effective_speed_multiplier,
+    eval_time_remap_norm, format_replay_hms, format_timecode, output_time_to_replay_tick,
 };
 
 use stage_edit::History;
 use stage_ui::icons::hint;
 use stage_ui::{
-    self as theme, ButtonTone, Icon, Palette, icon_button, icon_button_sized, icon_text_button,
-    with_alpha,
+    self as theme, ButtonTone, Icon, Palette, icon_button, icon_button_sized, icon_menu_button,
+    icon_text_button, with_alpha,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,7 @@ struct Grab {
 pub struct TimelineUiState {
     zoom: f32,
     start_secs: f64,
+    timelapse: TimelapseSettings,
     dragging_remap_idx: Option<usize>,
     dragging_keyframe: Option<(usize, String)>,
     dragging_cut: Option<usize>,
@@ -83,6 +84,7 @@ impl Default for TimelineUiState {
         Self {
             zoom: 1.0,
             start_secs: 0.0,
+            timelapse: TimelapseSettings::default(),
             dragging_remap_idx: None,
             dragging_keyframe: None,
             dragging_cut: None,
@@ -128,6 +130,9 @@ pub enum TimelineAction {
     FollowDirector,
     AddCut,
     AddClip,
+    /// Lets idle time pass quickly.
+    SkipIdleTime(TimelapseSettings),
+    ConstantSpeed,
     SelectClip(usize),
     SelectCameraKeyframe(usize, usize),
 }
@@ -397,6 +402,44 @@ fn show_transport(
         {
             actions.push(TimelineAction::FollowDirector);
         }
+        icon_menu_button(
+            ui,
+            palette,
+            Icon::Gauge,
+            "Speed: hurry through idle time",
+            ButtonTone::Quiet,
+            |ui| {
+                ui.set_min_width(250.0);
+                ui.label("How much faster than building");
+                let settings = &mut state.timelapse;
+                for (name, speed, max) in [
+                    ("Idle time", &mut settings.idle_speed, 200.0),
+                    ("Walking", &mut settings.walk_speed, 20.0),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([70.0, 18.0], egui::Label::new(name));
+                        ui.add(
+                            egui::Slider::new(speed, 1.0..=max)
+                                .logarithmic(true)
+                                .max_decimals(1)
+                                .suffix("×"),
+                        );
+                    });
+                }
+                if ui
+                    .button("Skip idle time")
+                    .on_hover_text("Replaces the speed curve. The video keeps its length")
+                    .clicked()
+                {
+                    actions.push(TimelineAction::SkipIdleTime(state.timelapse));
+                    ui.close_menu();
+                }
+                if ui.button("Constant speed").clicked() {
+                    actions.push(TimelineAction::ConstantSpeed);
+                    ui.close_menu();
+                }
+            },
+        );
         ui.add_enabled_ui(state.selection.is_some(), |ui| {
             let name = state.selection.map_or(
                 "Select a clip, camera, keyframe, cut or cue to delete it",
@@ -902,7 +945,7 @@ fn show_tracks(
         );
 
         // Sampled curve polyline
-        let samples = 72usize;
+        let samples = 240usize;
         let mut pts = Vec::with_capacity(samples + 1);
         for s in 0..=samples {
             let t_sec = start_secs + visible_duration * (s as f64 / samples as f64);
@@ -924,7 +967,12 @@ fn show_tracks(
         }
         p.add(Shape::line(pts, Stroke::new(1.8_f32, palette.bot)));
 
-        // Control point handles
+        // Control point handles, smaller when a curve has many of them
+        let handle = if project.timeline.time_remap.len() > 40 {
+            2.0
+        } else {
+            3.8
+        };
         for (i, pt) in project.timeline.time_remap.iter().enumerate() {
             let x = time_to_x(
                 t2_lane,
@@ -932,7 +980,7 @@ fn show_tracks(
             );
             let y = curve_rect.bottom() - pt.replay_norm as f32 * curve_rect.height();
             let active = state.selection == Some(TimelineSelection::Remap(i));
-            let r = if active { 5.0 } else { 3.8 };
+            let r = if active { 5.0 } else { handle };
             p.rect_filled(
                 Rect::from_center_size(Pos2::new(x, y), Vec2::splat(r * 2.0)),
                 CornerRadius::ZERO,

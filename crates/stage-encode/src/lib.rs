@@ -1,8 +1,10 @@
 //! Stage GPU colorspace conversion, hardware/software FFmpeg probing, and video exporter.
 
+pub mod exr;
 pub mod ffmpeg;
 pub mod probe;
 pub mod readback;
+pub mod sequence;
 
 pub use ffmpeg::{
     ExportJobConfig, ExportProgress, ExportStatus, FfmpegCommandSpec, FfmpegSession, VideoExporter,
@@ -17,6 +19,7 @@ pub use readback::{
     ConversionParams, GpuReadbackRing, PixelOutputFormat, hlg_oetf, pq_eotf, pq_oetf,
     rec709_to_rec2020, rgb_to_ycbcr_bt2020_10bit,
 };
+pub use sequence::{FramePasses, SequenceExporter};
 
 fn background_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let command = std::process::Command::new(program);
@@ -152,6 +155,8 @@ Encoders:
                 output_path: "out_hdr10.mp4".into(),
                 samples: 1,
                 shutter_degrees: 0.0,
+                depth_pass: false,
+                mask_pass: false,
             },
             total_frames: 300,
             peak_nits: 1000.0,
@@ -313,6 +318,8 @@ Encoders:
                     output_path: out_path.to_string_lossy().into_owned(),
                     samples: 1,
                     shutter_degrees: 0.0,
+                    depth_pass: false,
+                    mask_pass: false,
                 },
                 total_frames: frames as u64,
                 peak_nits: look.peak_nits,

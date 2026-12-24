@@ -2,7 +2,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
-use stage_types::{CameraPose, CameraTrack, EvaluatedCamera, LookSettings, evaluate_camera_track};
+use stage_types::{CameraPose, EvaluatedCamera, LookSettings, StageProject, evaluate_camera_track};
 
 /// Normal face IDs encoded in `TerrainVertex::normal_ao_light` bits `0..3`.
 pub const NORMAL_POS_Y: u32 = 0;
@@ -338,6 +338,8 @@ pub struct EntityRenderInstance {
     pub skin_hash: Option<String>,
     pub slim_arms: bool,
     pub username: Option<String>,
+    /// Belongs to the mask of mobs.
+    pub is_mob: bool,
 }
 
 impl Default for EntityRenderInstance {
@@ -357,6 +359,7 @@ impl Default for EntityRenderInstance {
             skin_hash: None,
             slim_arms: false,
             username: None,
+            is_mob: false,
         }
     }
 }
@@ -385,8 +388,9 @@ impl GizmoVertex {
 }
 
 /// Builds 3D camera spline paths, keyframe diamonds, and active camera frustum wireframe lines.
+/// A camera that follows a player is drawn where its shot really goes.
 pub fn build_camera_gizmos(
-    tracks: &[CameraTrack],
+    project: &StageProject,
     active_cam: Option<&EvaluatedCamera>,
     show_splines: bool,
     show_frustum: bool,
@@ -411,7 +415,7 @@ pub fn build_camera_gizmos(
     };
 
     if show_splines {
-        for track in tracks {
+        for track in &project.camera_tracks {
             if !track.visible || track.keyframes.is_empty() {
                 continue;
             }
@@ -423,7 +427,13 @@ pub fn build_camera_gizmos(
                 max_t = max_t.max(kf.time_secs);
 
                 // Keyframe 3D diamond marker
-                let c = kf.position;
+                let c = match &track.follow {
+                    Some(_) => match project.camera_shot(track, kf.time_secs) {
+                        Some(shot) => shot.position,
+                        None => kf.position,
+                    },
+                    None => kf.position,
+                };
                 let r = 1.6_f32;
                 let top = c + Vec3::Y * r;
                 let bot = c - Vec3::Y * r;
@@ -447,7 +457,12 @@ pub fn build_camera_gizmos(
                 let mut prev: Option<Vec3> = None;
                 for i in 0..=steps {
                     let t = min_t + (max_t - min_t) * (i as f64 / steps as f64);
-                    if let Some(eval) = evaluate_camera_track(track, t) {
+                    let eval = if track.follow.is_some() {
+                        project.camera_shot(track, t)
+                    } else {
+                        evaluate_camera_track(track, t)
+                    };
+                    if let Some(eval) = eval {
                         if let Some(p0) = prev {
                             push_line(&mut verts, p0, eval.position, col);
                         }
@@ -503,8 +518,19 @@ pub struct RenderFrameParams {
     pub far_plane: f32,
     /// Anti-aliasing samples per pixel for offscreen frames. The viewport always uses one.
     pub samples: u32,
-    /// Camera and time at even steps while the shutter is open. Empty means no motion blur.
-    pub shutter: Vec<(CameraPose, f32)>,
+    /// Even steps while the shutter is open. Empty means no motion blur.
+    pub shutter: Vec<ShutterMoment>,
+    /// Also draws what [`crate::StageRenderer::frame_passes`] returns.
+    pub passes: bool,
+}
+
+/// What the camera sees at one moment while the shutter is open.
+#[derive(Debug, Clone)]
+pub struct ShutterMoment {
+    pub camera: CameraPose,
+    pub time_secs: f32,
+    /// `None` when nothing moves, so that all moments share [`RenderFrameParams::entities`].
+    pub entities: Option<Vec<EntityRenderInstance>>,
 }
 
 impl Default for RenderFrameParams {
@@ -529,6 +555,7 @@ impl Default for RenderFrameParams {
             far_plane: 4096.0,
             samples: 1,
             shutter: Vec::new(),
+            passes: false,
         }
     }
 }

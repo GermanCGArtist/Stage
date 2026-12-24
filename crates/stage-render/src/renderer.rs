@@ -36,8 +36,9 @@ use crate::shaders::{
 };
 use crate::sky::sky_frame;
 use crate::types::{
-    AtlasUpload, ChunkMeshUpload, Frustum, GizmoVertex, LiveBackends, MeshKind, PlayerSkinUpload,
-    RenderFrameParams, RendererStats, TerrainVertex, reversed_camera_projection,
+    AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, Frustum, GizmoVertex,
+    LiveBackends, MeshKind, PlayerSkinUpload, RenderFrameParams, RendererStats, TerrainVertex,
+    reversed_camera_projection,
 };
 
 const DEFAULT_SHADOW_MAP_SIZE: u32 = 2048;
@@ -200,11 +201,31 @@ struct RenderTargets {
     ray_mask: Option<RayMaskTargets>,
     /// Running sum of a multi-sample frame, created when first needed.
     accumulation: Option<Accumulation>,
+    /// Depth and masks, created when first needed.
+    passes: Option<PassTargets>,
     /// Finest level first.
     bloom: Vec<BloomLevel>,
     bg_scene: wgpu::BindGroup,
     bg_composite: wgpu::BindGroup,
     bg_fxaa: wgpu::BindGroup,
+}
+
+struct PassTargets {
+    depth: wgpu::Texture,
+    masks: wgpu::Texture,
+    masks_view: wgpu::TextureView,
+    distance: [f32; 2],
+}
+
+/// Pictures for compositing that belong to the frame that was rendered last.
+pub struct FramePasses<'a> {
+    /// `Depth32Float` at the middle of every pixel, without blur. Near is 1 and far is 0.
+    pub depth: &'a wgpu::Texture,
+    /// Distance along the view direction is `distance[1] / (depth + distance[0])`.
+    pub distance: [f32; 2],
+    /// `Rgba16Float` with the share of players in red and of mobs in green, as smooth and
+    /// blurred as in the picture.
+    pub masks: &'a wgpu::Texture,
 }
 
 struct Accumulation {
@@ -297,6 +318,10 @@ struct SceneSample {
     texture_footprint: f32,
     /// The first sample also draws the shadows and builds per-frame geometry.
     first: bool,
+    /// Its weight in the masks, or nothing when they are not wanted.
+    mask_weight: Option<f64>,
+    /// Starts new masks.
+    first_mask: bool,
 }
 
 /// Returns a cached 256-entry sRGB u8 -> linear f32 lookup table (avoids per-texel `powf(2.4)`).
@@ -737,6 +762,7 @@ pub struct StageRenderer {
     scene_depth_bgl: wgpu::BindGroupLayout,
     gizmo_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
+    mask_pipeline: wgpu::RenderPipeline,
 
     bloom_bright_pipeline: wgpu::RenderPipeline,
     bloom_down_pipeline: wgpu::RenderPipeline,
@@ -753,6 +779,8 @@ pub struct StageRenderer {
     entity_ib: Option<wgpu::Buffer>,
     entity_ib_cap: u64,
     entity_index_count: u32,
+    /// Players and mobs come first in the index buffer. Where each of them ends.
+    entity_group_ends: [u32; 2],
     particle_vb: Option<wgpu::Buffer>,
     particle_vb_cap: u64,
     particle_ib: Option<wgpu::Buffer>,
@@ -1540,6 +1568,45 @@ impl StageRenderer {
             bind_group_layouts: &[&frame_shadow_bgl, &skin_bgl],
             push_constant_ranges: &[],
         });
+        let add_share = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Constant,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("stage_mask_pipeline"),
+            layout: Some(&particle_layout),
+            vertex: wgpu::VertexState {
+                module: &entity_vertex,
+                entry_point: Some("vs_entity"),
+                buffers: &[EntityVertex::buffer_layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &entity_vertex,
+                entry_point: Some("fs_entity_mask"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState {
+                        color: add_share,
+                        alpha: add_share,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Equal,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
         let particle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("stage_particle_pipeline"),
             layout: Some(&particle_layout),
@@ -1736,6 +1803,7 @@ impl StageRenderer {
             scene_depth_bgl,
             gizmo_pipeline,
             particle_pipeline,
+            mask_pipeline,
             bloom_bright_pipeline,
             bloom_down_pipeline,
             bloom_up_pipeline,
@@ -1750,6 +1818,7 @@ impl StageRenderer {
             entity_ib: None,
             entity_ib_cap: 0,
             entity_index_count: 0,
+            entity_group_ends: [0; 2],
             particle_vb: None,
             particle_vb_cap: 0,
             particle_ib: None,
@@ -2630,7 +2699,7 @@ impl StageRenderer {
             w,
             h,
             wgpu::TextureFormat::Depth32Float,
-            wgpu::TextureUsages::empty(),
+            wgpu::TextureUsages::COPY_SRC,
         );
 
         let scene_depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2764,6 +2833,7 @@ impl StageRenderer {
             scene_depth_bg,
             ray_mask,
             accumulation: None,
+            passes: None,
             bloom,
             bg_scene,
             bg_composite,
@@ -2790,6 +2860,8 @@ impl StageRenderer {
             lens: [0.0; 2],
             texture_footprint: 1.0,
             first: true,
+            mask_weight: None,
+            first_mask: false,
         };
         if frame.look.renderer == RenderMode::PathTracing && self.pt_worker.is_some() {
             self.ensure_targets(device, width, height);
@@ -3099,15 +3171,49 @@ impl StageRenderer {
             let focus = frame.look.path_tracer.dof_focal_distance;
             lens_samples(radius / focus, frame.camera.fov_deg, height)
         }));
-        for index in 0..count {
-            let (camera, time_secs) = frame
-                .shutter
-                .get(index as usize * frame.shutter.len() / count as usize)
-                .copied()
-                .unwrap_or((frame.camera, frame.time_secs));
+        if frame.passes {
+            self.ensure_passes(device, width, height);
+        }
+        let mask_weight = frame.passes.then(|| 1.0 / f64::from(count));
+        // Depth must not be blurred, so it needs a clean picture of its own.
+        let clean = frame.passes && count > 1;
+        if clean {
             let sample = SceneSample {
-                camera,
-                time_secs,
+                camera: frame.camera,
+                time_secs: frame.time_secs,
+                jitter: [0.0; 2],
+                lens: [0.0; 2],
+                texture_footprint: 1.0,
+                first: true,
+                mask_weight: None,
+                first_mask: false,
+            };
+            let mut encoder = device.create_command_encoder(&Default::default());
+            self.encode_scene(
+                device,
+                queue,
+                &mut encoder,
+                width,
+                height,
+                frame,
+                &sample,
+                false,
+                false,
+            );
+            self.copy_depth(&mut encoder);
+            queue.submit(Some(encoder.finish()));
+        }
+        // Shadows and rays are made once, so the middle of the shutter comes first.
+        for (index, step) in (0..count).map(|index| (index, (index + count / 2) % count)) {
+            let moment = frame
+                .shutter
+                .get(step as usize * frame.shutter.len() / count as usize);
+            if let Some(entities) = moment.and_then(|moment| moment.entities.as_ref()) {
+                self.upload_entities(device, queue, entities, frame.time_secs);
+            }
+            let sample = SceneSample {
+                camera: moment.map_or(frame.camera, |moment| moment.camera),
+                time_secs: moment.map_or(frame.time_secs, |moment| moment.time_secs),
                 jitter: if count == 1 {
                     [0.0; 2]
                 } else {
@@ -3118,7 +3224,9 @@ impl StageRenderer {
                     _ => [0.0; 2],
                 },
                 texture_footprint: (1.0 / (count as f32).sqrt()).max(0.3),
-                first: index == 0,
+                first: index == 0 && !clean,
+                mask_weight,
+                first_mask: index == 0,
             };
             // Each sample needs its own uniforms, so each is submitted on its own.
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3135,6 +3243,9 @@ impl StageRenderer {
                 false,
                 false,
             );
+            if frame.passes && !clean {
+                self.copy_depth(&mut encoder);
+            }
             if count > 1 {
                 self.ensure_accumulation(device);
                 let targets = self.targets.as_ref().unwrap();
@@ -3166,6 +3277,120 @@ impl StageRenderer {
                 }
             }
             queue.submit(Some(encoder.finish()));
+        }
+    }
+
+    /// Depth and masks of the last frame, when its [`RenderFrameParams::passes`] was set.
+    pub fn frame_passes(&self) -> Option<FramePasses<'_>> {
+        let passes = self.targets.as_ref()?.passes.as_ref()?;
+        Some(FramePasses {
+            depth: &passes.depth,
+            distance: passes.distance,
+            masks: &passes.masks,
+        })
+    }
+
+    fn ensure_passes(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        self.ensure_targets(device, width, height);
+        let Some(targets) = &mut self.targets else {
+            return;
+        };
+        if targets.passes.is_some() {
+            return;
+        }
+        let make = |label, format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: targets._depth_tex.size(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: usage | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let depth = make(
+            "stage_pass_depth",
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::COPY_DST,
+        );
+        let masks = make(
+            "stage_pass_masks",
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        targets.passes = Some(PassTargets {
+            depth,
+            masks_view: masks.create_view(&Default::default()),
+            masks,
+            distance: [0.0, 1.0],
+        });
+    }
+
+    fn copy_depth(&self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(targets) = &self.targets
+            && let Some(passes) = &targets.passes
+        {
+            encoder.copy_texture_to_texture(
+                targets._depth_tex.as_image_copy(),
+                passes.depth.as_image_copy(),
+                passes.depth.size(),
+            );
+        }
+    }
+
+    /// Adds the visible parts of players and mobs in the depth buffer to the masks.
+    fn encode_masks(&self, encoder: &mut wgpu::CommandEncoder, weight: f64, clear: bool) {
+        let Some(targets) = &self.targets else {
+            return;
+        };
+        let Some(passes) = &targets.passes else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("stage_mask_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &passes.masks_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if clear {
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth_view,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        let [players, mobs] = self.entity_group_ends;
+        let (Some(vb), Some(ib)) = (&self.entity_vb, &self.entity_ib) else {
+            return;
+        };
+        if self.entity_index_count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.mask_pipeline);
+        pass.set_bind_group(0, &self.frame_shadow_bg, &[]);
+        pass.set_bind_group(1, &self.skin_gpu.bind_group, &[]);
+        pass.set_vertex_buffer(0, vb.slice(..));
+        pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+        for (indices, share) in [(0..players, [weight, 0.0]), (players..mobs, [0.0, weight])] {
+            if !indices.is_empty() {
+                pass.set_blend_constant(wgpu::Color {
+                    r: share[0],
+                    g: share[1],
+                    b: 0.0,
+                    a: 0.0,
+                });
+                pass.draw_indexed(indices, 0, 0..1);
+            }
         }
     }
 
@@ -3291,6 +3516,9 @@ impl StageRenderer {
             sample.jitter[1] * 2.0 / h as f32,
             0.0,
         )) * proj;
+        if let Some(passes) = self.targets.as_mut().and_then(|t| t.passes.as_mut()) {
+            passes.distance = [proj.z_axis.z, proj.w_axis.z];
+        }
         let focus = frame.look.path_tracer.dof_focal_distance.max(0.1);
         let view_proj = proj * lens_shift(sample.lens, focus) * view;
         let inv_view_proj = view_proj.inverse();
@@ -3632,6 +3860,9 @@ impl StageRenderer {
             }
         }
 
+        if let Some(weight) = sample.mask_weight {
+            self.encode_masks(encoder, weight, sample.first_mask);
+        }
         self.stats = self.arena.stats(cull_summary);
     }
 
@@ -3653,47 +3884,7 @@ impl StageRenderer {
             queue.write_buffer(&self.shadow_pass_bufs[i], 0, bytemuck::bytes_of(&su));
         }
 
-        // Build per-frame dynamic 64x64 skinned entity buffers (reusing capacity-grown GPU buffers!)
-        if !frame.entities.is_empty() {
-            let (e_verts, e_indices) =
-                build_entity_geometry(&frame.entities, frame.time_secs, &self.skin_gpu.lookup);
-            if !e_verts.is_empty() && !e_indices.is_empty() {
-                let v_bytes = bytemuck::cast_slice(&e_verts);
-                let i_bytes = bytemuck::cast_slice(&e_indices);
-                let v_len = v_bytes.len() as u64;
-                let i_len = i_bytes.len() as u64;
-
-                if v_len > self.entity_vb_cap || self.entity_vb.is_none() {
-                    let cap = v_len.next_power_of_two().max(4096);
-                    self.entity_vb = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("stage_entity_vb"),
-                        size: cap,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }));
-                    self.entity_vb_cap = cap;
-                }
-                if i_len > self.entity_ib_cap || self.entity_ib.is_none() {
-                    let cap = i_len.next_power_of_two().max(2048);
-                    self.entity_ib = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("stage_entity_ib"),
-                        size: cap,
-                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }));
-                    self.entity_ib_cap = cap;
-                }
-                if let (Some(vb), Some(ib)) = (&self.entity_vb, &self.entity_ib) {
-                    queue.write_buffer(vb, 0, v_bytes);
-                    queue.write_buffer(ib, 0, i_bytes);
-                }
-                self.entity_index_count = e_indices.len() as u32;
-            } else {
-                self.entity_index_count = 0;
-            }
-        } else {
-            self.entity_index_count = 0;
-        }
+        self.upload_entities(device, queue, &frame.entities, frame.time_secs);
 
         // Build per-frame context-aware particle billboards (rain, snow, embers, fireflies, dust, leaves, splashes)
         let particle_ctx = self.build_particle_context(frame.camera.position);
@@ -3761,6 +3952,73 @@ impl StageRenderer {
             self.gizmo_vert_count = frame.gizmos.len() as u32;
         } else {
             self.gizmo_vert_count = 0;
+        }
+    }
+
+    fn upload_entities(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entities: &[EntityRenderInstance],
+        time_secs: f32,
+    ) {
+        // Build per-frame dynamic 64x64 skinned entity buffers (reusing capacity-grown GPU buffers!)
+        if !entities.is_empty() {
+            let lookup = &self.skin_gpu.lookup;
+            let group = |player: bool, mob: bool| {
+                let chosen = entities.iter().filter(move |entity| {
+                    let is_player = entity.kind == EntityVisualKind::Player;
+                    is_player == player && (is_player || entity.is_mob == mob)
+                });
+                build_entity_geometry(chosen, time_secs, lookup)
+            };
+            let (mut e_verts, mut e_indices) = group(true, false);
+            self.entity_group_ends = [e_indices.len() as u32; 2];
+            for mob in [true, false] {
+                let (verts, indices) = group(false, mob);
+                let base = e_verts.len() as u32;
+                e_verts.extend(verts);
+                e_indices.extend(indices.iter().map(|index| index + base));
+                if mob {
+                    self.entity_group_ends[1] = e_indices.len() as u32;
+                }
+            }
+            if !e_verts.is_empty() && !e_indices.is_empty() {
+                let v_bytes = bytemuck::cast_slice(&e_verts);
+                let i_bytes = bytemuck::cast_slice(&e_indices);
+                let v_len = v_bytes.len() as u64;
+                let i_len = i_bytes.len() as u64;
+
+                if v_len > self.entity_vb_cap || self.entity_vb.is_none() {
+                    let cap = v_len.next_power_of_two().max(4096);
+                    self.entity_vb = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("stage_entity_vb"),
+                        size: cap,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                    self.entity_vb_cap = cap;
+                }
+                if i_len > self.entity_ib_cap || self.entity_ib.is_none() {
+                    let cap = i_len.next_power_of_two().max(2048);
+                    self.entity_ib = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("stage_entity_ib"),
+                        size: cap,
+                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                    self.entity_ib_cap = cap;
+                }
+                if let (Some(vb), Some(ib)) = (&self.entity_vb, &self.entity_ib) {
+                    queue.write_buffer(vb, 0, v_bytes);
+                    queue.write_buffer(ib, 0, i_bytes);
+                }
+                self.entity_index_count = e_indices.len() as u32;
+            } else {
+                self.entity_index_count = 0;
+            }
+        } else {
+            self.entity_index_count = 0;
         }
     }
 
@@ -3937,7 +4195,13 @@ impl StageRenderer {
         let use_optix =
             frame.look.renderer == stage_types::RenderMode::PathTracing && self.pt_worker.is_some();
         if use_optix {
+            if frame.passes {
+                let mut plain = frame.clone();
+                plain.look.renderer = RenderMode::Raster;
+                self.render_samples(device, queue, w, h, &plain);
+            }
             self.ensure_targets(device, w, h);
+            let mut moment = frame.clone();
             let needed = (w as usize) * (h as usize) * 4;
             let mut buf = std::mem::take(&mut self.pt_upload_buf);
             buf.resize(needed, 0);
@@ -3969,7 +4233,13 @@ impl StageRenderer {
                     frame_index: self.pt_frame_index,
                     accumulate: pass > 0,
                 };
-                match self.render_path_traced_rgba16f(w, h, frame, &mut cfg, &mut buf) {
+                // Players and mobs move between the passes, which adds up to motion blur.
+                let step = accumulated as usize * frame.shutter.len() / max_samples as usize;
+                if let Some(entities) = frame.shutter.get(step).and_then(|at| at.entities.as_ref())
+                {
+                    moment.entities.clone_from(entities);
+                }
+                match self.render_path_traced_rgba16f(w, h, &moment, &mut cfg, &mut buf) {
                     Ok(_) => {
                         accumulated += spp;
                         pass += 1;

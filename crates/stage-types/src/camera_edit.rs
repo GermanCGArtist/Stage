@@ -1,7 +1,7 @@
 use crate::{
     CameraCut, CameraInterpolation, CameraKeyframe, CameraMotion, CameraPose, CameraTrack,
     ClipMarker, EasingKind, StageProject, TimelineConfig, eval_time_remap_norm,
-    evaluate_camera_shot, evaluate_camera_track,
+    evaluate_camera_track,
 };
 
 impl TimelineConfig {
@@ -81,6 +81,7 @@ impl StageProject {
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
             motion: CameraMotion::default(),
+            follow: None,
             keyframes: Vec::new(),
         });
         self.capture_camera_key(index, pose);
@@ -94,13 +95,13 @@ impl StageProject {
     ) -> Option<usize> {
         let time_secs = self.timeline.snap_time(self.timeline.playhead_secs);
         let tolerance = self.timeline.frame_duration() * 0.5;
-        let track = self.camera_tracks.get_mut(track_index)?;
+        let track = self.camera_tracks.get(track_index)?;
         if track.locked {
             return None;
         }
-        // Someone who follows the shot keeps its path, without the shake of this moment.
-        if !track.motion.is_still()
-            && let Some(shot) = evaluate_camera_shot(track, time_secs).map(CameraPose::from)
+        // Someone who watches the shot keeps its path, without the shake of this moment.
+        if (!track.motion.is_still() || track.follow.is_some())
+            && let Some(shot) = self.camera_shot(track, time_secs).map(CameraPose::from)
             && shot.position.distance(pose.position) < 1e-3
             && (shot.yaw_deg - pose.yaw_deg).abs() < 1e-2
             && (shot.pitch_deg - pose.pitch_deg).abs() < 1e-2
@@ -110,7 +111,10 @@ impl StageProject {
                 fov_deg: pose.fov_deg,
                 ..path.into()
             };
+        } else if let Some(follow) = &track.follow {
+            pose = follow.keyframe_pose(self, pose, time_secs);
         }
+        let track = &mut self.camera_tracks[track_index];
 
         if let Some((index, key)) = track
             .keyframes

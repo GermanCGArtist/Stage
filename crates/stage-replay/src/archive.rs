@@ -1300,7 +1300,7 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Result<i32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use zip::ZipWriter;
@@ -1318,7 +1318,11 @@ mod tests {
         }
     }
 
-    fn build_segment(actions: &[&str], snap: &[(i32, &[u8])], ticks: &[(i32, &[u8])]) -> Vec<u8> {
+    pub(crate) fn build_segment(
+        actions: &[&str],
+        snap: &[(i32, &[u8])],
+        ticks: &[(i32, &[u8])],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&FLASHBACK_MAGIC.to_be_bytes());
         write_varint(&mut out, actions.len() as i32);
