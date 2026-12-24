@@ -1069,9 +1069,9 @@ impl CameraInterpolation {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Linear => "LINEAR",
-            Self::CatmullRom => "CATMULL-ROM",
-            Self::CubicBezier => "CUBIC BEZIER",
+            Self::Linear => "Linear",
+            Self::CatmullRom => "Smooth",
+            Self::CubicBezier => "Bezier",
         }
     }
 }
@@ -1096,11 +1096,11 @@ impl EasingKind {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Linear => "LINEAR",
-            Self::EaseIn => "EASE IN",
-            Self::EaseOut => "EASE OUT",
-            Self::EaseInOut => "EASE IN/OUT",
-            Self::Hold => "HOLD",
+            Self::Linear => "Linear",
+            Self::EaseIn => "Ease in",
+            Self::EaseOut => "Ease out",
+            Self::EaseInOut => "Ease both",
+            Self::Hold => "Hold",
         }
     }
 
@@ -1146,12 +1146,12 @@ impl LookPresetKind {
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::CinematicVibrant => "CINEMATIC VIBRANT",
-            Self::GoldenHourHdr => "GOLDEN HOUR HDR",
-            Self::NoonArchitect => "NOON ARCHITECT",
-            Self::MoodyOvercast => "MOODY OVERCAST",
-            Self::NeonNight => "NEON NIGHT",
-            Self::Custom => "CUSTOM GRADE",
+            Self::CinematicVibrant => "Cinematic vibrant",
+            Self::GoldenHourHdr => "Golden hour HDR",
+            Self::NoonArchitect => "Noon architect",
+            Self::MoodyOvercast => "Moody overcast",
+            Self::NeonNight => "Neon night",
+            Self::Custom => "Custom",
         }
     }
 
@@ -1327,10 +1327,10 @@ impl WeatherKind {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Clear => "CLEAR",
-            Self::Rain => "RAIN",
-            Self::Storm => "STORM",
-            Self::Snow => "SNOW",
+            Self::Clear => "Clear",
+            Self::Rain => "Rain",
+            Self::Storm => "Storm",
+            Self::Snow => "Snow",
         }
     }
 }
@@ -1860,10 +1860,10 @@ impl EncodeBackend {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Auto => "AUTO",
+            Self::Auto => "Automatic",
             Self::NvidiaNvenc => "NVIDIA NVENC",
-            Self::AppleVideoToolbox => "APPLE VIDEOTOOLBOX",
-            Self::Software => "SOFTWARE (CPU)",
+            Self::AppleVideoToolbox => "Apple VideoToolbox",
+            Self::Software => "Software (CPU)",
         }
     }
 }
@@ -1884,7 +1884,7 @@ impl ResolutionPreset {
             Self::Fhd1080p => "1080p FHD",
             Self::Qhd1440p => "1440p QHD",
             Self::Uhd4k => "4K UHD",
-            Self::Custom => "CUSTOM",
+            Self::Custom => "Custom",
         }
     }
 }

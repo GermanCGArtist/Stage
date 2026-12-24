@@ -101,17 +101,15 @@ fn ui_camera_section(
     actions: &mut Vec<InspectorAction>,
 ) -> bool {
     let mut changed = false;
-    section_header(ui, "CAMERA / KEYFRAME", palette.player);
+    section_header(ui, "Camera and keyframe", palette.player);
     ui.add_space(3.0);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if theme::term_button_compact(ui, palette, "JUMP TO PLAYER [F]", ButtonTone::Player)
-            .clicked()
-        {
+        if theme::term_button_compact(ui, palette, "Go to player", ButtonTone::Player).clicked() {
             actions.push(InspectorAction::JumpToPlayer);
         }
-        if theme::term_button_compact(ui, palette, "FRAME WORLD", ButtonTone::Secondary).clicked() {
+        if theme::term_button_compact(ui, palette, "Frame world", ButtonTone::Secondary).clicked() {
             actions.push(InspectorAction::FrameWorld);
         }
     });
@@ -140,7 +138,7 @@ fn ui_camera_section(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 theme::term_badge(
                     ui,
-                    &format!("{} KFs", track.keyframes.len()),
+                    &format!("{} keys", track.keyframes.len()),
                     palette.player,
                     palette.player_bg,
                 );
@@ -176,7 +174,7 @@ fn ui_camera_section(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 ui.label(
-                    RichText::new("KF:")
+                    RichText::new("Key")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
@@ -242,7 +240,7 @@ fn ui_camera_section(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(
-                    RichText::new("YAW")
+                    RichText::new("Yaw")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
@@ -256,7 +254,7 @@ fn ui_camera_section(
                     )
                     .changed();
                 ui.label(
-                    RichText::new("PIT")
+                    RichText::new("Pitch")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
@@ -272,14 +270,21 @@ fn ui_camera_section(
                     .changed();
             });
 
-            changed |= prop_slider(ui, palette, "ROLL", &mut kf.roll_deg, -180.0..=180.0, "°");
+            changed |= prop_slider(ui, palette, "Roll", &mut kf.roll_deg, -180.0..=180.0, "°");
 
             // Lens / FOV / DOF
-            changed |= prop_slider(ui, palette, "FOV", &mut kf.fov_deg, 24.0..=110.0, "°");
             changed |= prop_slider(
                 ui,
                 palette,
-                "FOCUS",
+                "View angle",
+                &mut kf.fov_deg,
+                24.0..=110.0,
+                "°",
+            );
+            changed |= prop_slider(
+                ui,
+                palette,
+                "Focus",
                 &mut kf.focus_distance,
                 10.0..=400.0,
                 "m",
@@ -287,7 +292,7 @@ fn ui_camera_section(
             changed |= prop_slider_prefix(
                 ui,
                 palette,
-                "APERT",
+                "Aperture",
                 &mut kf.aperture_fstop,
                 1.4..=16.0,
                 "f/",
@@ -298,7 +303,7 @@ fn ui_camera_section(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 ui.label(
-                    RichText::new("EASE")
+                    RichText::new("Easing")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),

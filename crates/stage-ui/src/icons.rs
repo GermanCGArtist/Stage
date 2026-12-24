@@ -30,6 +30,7 @@ pub enum Icon {
     Sun,
     Globe,
     Eye,
+    EyeOff,
     Map,
     Gauge,
     PanelLeft,
@@ -60,7 +61,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::Play,
         Self::Pause,
         Self::SkipStart,
@@ -82,6 +83,7 @@ impl Icon {
         Self::Sun,
         Self::Globe,
         Self::Eye,
+        Self::EyeOff,
         Self::Map,
         Self::Gauge,
         Self::PanelLeft,
@@ -305,6 +307,11 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.arc((8.0, 13.2), 8.2, 219.0, 321.0);
             pen.arc((8.0, 2.8), 8.2, 39.0, 141.0);
             pen.dot(8.0, 8.0, 2.0);
+        }
+        Icon::EyeOff => {
+            pen.arc((8.0, 13.2), 8.2, 219.0, 321.0);
+            pen.arc((8.0, 2.8), 8.2, 39.0, 141.0);
+            pen.line(&[(3.0, 13.0), (13.0, 3.0)]);
         }
         Icon::Map => {
             pen.outline(&[

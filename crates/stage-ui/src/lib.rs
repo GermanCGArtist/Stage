@@ -1,6 +1,4 @@
-//! ModsUndBots-matched 4-theme terminal design system adapted for Stage.
-//! Zero-radius sharp 1px borders, monospace typography, GPU-tiled 16x16 dot-grid,
-//! semantic color roles, discrete pixel meters, and custom Stage aperture pixel emblem.
+//! Themes, colours and widgets shared by all panels: the graphite default and four alternatives.
 
 pub mod icons;
 
@@ -19,6 +17,7 @@ use eframe::egui::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreset {
     #[default]
+    Graphite,
     SynthTerminal,
     GruvboxPixel,
     TokyoNight,
@@ -26,7 +25,8 @@ pub enum ThemePreset {
 }
 
 impl ThemePreset {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::Graphite,
         Self::SynthTerminal,
         Self::GruvboxPixel,
         Self::TokyoNight,
@@ -36,6 +36,7 @@ impl ThemePreset {
     #[allow(dead_code)]
     pub const fn id(self) -> &'static str {
         match self {
+            Self::Graphite => "graphite",
             Self::SynthTerminal => "synth_terminal",
             Self::GruvboxPixel => "gruvbox_pixel",
             Self::TokyoNight => "tokyo_night",
@@ -48,26 +49,24 @@ impl ThemePreset {
             "gruvbox_pixel" | "gruvbox" => Self::GruvboxPixel,
             "tokyo_night" | "tokyo" => Self::TokyoNight,
             "drafting_paper" | "paper" => Self::DraftingPaper,
-            _ => Self::SynthTerminal,
-        }
-    }
-
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::SynthTerminal => "SYNTH",
-            Self::GruvboxPixel => "GRUV",
-            Self::TokyoNight => "TOKYO",
-            Self::DraftingPaper => "PAPER",
+            "synth_terminal" | "synth" => Self::SynthTerminal,
+            _ => Self::Graphite,
         }
     }
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::SynthTerminal => "SYNTH TERMINAL",
-            Self::GruvboxPixel => "GRUVBOX PIXEL",
-            Self::TokyoNight => "TOKYO NIGHT",
-            Self::DraftingPaper => "DRAFTING PAPER",
+            Self::Graphite => "Graphite",
+            Self::SynthTerminal => "Synth Terminal",
+            Self::GruvboxPixel => "Gruvbox Pixel",
+            Self::TokyoNight => "Tokyo Night",
+            Self::DraftingPaper => "Drafting Paper",
         }
+    }
+
+    /// Themes with a monospace font, sharp corners and upper-case section titles.
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Graphite)
     }
 
     pub const fn is_light(self) -> bool {
@@ -167,6 +166,49 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 impl Palette {
     pub const fn for_preset(preset: ThemePreset) -> Self {
         match preset {
+            ThemePreset::Graphite => Self {
+                preset,
+                bg: Color32::from_rgb(20, 20, 21),
+                panel: Color32::from_rgb(29, 29, 30),
+                surface: Color32::from_rgb(36, 36, 37),
+                raised: Color32::from_rgb(45, 45, 47),
+                hover: Color32::from_rgb(58, 58, 60),
+                border: Color32::from_rgb(47, 47, 49),
+                border_hi: Color32::from_rgb(68, 68, 71),
+                dot: Color32::TRANSPARENT,
+
+                ink: Color32::from_rgb(234, 233, 230),
+                ink_dim: Color32::from_rgb(184, 182, 178),
+                ink_muted: Color32::from_rgb(146, 144, 140),
+
+                focus: Color32::from_rgb(236, 170, 78),
+                focus_bg: rgba(236, 170, 78, 34),
+                on_focus: Color32::from_rgb(28, 20, 8),
+
+                cta_bg: Color32::from_rgb(236, 170, 78),
+                cta_fg: Color32::from_rgb(28, 20, 8),
+
+                bot: Color32::from_rgb(178, 156, 204),
+                bot_bg: rgba(178, 156, 204, 30),
+
+                player: Color32::from_rgb(124, 172, 204),
+                player_bg: rgba(124, 172, 204, 30),
+
+                mr: Color32::from_rgb(138, 186, 140),
+                mr_bg: rgba(138, 186, 140, 30),
+
+                cf: Color32::from_rgb(216, 136, 98),
+                cf_bg: rgba(216, 136, 98, 30),
+
+                warn: Color32::from_rgb(226, 194, 116),
+                warn_bg: rgba(226, 194, 116, 30),
+
+                meta: Color32::from_rgb(192, 180, 158),
+                meta_bg: rgba(192, 180, 158, 26),
+
+                danger: Color32::from_rgb(230, 110, 100),
+                danger_bg: rgba(230, 110, 100, 32),
+            },
             ThemePreset::SynthTerminal => Self {
                 preset,
                 bg: Color32::from_rgb(12, 14, 20),
@@ -361,56 +403,67 @@ impl Palette {
     }
 }
 
-fn install_terminal_fonts_once(ctx: &egui::Context) {
-    let key = Id::new("stage_terminal_fonts_installed_v1");
-    if ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
+/// Loads the first font that exists for the theme: a mono font for the terminal themes, the
+/// system's interface font otherwise.
+fn install_fonts(ctx: &egui::Context, preset: ThemePreset) {
+    let key = Id::new("stage_font_style");
+    if ctx.data(|d| d.get_temp::<bool>(key)) == Some(preset.is_terminal()) {
         return;
     }
-    ctx.data_mut(|d| d.insert_temp(key, true));
+    ctx.data_mut(|d| d.insert_temp(key, preset.is_terminal()));
 
-    let candidates: &[&str] = if cfg!(target_os = "windows") {
-        &[
+    let candidates: &[&str] = match (preset.is_terminal(), std::env::consts::OS) {
+        (true, "windows") => &[
             r"C:\Windows\Fonts\JetBrainsMono-Regular.ttf",
             r"C:\Windows\Fonts\CascadiaMono.ttf",
             r"C:\Windows\Fonts\consola.ttf",
-        ]
-    } else if cfg!(target_os = "macos") {
-        &[
+        ],
+        (true, "macos") => &[
             "/Library/Fonts/JetBrainsMono-Regular.ttf",
             "/System/Library/Fonts/SFNSMono.ttf",
             "/System/Library/Fonts/Menlo.ttc",
-        ]
-    } else {
-        &[
+        ],
+        (true, _) => &[
             "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
             "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
             "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-        ]
+        ],
+        (false, "windows") => &[r"C:\Windows\Fonts\segoeui.ttf"],
+        (false, "macos") => &["/System/Library/Fonts/SFNS.ttf"],
+        (false, _) => &[
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ],
     };
 
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = FontDefinitions::default();
-            fonts.font_data.insert(
-                "stage_mono".to_owned(),
-                Arc::new(FontData::from_owned(bytes)),
-            );
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
-                fam.insert(0, "stage_mono".to_owned());
-            }
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
-                fam.insert(0, "stage_mono".to_owned());
-            }
-            ctx.set_fonts(fonts);
-            break;
-        }
+    let mut fonts = FontDefinitions::default();
+    let found = candidates.iter().find_map(|path| std::fs::read(path).ok());
+    let first = if let Some(bytes) = found {
+        fonts
+            .font_data
+            .insert("stage".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        "stage".to_owned()
+    } else if preset.is_terminal() {
+        "Hack".to_owned()
+    } else {
+        "Ubuntu-Light".to_owned()
+    };
+    // Widgets ask for either family, so the theme decides for both.
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, first.clone());
     }
+    ctx.set_fonts(fonts);
 }
 
 pub fn apply_theme(ctx: &egui::Context, preset: ThemePreset) {
-    install_terminal_fonts_once(ctx);
+    install_fonts(ctx, preset);
 
     let p = Palette::for_preset(preset);
     let mut style = (*ctx.style()).clone();
@@ -424,6 +477,7 @@ pub fn apply_theme(ctx: &egui::Context, preset: ThemePreset) {
     style.spacing.slider_width = 110.0;
     style.animation_time = 0.08;
 
+    let radius = CornerRadius::same(if preset.is_terminal() { 0 } else { 4 });
     let mut visuals = if preset.is_light() {
         egui::Visuals::light()
     } else {
@@ -435,8 +489,8 @@ pub fn apply_theme(ctx: &egui::Context, preset: ThemePreset) {
     visuals.window_fill = p.raised;
     visuals.extreme_bg_color = p.bg;
     visuals.faint_bg_color = p.surface;
-    visuals.window_corner_radius = CornerRadius::ZERO;
-    visuals.menu_corner_radius = CornerRadius::ZERO;
+    visuals.window_corner_radius = radius;
+    visuals.menu_corner_radius = radius;
     visuals.window_stroke = Stroke::new(1.0_f32, p.border_hi);
     visuals.window_shadow = Shadow::NONE;
     visuals.popup_shadow = Shadow::NONE;
@@ -447,31 +501,31 @@ pub fn apply_theme(ctx: &egui::Context, preset: ThemePreset) {
     visuals.widgets.noninteractive.weak_bg_fill = p.bg;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.noninteractive.corner_radius = radius;
 
     visuals.widgets.inactive.bg_fill = p.raised;
     visuals.widgets.inactive.weak_bg_fill = p.raised;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_hi);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.inactive.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.inactive.corner_radius = radius;
 
     visuals.widgets.hovered.bg_fill = p.hover;
     visuals.widgets.hovered.weak_bg_fill = p.hover;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.ink_dim);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.hovered.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.hovered.corner_radius = radius;
 
     visuals.widgets.active.bg_fill = p.focus_bg;
     visuals.widgets.active.weak_bg_fill = p.focus_bg;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.focus);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.active.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.active.corner_radius = radius;
 
     visuals.widgets.open.bg_fill = p.raised;
     visuals.widgets.open.weak_bg_fill = p.raised;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.focus);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.open.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.open.corner_radius = radius;
 
     visuals.selection.bg_fill = p.focus_bg;
     visuals.selection.stroke = Stroke::new(1.0_f32, p.focus);
@@ -521,7 +575,12 @@ pub fn paint_dot_grid_backdrop(ctx: &egui::Context, palette: &Palette) {
     painter.add(Shape::Rect(dot_rect));
 }
 
-/// Sharp 0px-radius terminal box with 1px inside border.
+/// Corner radius of the current theme.
+pub fn radius(ui: &egui::Ui) -> CornerRadius {
+    ui.visuals().widgets.inactive.corner_radius
+}
+
+/// Box with a 1px inside border.
 pub fn term_box<R>(
     ui: &mut egui::Ui,
     bg: Color32,
@@ -532,12 +591,67 @@ pub fn term_box<R>(
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::ZERO)
+        .corner_radius(radius(ui))
         .inner_margin(margin)
         .show(ui, |ui| {
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), add_contents)
                 .inner
         })
+}
+
+/// A dialog over the whole window. Its contents scroll when the window is too short, while the
+/// title and `footer` stay in view. False once it was dismissed.
+pub fn dialog(
+    ctx: &egui::Context,
+    palette: &Palette,
+    id: &str,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut egui::Ui),
+    footer: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let screen = ctx.screen_rect().size();
+    let width = width.min(screen.x - 48.0).max(200.0);
+    let mut close = false;
+    let modal = egui::Modal::new(Id::new(id))
+        .backdrop_color(rgba(0, 0, 0, 150))
+        .frame(
+            egui::Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0_f32, palette.border_hi))
+                .corner_radius(ctx.style().visuals.window_corner_radius)
+                .inner_margin(Margin::same(14)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close =
+                        icon_button(ui, palette, Icon::Close, "Close", "Esc", ButtonTone::Quiet)
+                            .clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(title).size(15.0).strong())
+                                .truncate(),
+                        );
+                    });
+                });
+            });
+            term_divider(ui, palette);
+            egui::ScrollArea::vertical()
+                .id_salt("dialog_body")
+                .max_height((screen.y - 150.0).max(80.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    // Keeps the scroll bar off the contents.
+                    ui.set_width(width - 10.0);
+                    body(ui);
+                });
+            ui.add_space(6.0);
+            term_divider(ui, palette);
+            footer(ui);
+        });
+    !(close || modal.should_close())
 }
 
 /// Standard terminal button.
@@ -645,7 +759,7 @@ pub(crate) fn paint_button_frame(
     };
     ui.painter().rect(
         rect,
-        CornerRadius::ZERO,
+        radius(ui),
         fill,
         Stroke::new(1.0_f32, stroke),
         StrokeKind::Inside,
@@ -703,11 +817,11 @@ pub fn term_badge_bordered(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if bg.a() > 0 {
-            p.rect_filled(rect, CornerRadius::ZERO, bg);
+            p.rect_filled(rect, radius(ui), bg);
         }
         p.rect_stroke(
             rect,
-            CornerRadius::ZERO,
+            radius(ui),
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
@@ -731,10 +845,13 @@ pub fn term_tab(ui: &mut egui::Ui, palette: &Palette, label: &str, active: bool)
         .layout_no_wrap(label.to_string(), font_id.clone(), palette.ink);
     let desired = Vec2::new(measure.size().x + 8.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
+    });
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let col = if active {
+        let col = if active || resp.has_focus() {
             palette.focus
         } else if resp.hovered() {
             palette.ink
@@ -762,7 +879,7 @@ pub fn term_tab(ui: &mut egui::Ui, palette: &Palette, label: &str, active: bool)
     resp
 }
 
-/// Crisp terminal checkbox toggle `[x] label` / `[ ] label`.
+/// Checkbox with a label in the accent colour.
 pub fn term_toggle(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -770,80 +887,54 @@ pub fn term_toggle(
     label: &str,
     accent: Color32,
 ) -> Response {
-    let text = if label.is_empty() {
-        if *on {
-            "[x]".to_string()
-        } else {
-            "[ ]".to_string()
-        }
-    } else if *on {
-        format!("[x] {label}")
-    } else {
-        format!("[ ] {label}")
-    };
-
-    let font_id = egui::FontId::monospace(11.0);
-    let fg = if *on { accent } else { palette.ink_dim };
-    let measure = ui.painter().layout_no_wrap(text, font_id.clone(), fg);
-    let desired = Vec2::new(measure.size().x + 12.0, 22.0);
+    const BOX: f32 = 14.0;
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::monospace(11.0),
+        Color32::PLACEHOLDER,
+    );
+    let desired = Vec2::new(BOX + 6.0 + galley.size().x, 22.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
-
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *on, label)
+    });
 
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let bg = if *on {
-            with_alpha(accent, 28)
-        } else if resp.hovered() {
-            palette.surface
-        } else {
-            Color32::TRANSPARENT
+        let square = Rect::from_center_size(
+            Pos2::new(rect.left() + BOX * 0.5, rect.center().y),
+            Vec2::splat(BOX),
+        );
+        let lit = resp.hovered() || resp.has_focus();
+        let (fill, stroke) = match (*on, lit) {
+            (true, _) => (with_alpha(accent, 40), accent),
+            (false, true) => (palette.hover, palette.ink_dim),
+            (false, false) => (palette.bg, palette.border_hi),
         };
-        let border = if *on {
-            accent
-        } else if resp.hovered() {
-            palette.border_hi
-        } else {
-            palette.border
-        };
-        let draw_fg = if *on {
-            accent
-        } else if resp.hovered() {
-            palette.ink
-        } else {
-            palette.ink_muted
-        };
-
-        if bg.a() > 0 {
-            p.rect_filled(rect, CornerRadius::ZERO, bg);
-        }
-        p.rect_stroke(
-            rect,
-            CornerRadius::ZERO,
-            Stroke::new(1.0_f32, border),
+        ui.painter().rect(
+            square,
+            radius(ui),
+            fill,
+            Stroke::new(1.0_f32, stroke),
             StrokeKind::Inside,
         );
-
-        let draw_text = if label.is_empty() {
-            if *on {
-                "[x]".to_string()
-            } else {
-                "[ ]".to_string()
-            }
-        } else if *on {
-            format!("[x] {label}")
+        if *on {
+            paint_icon(ui.painter(), square.shrink(1.0), Icon::Check, accent);
+        }
+        let ink = if *on || lit {
+            palette.ink
         } else {
-            format!("[ ] {label}")
+            palette.ink_dim
         };
-        let galley = p.layout_no_wrap(draw_text, font_id, draw_fg);
-        p.galley(
-            Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
-            galley,
-            draw_fg,
+        let text = Pos2::new(
+            square.right() + 6.0,
+            rect.center().y - galley.size().y * 0.5,
         );
+        ui.painter().galley(text, galley, ink);
     }
 
     resp
@@ -944,7 +1035,7 @@ pub fn progress_bar(
         ui.allocate_exact_size(Vec2::new(width.max(48.0), height.max(12.0)), Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::ZERO, palette.bg);
+        p.rect_filled(rect, radius(ui), palette.bg);
         match frac {
             Some(f) => {
                 let f = f.clamp(0.0, 1.0);
@@ -954,7 +1045,7 @@ pub fn progress_bar(
                         Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
                         Vec2::new(fill_w, (rect.height() - 2.0).max(1.0)),
                     );
-                    p.rect_filled(fill_rect, CornerRadius::ZERO, with_alpha(accent, 90));
+                    p.rect_filled(fill_rect, radius(ui), with_alpha(accent, 90));
                     let lead_x = fill_rect.right().min(rect.right() - 1.0);
                     p.line_segment(
                         [
@@ -975,13 +1066,13 @@ pub fn progress_bar(
                     Pos2::new(x0, rect.top() + 1.0),
                     Vec2::new(span.min(rect.width() - 2.0), (rect.height() - 2.0).max(1.0)),
                 );
-                p.rect_filled(fill_rect, CornerRadius::ZERO, with_alpha(accent, 110));
+                p.rect_filled(fill_rect, radius(ui), with_alpha(accent, 110));
                 ui.ctx().request_repaint();
             }
         }
         p.rect_stroke(
             rect,
-            CornerRadius::ZERO,
+            radius(ui),
             Stroke::new(1.0_f32, with_alpha(accent, 180)),
             StrokeKind::Inside,
         );
@@ -1001,15 +1092,15 @@ pub fn progress_bar(
     resp
 }
 
-/// Terminal section header: `── TITLE` in uppercase bold monospace.
+/// Section title: `── TITLE` in the terminal themes, plain text otherwise.
 pub fn section_header(ui: &mut egui::Ui, title: &str, accent: Color32) {
-    ui.label(
-        egui::RichText::new(format!("── {}", title.to_uppercase()))
-            .monospace()
-            .size(11.0)
-            .strong()
-            .color(accent),
-    );
+    // The palette is not at hand here, and only terminal themes have sharp corners.
+    let text = if radius(ui) == CornerRadius::ZERO {
+        egui::RichText::new(format!("── {}", title.to_uppercase())).color(accent)
+    } else {
+        egui::RichText::new(title)
+    };
+    ui.label(text.monospace().size(11.5).strong());
 }
 
 /// Crisp 1px horizontal terminal divider.
@@ -1052,7 +1143,8 @@ mod tests {
 
     #[test]
     fn themes_and_stage_icon_valid() {
-        assert_eq!(ThemePreset::ALL.len(), 4);
+        assert_eq!(ThemePreset::ALL.len(), 5);
+        assert_eq!(ThemePreset::from_id("unknown"), ThemePreset::Graphite);
         for preset in ThemePreset::ALL {
             assert_eq!(ThemePreset::from_id(preset.id()), preset);
             let _ = Palette::for_preset(preset);

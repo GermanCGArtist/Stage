@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 
 use stage_ui::ThemePreset;
+use stage_ui_inspector::InspectorTab;
+use stage_ui_left_rail::LeftTab;
 
 /// When `--screenshot` takes its picture.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -25,6 +27,8 @@ pub(crate) struct CliArgs {
     pub export_codec: Option<stage_types::VideoCodec>,
     pub screenshot_path: Option<PathBuf>,
     pub capture_when: CaptureWhen,
+    pub left_tab: Option<LeftTab>,
+    pub inspector_tab: Option<InspectorTab>,
     pub open_zip: Option<PathBuf>,
     pub open_dir: Option<PathBuf>,
     pub open_project: Option<PathBuf>,
@@ -44,6 +48,8 @@ pub(crate) fn parse_cli_args() -> CliArgs {
     let mut export_codec = None;
     let mut screenshot_path = None;
     let mut capture_when = CaptureWhen::default();
+    let mut left_tab = None;
+    let mut inspector_tab = None;
     let mut open_zip = None;
     let mut open_dir = None;
     let mut open_project = None;
@@ -92,6 +98,19 @@ pub(crate) fn parse_cli_args() -> CliArgs {
                     screenshot_path = Some(PathBuf::from(val));
                 }
             }
+            "--tab" => {
+                // Tab names are unique apart from "Look" and "Looks".
+                let name = args.next().unwrap_or_default();
+                let matches = |label: &str| label.eq_ignore_ascii_case(&name);
+                left_tab = LeftTab::ALL
+                    .into_iter()
+                    .find_map(|(tab, label, _)| matches(label).then_some(tab))
+                    .or(left_tab);
+                inspector_tab = InspectorTab::ALL_TABS
+                    .into_iter()
+                    .find_map(|(tab, label, _)| matches(label).then_some(tab))
+                    .or(inspector_tab);
+            }
             "--capture" => {
                 capture_when = match args.next().as_deref() {
                     Some("loading") => CaptureWhen::Loading,
@@ -138,6 +157,8 @@ pub(crate) fn parse_cli_args() -> CliArgs {
         export_codec,
         screenshot_path,
         capture_when,
+        left_tab,
+        inspector_tab,
         open_zip,
         open_dir,
         open_project,

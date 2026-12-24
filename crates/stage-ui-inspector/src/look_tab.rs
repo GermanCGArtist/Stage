@@ -8,7 +8,8 @@ use stage_types::{
 use stage_ui::{self as theme, ButtonTone, Palette};
 
 use crate::widgets::{
-    prop_slider, prop_slider_decimals, prop_slider_prefix, prop_slider_u32, section_header,
+    group_label, prop_slider, prop_slider_decimals, prop_slider_prefix, prop_slider_u32,
+    section_header,
 };
 
 pub(crate) fn ui_look_hdr_section(
@@ -18,7 +19,7 @@ pub(crate) fn ui_look_hdr_section(
     ray_tracing_available: bool,
 ) -> bool {
     let mut changed = false;
-    section_header(ui, "VIBRANT VISUALS & HDR", palette.warn);
+    section_header(ui, "Look and light", palette.warn);
     ui.add_space(3.0);
 
     theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
@@ -36,12 +37,7 @@ pub(crate) fn ui_look_hdr_section(
                 .selectable_value(&mut project.look.style, VisualStyle::Vanilla, "Vanilla")
                 .changed();
         });
-        ui.label(
-            RichText::new("RENDERER")
-                .monospace()
-                .size(10.0)
-                .color(palette.ink_muted),
-        );
+        group_label(ui, palette, "Renderer");
         ui.horizontal_wrapped(|ui| {
             changed |= ui
                 .selectable_value(&mut project.look.renderer, RenderMode::Raster, "Raster")
@@ -61,9 +57,7 @@ pub(crate) fn ui_look_hdr_section(
                         RenderMode::PathTracing,
                         "Path tracing",
                     )
-                    .on_hover_text(
-                        "Full OptiX/CUDA path tracing with AI denoising and optional 2x AI upscale",
-                    )
+                    .on_hover_text("OptiX path tracing with AI denoising")
                     .changed();
             });
         });
@@ -96,27 +90,22 @@ pub(crate) fn ui_look_hdr_section(
                             .changed();
                     });
                     changed |=
-                        prop_slider_u32(ui, palette, "BOUNCE", &mut pt.max_bounces, 1..=8, "");
+                        prop_slider_u32(ui, palette, "Bounces", &mut pt.max_bounces, 1..=8, "");
                     changed |=
-                        prop_slider_u32(ui, palette, "SPP/PASS", &mut pt.spp_per_pass, 1..=16, "");
+                        prop_slider_u32(ui, palette, "Per pass", &mut pt.spp_per_pass, 1..=16, "");
                     changed |=
-                        prop_slider_u32(ui, palette, "SAMPLES", &mut pt.max_samples, 8..=256, "");
+                        prop_slider_u32(ui, palette, "Samples", &mut pt.max_samples, 8..=256, "");
                     ui.add_space(3.0);
-                    ui.label(
-                        RichText::new("DEPTH OF FIELD")
-                            .monospace()
-                            .size(9.5)
-                            .color(palette.ink_muted),
-                    );
+                    group_label(ui, palette, "Depth of field");
                     changed |= ui
-                        .checkbox(&mut pt.dof_enabled, "Enable DOF")
+                        .checkbox(&mut pt.dof_enabled, "Blur by distance")
                         .on_hover_text("Physically-based thin-lens depth of field")
                         .changed();
                     ui.add_enabled_ui(pt.dof_enabled, |ui| {
                         changed |= prop_slider_prefix(
                             ui,
                             palette,
-                            "F-STOP",
+                            "Aperture",
                             &mut pt.dof_f_stop,
                             1.2..=22.0,
                             "f/",
@@ -125,7 +114,7 @@ pub(crate) fn ui_look_hdr_section(
                         changed |= prop_slider(
                             ui,
                             palette,
-                            "FOCUS",
+                            "Focus",
                             &mut pt.dof_focal_distance,
                             1.0..=250.0,
                             "m",
@@ -133,19 +122,14 @@ pub(crate) fn ui_look_hdr_section(
                         changed |= prop_slider_u32(
                             ui,
                             palette,
-                            "BLADES",
+                            "Blades",
                             &mut pt.dof_aperture_blades,
                             0..=12,
                             "",
                         );
                     });
                     ui.add_space(3.0);
-                    ui.label(
-                        RichText::new("SAMPLING & FX")
-                            .monospace()
-                            .size(9.5)
-                            .color(palette.ink_muted),
-                    );
+                    group_label(ui, palette, "Sampling and effects");
                     changed |= ui
                         .checkbox(&mut pt.adaptive_sampling, "Adaptive sampling")
                         .on_hover_text("Stop tracing converged pixels adaptively")
@@ -154,7 +138,7 @@ pub(crate) fn ui_look_hdr_section(
                         changed |= prop_slider_decimals(
                             ui,
                             palette,
-                            "THRESH",
+                            "Threshold",
                             &mut pt.adaptive_threshold,
                             0.002..=0.1,
                             "",
@@ -162,13 +146,19 @@ pub(crate) fn ui_look_hdr_section(
                         );
                     });
                     changed |=
-                        prop_slider(ui, palette, "BLOOM", &mut pt.bloom_intensity, 0.0..=2.0, "");
-                    changed |=
-                        prop_slider(ui, palette, "B-THR", &mut pt.bloom_threshold, 0.2..=5.0, "");
+                        prop_slider(ui, palette, "Bloom", &mut pt.bloom_intensity, 0.0..=2.0, "");
                     changed |= prop_slider(
                         ui,
                         palette,
-                        "CAUSTIC",
+                        "Bloom from",
+                        &mut pt.bloom_threshold,
+                        0.2..=5.0,
+                        "",
+                    );
+                    changed |= prop_slider(
+                        ui,
+                        palette,
+                        "Caustics",
                         &mut pt.caustics_strength,
                         0.0..=2.0,
                         "",
@@ -176,7 +166,7 @@ pub(crate) fn ui_look_hdr_section(
                     changed |= prop_slider_u32(
                         ui,
                         palette,
-                        "FOG STP",
+                        "Fog steps",
                         &mut pt.volumetric_fog_steps,
                         0..=16,
                         "",
@@ -184,7 +174,7 @@ pub(crate) fn ui_look_hdr_section(
                     changed |= prop_slider(
                         ui,
                         palette,
-                        "SHUTTER",
+                        "Shutter",
                         &mut pt.motion_blur_shutter,
                         0.0..=1.0,
                         "",
@@ -212,7 +202,7 @@ pub(crate) fn ui_look_hdr_section(
             changed |= prop_slider(
                 ui,
                 palette,
-                "TIME",
+                "Time",
                 &mut project.look.time_of_day,
                 0.0..=23.999,
                 "h",
@@ -220,12 +210,12 @@ pub(crate) fn ui_look_hdr_section(
             changed |= prop_slider(
                 ui,
                 palette,
-                "RAIN",
+                "Rain",
                 &mut project.look.weather_rain,
                 0.0..=1.0,
                 "",
             );
-            if theme::term_button_compact(ui, palette, "SET SKY CUE", ButtonTone::Focus)
+            if theme::term_button_compact(ui, palette, "Set sky cue", ButtonTone::Focus)
                 .on_hover_text("Keyframe this time and weather at the playhead")
                 .clicked()
             {
@@ -296,7 +286,7 @@ pub(crate) fn ui_look_hdr_section(
                 changed |= prop_slider(
                     ui,
                     palette,
-                    "SUN EL",
+                    "Sun height",
                     &mut project.look.sun_elevation_deg,
                     -80.0..=89.0,
                     "°",
@@ -304,7 +294,7 @@ pub(crate) fn ui_look_hdr_section(
                 changed |= prop_slider(
                     ui,
                     palette,
-                    "SUN AZ",
+                    "Sun direction",
                     &mut project.look.sun_azimuth_deg,
                     0.0..=360.0,
                     "°",
@@ -341,23 +331,23 @@ pub(crate) fn ui_look_hdr_section(
             touched |= prop_slider(
                 ui,
                 palette,
-                "PEAK",
+                "Peak",
                 &mut project.look.peak_nits,
                 200.0..=2000.0,
-                "n",
+                " nits",
             );
             touched |= prop_slider(
                 ui,
                 palette,
-                "EXPOS",
+                "Exposure",
                 &mut project.look.exposure_ev,
                 -2.0..=2.0,
-                "EV",
+                " EV",
             );
             touched |= prop_slider(
                 ui,
                 palette,
-                "VIBR",
+                "Vibrance",
                 &mut project.look.vibrance,
                 0.5..=1.8,
                 "x",
@@ -365,7 +355,7 @@ pub(crate) fn ui_look_hdr_section(
             touched |= prop_slider(
                 ui,
                 palette,
-                "SATUR",
+                "Saturation",
                 &mut project.look.saturation,
                 0.0..=2.0,
                 "x",
@@ -373,7 +363,7 @@ pub(crate) fn ui_look_hdr_section(
             touched |= prop_slider(
                 ui,
                 palette,
-                "CONTR",
+                "Contrast",
                 &mut project.look.contrast,
                 0.5..=1.6,
                 "x",
@@ -381,7 +371,7 @@ pub(crate) fn ui_look_hdr_section(
             touched |= prop_slider(
                 ui,
                 palette,
-                "CLOUDS",
+                "Clouds",
                 &mut project.look.cloud_coverage,
                 0.0..=1.0,
                 "",
@@ -389,7 +379,7 @@ pub(crate) fn ui_look_hdr_section(
             touched |= prop_slider(
                 ui,
                 palette,
-                "DENSITY",
+                "Density",
                 &mut project.look.cloud_density,
                 0.0..=1.0,
                 "",
@@ -397,7 +387,7 @@ pub(crate) fn ui_look_hdr_section(
             touched |= prop_slider(
                 ui,
                 palette,
-                "FOG",
+                "Fog",
                 &mut project.look.fog_density,
                 0.0..=1.0,
                 "",
@@ -406,7 +396,7 @@ pub(crate) fn ui_look_hdr_section(
                 touched |= prop_slider(
                     ui,
                     palette,
-                    "WATER",
+                    "Water",
                     &mut project.look.water_reflection,
                     0.0..=1.0,
                     "",
@@ -415,7 +405,7 @@ pub(crate) fn ui_look_hdr_section(
             touched |= prop_slider(
                 ui,
                 palette,
-                "CAUSTIC",
+                "Caustics",
                 &mut project.look.water_caustics,
                 0.0..=1.0,
                 "",
@@ -423,7 +413,7 @@ pub(crate) fn ui_look_hdr_section(
             touched |= prop_slider(
                 ui,
                 palette,
-                "BLOOM",
+                "Bloom",
                 &mut project.look.bloom_intensity,
                 0.0..=1.0,
                 "",
@@ -437,19 +427,14 @@ pub(crate) fn ui_look_hdr_section(
             ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                ui.label(
-                    RichText::new("TONEMAP")
-                        .monospace()
-                        .size(10.0)
-                        .color(palette.ink_muted),
-                );
+                group_label(ui, palette, "Tone mapping");
                 for tm in TonemapperKind::ALL {
                     let short = match tm {
-                        TonemapperKind::AgxPunchy => "AgX-P",
+                        TonemapperKind::AgxPunchy => "AgX Punchy",
                         TonemapperKind::AgX => "AgX",
                         TonemapperKind::AcesFilmic => "ACES",
-                        TonemapperKind::KhronosPbrNeutral => "PBR-N",
-                        TonemapperKind::ReinhardExtended => "REINH",
+                        TonemapperKind::KhronosPbrNeutral => "PBR Neutral",
+                        TonemapperKind::ReinhardExtended => "Reinhard",
                     };
                     let tone = if project.look.tonemapper == tm {
                         ButtonTone::Focus
@@ -465,23 +450,23 @@ pub(crate) fn ui_look_hdr_section(
             ui.separator();
             ui.label("Lens effects");
             let lens = &mut project.look.lens;
-            changed |= prop_slider(ui, palette, "STREAKS", &mut lens.streaks, 0.0..=1.0, "");
+            changed |= prop_slider(ui, palette, "Streaks", &mut lens.streaks, 0.0..=1.0, "");
             if lens.streaks > 0.0 {
                 changed |= prop_slider(
                     ui,
                     palette,
-                    "ANGLE",
+                    "Angle",
                     &mut lens.streak_angle_deg,
                     0.0..=180.0,
                     "°",
                 );
             }
-            changed |= prop_slider(ui, palette, "FLARES", &mut lens.flares, 0.0..=1.0, "");
-            changed |= prop_slider(ui, palette, "VIGNETTE", &mut lens.vignette, 0.0..=1.0, "");
+            changed |= prop_slider(ui, palette, "Flares", &mut lens.flares, 0.0..=1.0, "");
+            changed |= prop_slider(ui, palette, "Vignette", &mut lens.vignette, 0.0..=1.0, "");
             changed |= prop_slider(
                 ui,
                 palette,
-                "FRINGING",
+                "Fringing",
                 &mut lens.chromatic_aberration,
                 0.0..=1.0,
                 "",
@@ -505,7 +490,7 @@ fn ui_weather_env_section(
 ) -> bool {
     let mut changed = false;
     egui::CollapsingHeader::new(
-        RichText::new("WEATHER & FX")
+        RichText::new("Weather and particles")
             .monospace()
             .size(10.0)
             .strong()
@@ -520,55 +505,29 @@ fn ui_weather_env_section(
                 ui,
                 palette,
                 &mut project.look.particles.enabled,
-                "PARTICLES",
+                "Particles",
                 palette.bot,
             )
-            .on_hover_text("Unified atmospheric particle simulation (OFF by default)")
+            .on_hover_text("Rain, snow, embers and other particles in the air")
             .changed();
-            ui.label(
-                RichText::new(if project.look.particles.enabled {
-                    "ON"
-                } else {
-                    "OFF by default"
-                })
-                .monospace()
-                .size(9.5)
-                .color(if project.look.particles.enabled {
-                    palette.bot
-                } else {
-                    palette.ink_muted
-                }),
-            );
         });
         if project.look.particles.enabled {
             let p = &mut project.look.particles;
-            changed |= prop_slider(ui, palette, "DENSITY", &mut p.density, 0.0..=5.0, "×");
-            changed |= prop_slider_u32(
-                ui,
-                palette,
-                "MAX CNT",
-                &mut p.max_particles,
-                0..=120_000,
-                "",
-            );
+            changed |= prop_slider(ui, palette, "Density", &mut p.density, 0.0..=5.0, "×");
+            changed |= prop_slider_u32(ui, palette, "Limit", &mut p.max_particles, 0..=120_000, "");
             ui.add_space(2.0);
-            changed |= prop_slider(ui, palette, "RAIN", &mut p.rain, 0.0..=2.0, "");
-            changed |= prop_slider(ui, palette, "SNOW", &mut p.snow, 0.0..=2.0, "");
-            changed |= prop_slider(ui, palette, "EMBERS", &mut p.embers, 0.0..=2.0, "");
-            changed |= prop_slider(ui, palette, "FIREFLY", &mut p.fireflies, 0.0..=2.0, "");
-            changed |= prop_slider(ui, palette, "DUST", &mut p.dust, 0.0..=2.0, "");
-            changed |= prop_slider(ui, palette, "LEAVES", &mut p.leaves, 0.0..=2.0, "");
-            changed |= prop_slider(ui, palette, "SPLASH", &mut p.splashes, 0.0..=2.0, "");
+            changed |= prop_slider(ui, palette, "Rain", &mut p.rain, 0.0..=2.0, "");
+            changed |= prop_slider(ui, palette, "Snow", &mut p.snow, 0.0..=2.0, "");
+            changed |= prop_slider(ui, palette, "Embers", &mut p.embers, 0.0..=2.0, "");
+            changed |= prop_slider(ui, palette, "Fireflies", &mut p.fireflies, 0.0..=2.0, "");
+            changed |= prop_slider(ui, palette, "Dust", &mut p.dust, 0.0..=2.0, "");
+            changed |= prop_slider(ui, palette, "Leaves", &mut p.leaves, 0.0..=2.0, "");
+            changed |= prop_slider(ui, palette, "Splashes", &mut p.splashes, 0.0..=2.0, "");
         }
 
         ui.add_space(3.0);
         // Weather
-        ui.label(
-            RichText::new("WEATHER")
-                .monospace()
-                .size(9.5)
-                .color(palette.ink_muted),
-        );
+        group_label(ui, palette, "Weather");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
             for kind in WeatherKind::ALL {
@@ -586,7 +545,7 @@ fn ui_weather_env_section(
         changed |= prop_slider(
             ui,
             palette,
-            "INTENS",
+            "Intensity",
             &mut project.look.weather.intensity,
             0.0..=1.0,
             "",
@@ -594,7 +553,7 @@ fn ui_weather_env_section(
         changed |= prop_slider(
             ui,
             palette,
-            "WETNESS",
+            "Wetness",
             &mut project.look.weather.wetness,
             0.0..=1.0,
             "",
@@ -602,7 +561,7 @@ fn ui_weather_env_section(
         changed |= prop_slider(
             ui,
             palette,
-            "PUDDLES",
+            "Puddles",
             &mut project.look.weather.puddle_coverage,
             0.0..=1.0,
             "",
@@ -610,16 +569,11 @@ fn ui_weather_env_section(
 
         ui.add_space(3.0);
         // Waves
-        ui.label(
-            RichText::new("WAVES")
-                .monospace()
-                .size(9.5)
-                .color(palette.ink_muted),
-        );
+        group_label(ui, palette, "Waves");
         changed |= prop_slider(
             ui,
             palette,
-            "HEIGHT",
+            "Height",
             &mut project.look.waves.height,
             0.0..=2.0,
             "",
@@ -627,7 +581,7 @@ fn ui_weather_env_section(
         changed |= prop_slider(
             ui,
             palette,
-            "CHOP",
+            "Choppiness",
             &mut project.look.waves.choppiness,
             0.0..=2.0,
             "",
@@ -635,7 +589,7 @@ fn ui_weather_env_section(
         changed |= prop_slider(
             ui,
             palette,
-            "SPEED",
+            "Speed",
             &mut project.look.waves.speed,
             0.0..=3.0,
             "×",
@@ -643,16 +597,11 @@ fn ui_weather_env_section(
 
         ui.add_space(3.0);
         // Wind
-        ui.label(
-            RichText::new("WIND")
-                .monospace()
-                .size(9.5)
-                .color(palette.ink_muted),
-        );
+        group_label(ui, palette, "Wind");
         changed |= prop_slider(
             ui,
             palette,
-            "STREN",
+            "Strength",
             &mut project.look.wind.strength,
             0.0..=2.0,
             "",
@@ -660,7 +609,7 @@ fn ui_weather_env_section(
         changed |= prop_slider(
             ui,
             palette,
-            "DIR",
+            "Direction",
             &mut project.look.wind.direction_deg,
             0.0..=360.0,
             "°",
@@ -668,7 +617,7 @@ fn ui_weather_env_section(
         changed |= prop_slider(
             ui,
             palette,
-            "GUST",
+            "Gusts",
             &mut project.look.wind.gustiness,
             0.0..=1.0,
             "",

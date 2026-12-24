@@ -483,6 +483,7 @@ pub fn show_viewport(
     elapsed_secs: f32,
     navigation_enabled: bool,
 ) -> Vec<ViewportAction> {
+    let has_scene = session.is_some();
     let mut actions = Vec::new();
     let avail = ui.available_size();
     let (rect, resp) = ui.allocate_exact_size(avail.max(Vec2::splat(1.0)), Sense::click_and_drag());
@@ -762,7 +763,9 @@ pub fn show_viewport(
         "Director"
     };
     let focal = active_track.map_or(35.0, |(_, e)| e.focal_length_mm);
-    let source = if frozen {
+    let source = if !has_scene {
+        ""
+    } else if frozen {
         " · Paused"
     } else if is_real_replay {
         ""
@@ -780,6 +783,7 @@ pub fn show_viewport(
     let hud = HudStyle {
         fill: hud_bg,
         border: hud_border,
+        radius: theme::radius(ui),
     };
     let tel = &project.telemetry;
     let chunks = tel.chunks_full + tel.chunks_lod;
@@ -817,7 +821,7 @@ pub fn show_viewport(
     if inner.expand(5.0).contains_rect(controls_rect) {
         painter.rect(
             controls_rect,
-            CornerRadius::ZERO,
+            theme::radius(ui),
             hud_bg,
             Stroke::new(1.0_f32, hud_border),
             StrokeKind::Inside,
@@ -830,21 +834,22 @@ pub fn show_viewport(
         show_view_controls(&mut hud_ui, palette, project, state, &mut actions);
     }
 
-    let loaded = format!("{:.0} FPS · {chunks} chunks", tel.fps);
-    hud.plate(
-        &painter,
-        top_free,
-        egui::Align2::RIGHT_TOP,
-        &[
-            format!(
-                "{:.0} FPS · {chunks} chunks ({} full, {} distant)",
-                tel.fps, tel.chunks_full, tel.chunks_lod
-            ),
-            loaded,
-            format!("{:.0} FPS", tel.fps),
-        ],
-        palette.mr,
-    );
+    if has_scene {
+        hud.plate(
+            &painter,
+            top_free,
+            egui::Align2::RIGHT_TOP,
+            &[
+                format!(
+                    "{:.0} FPS · {chunks} chunks ({} full, {} distant)",
+                    tel.fps, tel.chunks_full, tel.chunks_lod
+                ),
+                format!("{:.0} FPS · {chunks} chunks", tel.fps),
+                format!("{:.0} FPS", tel.fps),
+            ],
+            palette.ink_dim,
+        );
+    }
 
     let out_norm = if project.timeline.target_duration_secs > 0.0 {
         (playhead / project.timeline.target_duration_secs).clamp(0.0, 1.0)
@@ -914,6 +919,7 @@ fn fit_aspect_rect(bounds: Rect, target_aspect: f32) -> Rect {
 struct HudStyle {
     fill: Color32,
     border: Color32,
+    radius: CornerRadius,
 }
 
 impl HudStyle {
@@ -940,7 +946,7 @@ impl HudStyle {
             let plate = corner.align_size_within_rect(size, area);
             painter.rect(
                 plate,
-                CornerRadius::ZERO,
+                self.radius,
                 self.fill,
                 Stroke::new(1.0_f32, self.border),
                 StrokeKind::Inside,

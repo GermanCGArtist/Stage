@@ -5,7 +5,7 @@ use stage_types::{RenderMode, StageProject};
 use stage_ui::{self as theme, ButtonTone, Palette};
 
 use crate::InspectorAction;
-use crate::widgets::{prop_slider_u32, section_header};
+use crate::widgets::{group_label, prop_slider_u32, section_header};
 
 pub(crate) fn ui_world_section(
     ui: &mut egui::Ui,
@@ -14,19 +14,14 @@ pub(crate) fn ui_world_section(
     actions: &mut Vec<InspectorAction>,
 ) -> bool {
     let mut changed = false;
-    section_header(ui, "WORLD & STREAMING PERF", palette.mr);
+    section_header(ui, "World", palette.mr);
     ui.add_space(3.0);
 
     theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
         ui.set_width(ui.available_width());
 
         // Saved Minecraft world status & management
-        ui.label(
-            RichText::new("SAVED TERRAIN")
-                .monospace()
-                .size(10.0)
-                .color(palette.ink_muted),
-        );
+        group_label(ui, palette, "Saved terrain");
         if let Some(ref world_path) = project.saved_world {
             let name = world_path
                 .file_name()
@@ -53,20 +48,20 @@ pub(crate) fn ui_world_section(
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-            if theme::term_button_compact(ui, palette, "OPEN WORLD", ButtonTone::Secondary)
+            if theme::term_button_compact(ui, palette, "Open world", ButtonTone::Secondary)
                 .clicked()
             {
                 actions.push(InspectorAction::OpenWorld);
                 changed = true;
             }
             if !project.is_demo_project()
-                && theme::term_button_compact(ui, palette, "ATTACH", ButtonTone::Mr).clicked()
+                && theme::term_button_compact(ui, palette, "Attach", ButtonTone::Mr).clicked()
             {
                 actions.push(InspectorAction::AttachWorld);
                 changed = true;
             }
             if project.saved_world.is_some()
-                && theme::term_button_compact(ui, palette, "REMOVE", ButtonTone::Danger).clicked()
+                && theme::term_button_compact(ui, palette, "Remove", ButtonTone::Danger).clicked()
             {
                 actions.push(InspectorAction::RemoveWorld);
                 changed = true;
@@ -118,7 +113,7 @@ pub(crate) fn ui_world_section(
             ui,
             palette,
             &mut project.world.keep_unloaded_chunks,
-            "Keep Unloaded Chunks",
+            "Keep unloaded chunks",
             palette.mr,
         )
         .changed();
@@ -127,7 +122,7 @@ pub(crate) fn ui_world_section(
             ui,
             palette,
             &mut project.world.distant_horizons_lods,
-            "Distant Horizons LODs",
+            "Simplify distant terrain",
             palette.player,
         )
         .changed();
@@ -136,18 +131,18 @@ pub(crate) fn ui_world_section(
         changed |= prop_slider_u32(
             ui,
             palette,
-            "VRAM",
+            "GPU memory",
             &mut project.world.vram_budget_mb,
             2048..=24576,
-            "MB",
+            " MB",
         );
         changed |= prop_slider_u32(
             ui,
             palette,
-            "RAM",
+            "Memory",
             &mut project.world.ram_budget_mb,
             4096..=65536,
-            "MB",
+            " MB",
         );
         if project.look.renderer != RenderMode::PathTracing {
             let prev_shadow = project.world.shadow_resolution;
@@ -172,7 +167,7 @@ pub(crate) fn ui_world_section(
             }
         } else {
             ui.label(
-                RichText::new("Shadows: ray-traced by Path Tracer (shadow map unused)")
+                RichText::new("The path tracer computes its own shadows")
                     .monospace()
                     .size(9.5)
                     .color(palette.ink_muted),

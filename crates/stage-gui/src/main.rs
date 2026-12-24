@@ -57,6 +57,8 @@ struct StageApp {
     show_preferences: bool,
     left_tab: LeftTab,
     inspector_tab: InspectorTab,
+    /// Selection the inspector last switched its tab for.
+    inspected: Option<TimelineSelection>,
 
     // Selection & playback
     playing: bool,
@@ -137,11 +139,6 @@ impl StageApp {
             }
         }
 
-        let mut export_state = ExportModalState::default();
-        if cli.open_export_modal {
-            export_state.preview_progress = 0.64;
-        }
-
         let preferences = PreferenceStore::load();
         let theme = cli.theme.unwrap_or_else(|| preferences.saved().theme());
         let mut app = Self {
@@ -156,8 +153,9 @@ impl StageApp {
             keep_preferences: cli.screenshot_path.is_none() && cli.benchmark.is_none(),
             preferences,
             show_preferences: cli.open_preferences,
-            left_tab: LeftTab::Clips,
-            inspector_tab: InspectorTab::All,
+            left_tab: cli.left_tab.unwrap_or(LeftTab::Clips),
+            inspector_tab: cli.inspector_tab.unwrap_or(InspectorTab::Camera),
+            inspected: None,
             playing: false,
             selected_clip_idx: 0,
             selected_camera_idx: 0,
@@ -167,7 +165,7 @@ impl StageApp {
             timeline: TimelineUiState::default(),
             updater: updates::Updater::default(),
             show_export_modal: cli.open_export_modal,
-            export_state,
+            export_state: ExportModalState::default(),
             show_mub_modal: cli.open_mub_modal,
             mub_modal_state: MubImportModalState::default(),
             show_minimap: false,
@@ -357,7 +355,6 @@ impl StageApp {
         let (tx, rx) = mpsc::channel();
         self.mub_scan_rx = Some(rx);
         self.mub_modal_state.scan_error = None;
-        self.status_notice = Some("Scanning MUB sessions...".into());
         let spawned = std::thread::Builder::new()
             .name("stage-mub-scan".into())
             .spawn(move || {
@@ -395,9 +392,6 @@ impl StageApp {
                     self.mub_modal_state.sessions = sessions;
                     self.mub_modal_state.scan_error = None;
                     self.mub_scan_rx = None;
-                    if self.status_notice.as_deref() == Some("Scanning MUB sessions...") {
-                        self.status_notice = None;
-                    }
                     ctx.request_repaint();
                 }
                 Ok(Err(err)) => {
@@ -679,6 +673,31 @@ impl StageApp {
             "Created {}",
             self.project.camera_tracks[index].name
         ));
+    }
+
+    /// Shows the settings of whatever was just selected.
+    fn inspect_selection(&mut self) {
+        let selection = self.timeline.selection;
+        if selection == self.inspected {
+            return;
+        }
+        self.inspected = selection;
+        let tab = match selection {
+            Some(
+                TimelineSelection::Camera(_)
+                | TimelineSelection::Key(..)
+                | TimelineSelection::Cut(_),
+            ) => InspectorTab::Camera,
+            Some(TimelineSelection::Sky(_)) => InspectorTab::LookHdr,
+            Some(TimelineSelection::Clip(_)) => {
+                self.left_tab = LeftTab::Clips;
+                return;
+            }
+            Some(TimelineSelection::Remap(_)) | None => return,
+        };
+        if self.inspector_tab != InspectorTab::All {
+            self.inspector_tab = tab;
+        }
     }
 
     fn select_camera(&mut self, track: usize, key: usize, preview: bool) {
@@ -1329,6 +1348,7 @@ impl eframe::App for StageApp {
         }
 
         // 4. Inspector, or its icon strip
+        self.inspect_selection();
         if !solved.inspector.open {
             let picked = side_strip(
                 ctx,
@@ -1412,7 +1432,11 @@ impl eframe::App for StageApp {
         }
 
         // 6. Export Video Modal
-        let caps = self.session.as_ref().map(|s| &s.capabilities);
+        let caps = self
+            .session
+            .as_ref()
+            .filter(|session| !session.is_probing_encoders())
+            .map(|session| &session.capabilities);
         let live_prog = self
             .session
             .as_ref()
