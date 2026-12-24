@@ -295,7 +295,7 @@ fn ui_camera_section(
                 palette,
                 "Focus",
                 &mut kf.focus_distance,
-                10.0..=400.0,
+                0.5..=400.0,
                 "m",
             );
             changed |= prop_slider_prefix(

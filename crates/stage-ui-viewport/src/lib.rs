@@ -601,6 +601,7 @@ pub fn show_viewport(
     }
 
     let camera = state.current_camera_pose(project);
+    let lens = state.evaluated_camera(project).map(|(_, lens)| lens);
     let mut renderer = RenderMode::Raster;
     let mut tod = project
         .effective_look_at(project.timeline.playhead_secs, None)
@@ -612,6 +613,7 @@ pub fn show_viewport(
         let frame_params = eng.prepare_viewport_frame(
             project,
             camera,
+            lens,
             state.orthographic_height(),
             state.show_splines,
             state.show_frustum,

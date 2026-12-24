@@ -11,9 +11,9 @@ use stage_render::{
 };
 use stage_replay::{EntitySnapshot, VirtualTimelinePlayer};
 use stage_types::{
-    CameraPose, ClipSourceKind, ExportSettings, LensEffects, LookPresetKind, LookSettings,
-    RenderMode, SceneVisibility, StageProject, TonemapperKind, VisualStyle, evaluate_camera_track,
-    output_time_to_replay_tick,
+    CameraPose, CameraTrack, ClipSourceKind, EvaluatedCamera, ExportSettings, LensEffects,
+    LookPresetKind, LookSettings, RenderMode, SceneVisibility, StageProject, TonemapperKind,
+    VisualStyle, evaluate_camera_track, output_time_to_replay_tick,
 };
 use stage_world::{SavedWorld, WorldMeshManager};
 
@@ -123,13 +123,21 @@ impl Default for FrameAdjustments {
 }
 
 impl FrameAdjustments {
-    /// The camera at `time` with these adjustments, and the track it belongs to.
-    fn camera_at(&self, project: &StageProject, time: f64) -> (CameraPose, Option<usize>) {
+    fn active_camera<'a>(
+        &self,
+        project: &'a StageProject,
+        time: f64,
+    ) -> Option<(&'a CameraTrack, EvaluatedCamera)> {
         let chosen = self.camera.and_then(|index| {
             let track = project.camera_tracks.get(index)?;
             Some((track, evaluate_camera_track(track, time)?))
         });
-        let active = chosen.or_else(|| project.active_camera_at(time));
+        chosen.or_else(|| project.active_camera_at(time))
+    }
+
+    /// The camera at `time` with these adjustments, and the track it belongs to.
+    fn camera_at(&self, project: &StageProject, time: f64) -> (CameraPose, Option<usize>) {
+        let active = self.active_camera(project, time);
         let track = active.as_ref().and_then(|(track, _)| {
             project
                 .camera_tracks
@@ -500,6 +508,12 @@ impl OffscreenScene {
         };
 
         let mut look = project.effective_look_at(time, sky);
+        look.focus_with(
+            adjustments
+                .active_camera(project, time)
+                .map(|(_, camera)| camera)
+                .as_ref(),
+        );
         adjustments.apply_to_look(&mut look);
         let shutter = adjustments.shutter_path(project, time, &sampling);
         Ok(Some(RenderFrameParams {
@@ -592,6 +606,32 @@ mod tests {
         assert_eq!(sampled.len(), EARLIER_CLIPS);
         assert_eq!((sampled[0], sampled[EARLIER_CLIPS - 1]), (0, 99));
         assert!(sampled.windows(2).all(|pair| pair[1] - pair[0] == 9));
+    }
+
+    #[test]
+    fn focus_follows_the_camera_that_is_shown() {
+        let mut project = StageProject::demo_citadel();
+        for (index, track) in project.camera_tracks.iter_mut().enumerate() {
+            for key in &mut track.keyframes {
+                key.focus_distance = 10.0 + index as f32;
+            }
+        }
+        let shown = |project: &StageProject, camera| {
+            let adjustments = FrameAdjustments {
+                camera: Some(camera),
+                ..Default::default()
+            };
+            let mut look = project.look.clone();
+            let lens = adjustments.active_camera(project, 0.0).map(|(_, c)| c);
+            look.focus_with(lens.as_ref());
+            look.path_tracer.dof_focal_distance
+        };
+        assert_eq!((shown(&project, 0), shown(&project, 1)), (10.0, 11.0));
+        // Projects from before the setting existed keep their fixed focus.
+        let mut saved = serde_json::to_value(&project.look.path_tracer).unwrap();
+        saved.as_object_mut().unwrap().remove("dof_from_camera");
+        project.look.path_tracer = serde_json::from_value(saved).unwrap();
+        assert_eq!(shown(&project, 1), 18.0);
     }
 
     #[test]

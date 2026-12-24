@@ -21,7 +21,9 @@ use stage_render::{
 use stage_replay::{
     AsyncReplayStream, EntityKind, EntitySnapshot, LocalPlayerPov, ReplayFrameDelta,
 };
-use stage_types::{CameraPose, SceneVisibility, StageProject, output_time_to_replay_tick};
+use stage_types::{
+    CameraPose, EvaluatedCamera, SceneVisibility, StageProject, output_time_to_replay_tick,
+};
 use stage_world::{PreparedChunk, WorldMeshManager};
 use tracing::{info, warn};
 
@@ -794,6 +796,7 @@ impl SessionEngine {
         &mut self,
         project: &mut StageProject,
         camera: CameraPose,
+        lens: Option<EvaluatedCamera>,
         orthographic_height: Option<f32>,
         show_splines: bool,
         show_frustum: bool,
@@ -946,6 +949,7 @@ impl SessionEngine {
             self.live_world_tod_hours
                 .map(|tod| (tod, self.live_rain_level)),
         );
+        eff_look.focus_with(lens.as_ref());
         project
             .preview
             .path_tracer

@@ -228,12 +228,52 @@ fn halton(mut index: u32, base: u32) -> f32 {
     result
 }
 
+/// Evenly spread points in a round lens opening.
+fn lens_point(index: u32, radius: f32) -> [f32; 2] {
+    let distance = radius * halton(index + 1, 5).sqrt();
+    let (sin, cos) = (std::f32::consts::TAU * halton(index + 1, 7)).sin_cos();
+    [distance * cos, distance * sin]
+}
+
+/// Moves the camera to a point of the lens opening while the focus plane stays where it is.
+fn lens_shift([right, up]: [f32; 2], focus: f32) -> Mat4 {
+    let mut shift = Mat4::from_translation(Vec3::new(-right, -up, 0.0));
+    shift.z_axis.x = -right / focus;
+    shift.z_axis.y = -up / focus;
+    shift
+}
+
+#[cfg(test)]
+mod lens_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_focus_plane_stays_sharp() {
+        let mut blur = [0.0f32; 3];
+        for index in 0..64 {
+            let point = lens_point(index, 0.2);
+            assert!(point[0].hypot(point[1]) <= 0.2001);
+            let shift = lens_shift(point, 10.0);
+            for (blur, depth) in blur.iter_mut().zip([10.0, 2.0, 200.0]) {
+                let start = Vec3::new(1.0, -2.0, -depth);
+                let seen = shift.transform_point3(start);
+                let moved = (seen - start).truncate().length() / depth;
+                *blur = blur.max(moved);
+            }
+        }
+        assert!(blur[0] < 1e-5, "{blur:?}");
+        assert!(blur[1] > 0.05 && blur[2] > 0.01, "{blur:?}");
+    }
+}
+
 /// One camera sample of a frame.
 struct SceneSample {
     camera: CameraPose,
     time_secs: f32,
     /// Offset in pixels, from -0.5 to 0.5.
     jitter: [f32; 2],
+    /// Position in the lens opening, in blocks to the right and up.
+    lens: [f32; 2],
     texture_footprint: f32,
     /// The first sample also draws the shadows and builds per-frame geometry.
     first: bool,
@@ -2779,6 +2819,7 @@ impl StageRenderer {
             camera: frame.camera,
             time_secs: frame.time_secs,
             jitter: [0.0; 2],
+            lens: [0.0; 2],
             texture_footprint: 1.0,
             first: true,
         };
@@ -3094,6 +3135,10 @@ impl StageRenderer {
                 } else {
                     [halton(index + 1, 2) - 0.5, halton(index + 1, 3) - 0.5]
                 },
+                lens: match frame.look.path_tracer.lens_radius() {
+                    Some(radius) if count > 1 => lens_point(index, radius),
+                    _ => [0.0; 2],
+                },
                 texture_footprint: (1.0 / (count as f32).sqrt()).max(0.3),
                 first: index == 0,
             };
@@ -3268,7 +3313,8 @@ impl StageRenderer {
             sample.jitter[1] * 2.0 / h as f32,
             0.0,
         )) * proj;
-        let view_proj = proj * view;
+        let focus = frame.look.path_tracer.dof_focal_distance.max(0.1);
+        let view_proj = proj * lens_shift(sample.lens, focus) * view;
         let inv_view_proj = view_proj.inverse();
         let frustum = Frustum::from_view_proj(view_proj);
 

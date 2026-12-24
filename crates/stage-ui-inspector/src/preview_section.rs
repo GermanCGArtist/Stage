@@ -132,23 +132,29 @@ fn ui_traced_look(ui: &mut egui::Ui, palette: &Palette, project: &mut StageProje
     let pt = &mut project.look.path_tracer;
     let mut changed = ui.checkbox(&mut pt.dof_enabled, "Depth of field").changed();
     ui.add_enabled_ui(pt.dof_enabled, |ui| {
-        changed |= prop_slider_prefix(
-            ui,
-            palette,
-            "Aperture",
-            &mut pt.dof_f_stop,
-            1.2..=22.0,
-            "f/",
-            1,
-        );
-        changed |= prop_slider(
-            ui,
-            palette,
-            "Focus",
-            &mut pt.dof_focal_distance,
-            1.0..=250.0,
-            "m",
-        );
+        changed |= ui
+            .checkbox(&mut pt.dof_from_camera, "Focus from camera keyframes")
+            .on_hover_text("Aperture and Focus of each camera keyframe, which can change over time")
+            .changed();
+        if !pt.dof_from_camera {
+            changed |= prop_slider_prefix(
+                ui,
+                palette,
+                "Aperture",
+                &mut pt.dof_f_stop,
+                1.2..=22.0,
+                "f/",
+                1,
+            );
+            changed |= prop_slider(
+                ui,
+                palette,
+                "Focus",
+                &mut pt.dof_focal_distance,
+                1.0..=250.0,
+                "m",
+            );
+        }
         changed |= prop_slider_u32(
             ui,
             palette,

@@ -1466,6 +1466,10 @@ pub struct PathTracerSettings {
     pub dof_focal_distance: f32,
     /// Aperture diaphragm blade count (0/circle or polygon blades).
     pub dof_aperture_blades: u32,
+    /// Take aperture and focus from the camera's keyframes. Projects from before this setting
+    /// keep the fixed values above.
+    #[serde(default)]
+    pub dof_from_camera: bool,
     /// Stop tracing converged pixels adaptively.
     pub adaptive_sampling: bool,
     /// Relative noise threshold for adaptive sampling convergence.
@@ -1495,6 +1499,7 @@ impl Default for PathTracerSettings {
             dof_f_stop: 2.8,
             dof_focal_distance: 18.0,
             dof_aperture_blades: 6,
+            dof_from_camera: true,
             adaptive_sampling: true,
             adaptive_threshold: 0.015,
             bloom_intensity: 0.25,
@@ -1506,7 +1511,23 @@ impl Default for PathTracerSettings {
     }
 }
 
+impl PathTracerSettings {
+    /// Radius of the lens opening in blocks, or `None` when everything is in focus.
+    pub fn lens_radius(&self) -> Option<f32> {
+        (self.dof_enabled && self.dof_f_stop > 0.1 && self.dof_focal_distance > 0.1)
+            .then(|| (0.35 / self.dof_f_stop.max(0.25)).min(0.65))
+    }
+}
+
 impl LookSettings {
+    /// Focuses like `camera` does, unless the project uses one fixed focus.
+    pub fn focus_with(&mut self, camera: Option<&EvaluatedCamera>) {
+        if let Some(camera) = camera.filter(|_| self.path_tracer.dof_from_camera) {
+            self.path_tracer.dof_focal_distance = camera.focus_distance;
+            self.path_tracer.dof_f_stop = camera.aperture_fstop;
+        }
+    }
+
     pub fn clock_source(&self) -> ClockSource {
         self.clock.unwrap_or(if self.override_time_of_day {
             ClockSource::Manual
