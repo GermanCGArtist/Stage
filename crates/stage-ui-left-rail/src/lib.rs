@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use stage_types::{LookPresetKind, LookSettings, StageProject, format_bytes, format_replay_hms};
 
-use stage_ui::{self as theme, ButtonTone, Palette};
+use stage_ui::{self as theme, ButtonTone, Icon, Palette, icons::hint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
@@ -18,11 +18,12 @@ pub enum LeftTab {
 }
 
 impl LeftTab {
-    pub const ALL: [(Self, &'static str); 4] = [
-        (Self::Clips, "01 CLIPS"),
-        (Self::Cameras, "02 CAMS"),
-        (Self::Packs, "03 PACKS"),
-        (Self::Looks, "04 LOOKS"),
+    /// Tab, name and icon, in shortcut order from 1.
+    pub const ALL: [(Self, &'static str, Icon); 4] = [
+        (Self::Clips, "Clips", Icon::Film),
+        (Self::Cameras, "Cameras", Icon::Camera),
+        (Self::Packs, "Packs", Icon::Package),
+        (Self::Looks, "Looks", Icon::Sun),
     ];
 }
 
@@ -51,8 +52,11 @@ pub fn show_left_rail(
     // 4-tab terminal strip
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        for (tab, label) in LeftTab::ALL {
-            if theme::term_tab(ui, palette, label, *active_tab == tab).clicked() {
+        for (index, (tab, label, _)) in LeftTab::ALL.into_iter().enumerate() {
+            if theme::term_tab(ui, palette, label, *active_tab == tab)
+                .on_hover_text(hint(label, &(index + 1).to_string()))
+                .clicked()
+            {
                 *active_tab = tab;
             }
         }

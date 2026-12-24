@@ -7,7 +7,7 @@ mod world_tab;
 
 use eframe::egui::{self, Margin, RichText, Vec2};
 use stage_types::{CameraInterpolation, EasingKind, StageProject};
-use stage_ui::{self as theme, ButtonTone, Palette};
+use stage_ui::{self as theme, ButtonTone, Icon, Palette};
 
 use crate::look_tab::ui_look_hdr_section;
 use crate::widgets::{prop_slider, prop_slider_prefix, section_header};
@@ -23,11 +23,11 @@ pub enum InspectorTab {
 }
 
 impl InspectorTab {
-    pub const ALL_TABS: [(Self, &'static str); 4] = [
-        (Self::All, "ALL"),
-        (Self::Camera, "CAM"),
-        (Self::LookHdr, "LOOK/HDR"),
-        (Self::World, "WORLD"),
+    pub const ALL_TABS: [(Self, &'static str, Icon); 4] = [
+        (Self::All, "All", Icon::Menu),
+        (Self::Camera, "Camera", Icon::Camera),
+        (Self::LookHdr, "Look", Icon::Sun),
+        (Self::World, "World", Icon::Globe),
     ];
 }
 
@@ -53,7 +53,7 @@ pub fn show_inspector(
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        for (t, lbl) in InspectorTab::ALL_TABS {
+        for (t, lbl, _) in InspectorTab::ALL_TABS {
             if theme::term_tab(ui, palette, lbl, *tab == t).clicked() {
                 *tab = t;
                 changed = true;

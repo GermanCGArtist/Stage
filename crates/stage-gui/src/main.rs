@@ -3,7 +3,10 @@
 
 mod benchmark;
 mod cli;
+mod layout;
+mod preferences;
 mod startup;
+mod toolbar;
 mod updates;
 
 use std::path::{Path, PathBuf};
@@ -11,8 +14,11 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use cli::{CliArgs, parse_cli_args};
+use layout::{PanelId, Workspace};
+use preferences::PreferenceStore;
+use toolbar::side_strip;
 
-use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{self, Margin, Stroke, Vec2};
 use stage_encode::ExportStatus;
 use stage_session::session::SessionEngine;
 use stage_types::{
@@ -30,6 +36,8 @@ use stage_ui_modals::perf_overlay::{PerfMonitorState, PerfSnapshot, show_perf_mo
 use stage_ui_timeline::{TimelineAction, TimelineSelection, TimelineUiState, show_timeline_dock};
 use stage_ui_viewport::{ViewportAction, ViewportState, show_viewport};
 
+const PROBING_NOTICE: &str = "Checking FFmpeg…";
+
 struct StageApp {
     project: StageProject,
     project_file_path: Option<PathBuf>,
@@ -37,10 +45,14 @@ struct StageApp {
     started_at: Instant,
     theme: ThemePreset,
     theme_applied: Option<ThemePreset>,
+    /// Theme from the command line, which is not saved unless the user picks it again.
+    theme_override: Option<ThemePreset>,
 
-    // Layout toggles
-    show_left_rail: bool,
-    show_right_inspector: bool,
+    workspace: Workspace,
+    preferences: PreferenceStore,
+    /// Scripted runs read preferences but never change them.
+    keep_preferences: bool,
+    show_preferences: bool,
     left_tab: LeftTab,
     inspector_tab: InspectorTab,
 
@@ -124,15 +136,20 @@ impl StageApp {
             export_state.preview_progress = 0.64;
         }
 
+        let preferences = PreferenceStore::load();
+        let theme = cli.theme.unwrap_or_else(|| preferences.saved().theme());
         let mut app = Self {
             project: StageProject::demo_citadel(),
             project_file_path: None,
             session,
             started_at: Instant::now(),
-            theme: cli.theme,
-            theme_applied: Some(cli.theme),
-            show_left_rail: true,
-            show_right_inspector: true,
+            theme,
+            theme_applied: Some(theme),
+            theme_override: cli.theme,
+            workspace: Workspace::new(preferences.saved().layout),
+            keep_preferences: cli.screenshot_path.is_none() && cli.benchmark.is_none(),
+            preferences,
+            show_preferences: cli.open_preferences,
             left_tab: LeftTab::Clips,
             inspector_tab: InspectorTab::All,
             playing: false,
@@ -254,6 +271,17 @@ impl StageApp {
         }
     }
 
+    fn open_new_project(&mut self) {
+        self.rescan_mub_sessions();
+        self.show_mub_modal = true;
+    }
+
+    fn remove_saved_world(&mut self) {
+        let mut project = self.project.clone();
+        project.saved_world = None;
+        self.switch_project(project, self.project_file_path.clone(), false);
+    }
+
     fn open_project_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Open Stage Project (.stage.json)")
@@ -342,7 +370,7 @@ impl StageApp {
         if let Some(eng) = &mut self.session {
             eng.reprobe_encoders_async(custom_ffmpeg_path);
             self.export_state.invalidate_cache();
-            self.status_notice = Some("Probing FFmpeg encoders...".into());
+            self.status_notice = Some(PROBING_NOTICE.into());
         }
     }
 
@@ -400,8 +428,11 @@ impl StageApp {
         if let Some(eng) = &mut self.session {
             if eng.poll_encoder_probe() {
                 self.export_state.invalidate_cache();
-                self.status_notice =
-                    Some(format!("Probed FFmpeg: {}", eng.capabilities.ffmpeg_path));
+                // Finding FFmpeg at startup is not news; a check the user asked for is.
+                if self.status_notice.as_deref() == Some(PROBING_NOTICE) {
+                    self.status_notice =
+                        Some(format!("FFmpeg found: {}", eng.capabilities.ffmpeg_path));
+                }
                 ctx.request_repaint();
             } else if eng.is_probing_encoders() {
                 ctx.request_repaint();
@@ -935,6 +966,7 @@ impl StageApp {
         if ctx.wants_keyboard_input()
             || self.viewport.walk_active()
             || self.updater.open
+            || self.show_preferences
             || self.timeline.is_grabbing()
         {
             return;
@@ -956,6 +988,27 @@ impl StageApp {
                 self.save_project_dialog(i.modifiers.shift);
                 return;
             }
+            if i.modifiers.command {
+                for (key, id) in [
+                    (egui::Key::Num1, PanelId::Rail),
+                    (egui::Key::Num2, PanelId::Timeline),
+                    (egui::Key::Num3, PanelId::Inspector),
+                ] {
+                    if i.key_pressed(key) && !self.viewport.pointer_over_viewport {
+                        self.workspace.toggle(id);
+                    }
+                }
+                if i.key_pressed(egui::Key::N) {
+                    self.open_new_project();
+                }
+                if i.key_pressed(egui::Key::E) {
+                    self.show_export_modal = true;
+                }
+                if i.key_pressed(egui::Key::Comma) {
+                    self.show_preferences = true;
+                }
+                return;
+            }
             if i.key_pressed(egui::Key::Escape) {
                 self.show_export_modal = false;
                 self.show_mub_modal = false;
@@ -974,6 +1027,9 @@ impl StageApp {
             }
             if i.key_pressed(egui::Key::F) {
                 self.jump_to_next_player();
+            }
+            if i.key_pressed(egui::Key::M) {
+                self.toggle_map();
             }
         });
     }
@@ -1003,7 +1059,7 @@ impl StageApp {
         });
         if let Some(tab) = tab {
             self.left_tab = tab;
-            self.show_left_rail = true;
+            self.workspace.show(PanelId::Rail);
             ctx.request_repaint();
         }
     }
@@ -1078,6 +1134,10 @@ impl eframe::App for StageApp {
     }
 
     fn on_exit(&mut self) {
+        if self.keep_preferences {
+            let current = self.current_preferences();
+            self.preferences.flush(&current);
+        }
         self.shutdown();
     }
 
@@ -1149,346 +1209,7 @@ impl eframe::App for StageApp {
             ctx.request_repaint();
         }
 
-        // 1. Top Studio Bar
-        egui::TopBottomPanel::top("stage_top_bar")
-            .exact_height(42.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.panel)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::ZERO)
-                    .inner_margin(Margin::symmetric(10, 6)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    // Allocate right-to-left controls first so `project.name` truncates cleanly
-                    // in whatever left-side space remains.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-
-                        if theme::term_button(ui, &palette, "EXPORT VIDEO", ButtonTone::Cta)
-                            .clicked()
-                        {
-                            self.show_export_modal = true;
-                        }
-
-                        theme::term_badge(
-                            ui,
-                            self.project.look.hdr_mode.short_badge(),
-                            palette.warn,
-                            palette.warn_bg,
-                        );
-
-                        ui.add_space(2.0);
-                        theme::term_menu_button(
-                            ui,
-                            &palette,
-                            &format!("THEME: {}", self.theme.short_label()),
-                            ButtonTone::Secondary,
-                            |ui| {
-                                for preset in ThemePreset::ALL {
-                                    if ui
-                                        .selectable_value(&mut self.theme, preset, preset.name())
-                                        .clicked()
-                                    {
-                                        ui.close_menu();
-                                    }
-                                }
-                            },
-                        )
-                        .response
-                        .on_hover_text("Switch terminal color theme");
-
-                        ui.add_space(2.0);
-                        let r_tone = if self.show_right_inspector {
-                            ButtonTone::Secondary
-                        } else {
-                            ButtonTone::Subtle
-                        };
-                        if theme::term_button_compact(ui, &palette, "INSP", r_tone).clicked() {
-                            self.show_right_inspector = !self.show_right_inspector;
-                        }
-                        let l_tone = if self.show_left_rail {
-                            ButtonTone::Secondary
-                        } else {
-                            ButtonTone::Subtle
-                        };
-                        if theme::term_button_compact(ui, &palette, "RAIL", l_tone).clicked() {
-                            self.show_left_rail = !self.show_left_rail;
-                        }
-                        let perf_tone = if self.show_perf_monitor {
-                            ButtonTone::Mr
-                        } else {
-                            ButtonTone::Subtle
-                        };
-                        if theme::term_button_compact(ui, &palette, "PERF", perf_tone)
-                            .on_hover_text("Toggle live Performance Monitor overlay")
-                            .clicked()
-                        {
-                            self.show_perf_monitor = !self.show_perf_monitor;
-                        }
-                        let map_tone = if self.show_minimap {
-                            ButtonTone::Player
-                        } else {
-                            ButtonTone::Subtle
-                        };
-                        if theme::term_button_compact(ui, &palette, "MAP", map_tone)
-                            .on_hover_text("Toggle interactive World Minimap (click to teleport)")
-                            .clicked()
-                        {
-                            self.show_minimap = !self.show_minimap;
-                            if self.show_minimap {
-                                self.minimap_last_refresh =
-                                    Instant::now() - std::time::Duration::from_secs(10);
-                            }
-                        }
-
-                        ui.add_space(2.0);
-                        theme::term_menu_button(
-                            ui,
-                            &palette,
-                            "VISIBILITY",
-                            ButtonTone::Secondary,
-                            |ui| {
-                                ui.checkbox(&mut self.project.visibility.players, "Players");
-                                ui.checkbox(&mut self.project.visibility.mobs, "Mobs");
-                                ui.checkbox(
-                                    &mut self.project.visibility.other_entities,
-                                    "Items, vehicles and other entities",
-                                );
-                            },
-                        )
-                        .response
-                        .on_hover_text("Applies to the viewport and video export");
-                        let (update_label, update_tone) = if self.updater.available() {
-                            ("UPDATE", ButtonTone::Focus)
-                        } else {
-                            ("UPDATES", ButtonTone::Secondary)
-                        };
-                        if theme::term_button_compact(ui, &palette, update_label, update_tone)
-                            .on_hover_text("Check GitHub for a new version of Stage")
-                            .clicked()
-                        {
-                            self.updater.open = true;
-                        }
-                        if theme::term_button_compact(ui, &palette, "SAVE", ButtonTone::Secondary)
-                            .on_hover_text("Save Stage project (.stage.json) [Ctrl+S]")
-                            .clicked()
-                        {
-                            self.save_project_dialog(false);
-                        }
-                        if theme::term_button_compact(ui, &palette, "NEW", ButtonTone::Focus)
-                            .on_hover_text("Start a new project from a Flashback replay")
-                            .clicked()
-                        {
-                            self.rescan_mub_sessions();
-                            self.show_mub_modal = true;
-                        }
-                        if theme::term_button_compact(ui, &palette, "OPEN", ButtonTone::Secondary)
-                            .on_hover_text("Open Stage project (.stage.json) [Ctrl+O]")
-                            .clicked()
-                        {
-                            self.open_project_dialog();
-                        }
-                        theme::term_menu_button(
-                            ui,
-                            &palette,
-                            "WORLD",
-                            ButtonTone::Secondary,
-                            |ui| {
-                                if ui.button("Open world as new project…").clicked() {
-                                    ui.close_menu();
-                                    self.browse_world_folder(false);
-                                }
-                                let can_attach = !self.project.is_demo_project();
-                                if ui
-                                    .add_enabled(
-                                        can_attach,
-                                        egui::Button::new("Attach saved terrain…"),
-                                    )
-                                    .clicked()
-                                {
-                                    ui.close_menu();
-                                    self.browse_world_folder(true);
-                                }
-                                if let Some(path) = self.project.saved_world.as_ref() {
-                                    ui.label(
-                                        path.file_name()
-                                            .unwrap_or(path.as_os_str())
-                                            .to_string_lossy(),
-                                    )
-                                    .on_hover_text(path.display().to_string());
-                                    if ui.button("Remove saved terrain").clicked() {
-                                        ui.close_menu();
-                                        let mut project = self.project.clone();
-                                        project.saved_world = None;
-                                        self.switch_project(
-                                            project,
-                                            self.project_file_path.clone(),
-                                            false,
-                                        );
-                                    }
-                                }
-                            },
-                        );
-
-                        // Remaining left-to-right space: logo, version, truncated project name, status badges
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            theme::paint_stage_emblem(ui, &palette, 24.0);
-                            ui.label(
-                                RichText::new("STAGE")
-                                    .monospace()
-                                    .size(15.0)
-                                    .strong()
-                                    .color(palette.ink),
-                            );
-                            theme::term_badge_bordered(
-                                ui,
-                                concat!(
-                                    "v",
-                                    env!("CARGO_PKG_VERSION"),
-                                    " ",
-                                    env!("STAGE_REVISION")
-                                ),
-                                palette.ink_muted,
-                                palette.bg,
-                                palette.border,
-                            );
-                            ui.label(
-                                RichText::new("/")
-                                    .monospace()
-                                    .size(13.0)
-                                    .color(palette.border_hi),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&self.project.name)
-                                        .monospace()
-                                        .size(12.5)
-                                        .strong()
-                                        .color(palette.ink_dim),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&self.project.name);
-                            theme::term_badge(
-                                ui,
-                                &format!("MC {}", self.project.mc_version),
-                                palette.mr,
-                                palette.mr_bg,
-                            );
-
-                            if let Some(eng) = &self.session {
-                                let (loaded, target) = eng.world_loading_progress();
-                                let streaming = eng.is_streaming();
-                                if streaming && target > 0 {
-                                    let frac =
-                                        (loaded as f32 / target.max(1) as f32).clamp(0.0, 1.0);
-                                    theme::progress_bar(
-                                        ui,
-                                        &palette,
-                                        Some(frac),
-                                        &format!("CH {loaded}/{target}"),
-                                        palette.player,
-                                        112.0,
-                                        18.0,
-                                    );
-                                    ctx.request_repaint();
-                                } else if streaming {
-                                    theme::progress_bar(
-                                        ui,
-                                        &palette,
-                                        None,
-                                        "STREAMING",
-                                        palette.player,
-                                        96.0,
-                                        18.0,
-                                    );
-                                    ctx.request_repaint();
-                                }
-
-                                // Background tasks (pack reload / MUB scan / encoder probe)
-                                let bg_label = if self.pack_reload_rx.is_some() {
-                                    Some("PACKS")
-                                } else if self.mub_scan_rx.is_some() {
-                                    Some("SCANNING")
-                                } else if eng.is_probing_encoders() {
-                                    Some("FFMPEG")
-                                } else {
-                                    None
-                                };
-                                if let Some(lbl) = bg_label {
-                                    theme::progress_bar(
-                                        ui,
-                                        &palette,
-                                        None,
-                                        lbl,
-                                        palette.meta,
-                                        84.0,
-                                        18.0,
-                                    );
-                                    ctx.request_repaint();
-                                }
-
-                                // Active video export progress
-                                if let Some(job) = &eng.active_export
-                                    && matches!(
-                                        job.last_progress.status,
-                                        ExportStatus::Preparing
-                                            | ExportStatus::Encoding
-                                            | ExportStatus::Finalizing
-                                    )
-                                {
-                                    let total = job.last_progress.total_frames.max(1);
-                                    let cur = job.last_progress.frame.min(total);
-                                    let frac = (cur as f32 / total as f32).clamp(0.0, 1.0);
-                                    theme::progress_bar(
-                                        ui,
-                                        &palette,
-                                        Some(frac),
-                                        &format!("EXP {:.0}%", frac * 100.0),
-                                        palette.warn,
-                                        88.0,
-                                        18.0,
-                                    );
-                                }
-                            }
-                            if self.project.look.renderer == stage_types::RenderMode::PathTracing
-                                && let Some((cur, total)) = self
-                                    .session
-                                    .as_ref()
-                                    .and_then(|s| s.renderer.lock().pt_progress())
-                            {
-                                let pct = (cur as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-                                let label = if cur >= total {
-                                    format!("PT {cur}/{total} · Done")
-                                } else {
-                                    format!("PT {cur}/{total} · {:.0}%", pct * 100.0)
-                                };
-                                theme::progress_bar(
-                                    ui,
-                                    &palette,
-                                    Some(pct),
-                                    &label,
-                                    if cur >= total {
-                                        palette.mr
-                                    } else {
-                                        palette.focus
-                                    },
-                                    122.0,
-                                    18.0,
-                                );
-                                if cur < total {
-                                    ctx.request_repaint();
-                                }
-                            }
-                        });
-                    });
-                });
-            });
+        self.show_toolbar(ctx, &palette);
 
         if let Some(msg) = self.status_notice.clone() {
             let mut dismiss = false;
@@ -1532,19 +1253,17 @@ impl eframe::App for StageApp {
             }
         }
 
-        // 2. Bottom NLE Timeline Dock
-        let dock_max_h = (ctx.screen_rect().height() - 260.0).max(300.0);
+        // 2. Panels: the viewport has priority, see `layout`.
+        let solved = self.workspace.solve(ctx.available_rect().size());
+        let panel_frame = |margin| {
+            egui::Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .inner_margin(margin)
+        };
         egui::TopBottomPanel::bottom("stage_timeline_dock")
-            .resizable(true)
-            .default_height(344.0_f32.min(dock_max_h))
-            .height_range(300.0..=dock_max_h)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.panel)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::ZERO)
-                    .inner_margin(Margin::symmetric(10, 8)),
-            )
+            .exact_height(solved.timeline.size)
+            .frame(panel_frame(Margin::symmetric(10, 8)))
             .show(ctx, |ui| {
                 let actions = show_timeline_dock(
                     ui,
@@ -1557,8 +1276,15 @@ impl eframe::App for StageApp {
                     !self.show_export_modal
                         && !self.show_mub_modal
                         && !self.updater.open
+                        && !self.show_preferences
                         && !self.viewport.walk_active(),
+                    !solved.timeline.open,
                 );
+                if solved.timeline.open {
+                    let panel = ui.max_rect().expand2(Vec2::new(10.0, 8.0));
+                    self.workspace
+                        .splitter(ui, panel, PanelId::Timeline, solved.timeline);
+                }
                 for act in actions {
                     match act {
                         TimelineAction::TogglePlay => self.toggle_play(),
@@ -1593,10 +1319,6 @@ impl eframe::App for StageApp {
                         }
                         TimelineAction::AddCut => self.add_cut_at_playhead(),
                         TimelineAction::AddClip => self.browse_add_clip_dialog(),
-                        TimelineAction::ImportMub => {
-                            self.rescan_mub_sessions();
-                            self.show_mub_modal = true;
-                        }
                         TimelineAction::SelectClip(i) => {
                             self.selected_clip_idx = i;
                             self.left_tab = LeftTab::Clips;
@@ -1609,18 +1331,24 @@ impl eframe::App for StageApp {
                 }
             });
 
-        // 3. Collapsible Left Rail
-        if self.show_left_rail {
+        // 3. Left rail, or its icon strip
+        if !solved.rail.open {
+            let picked = side_strip(
+                ctx,
+                &palette,
+                PanelId::Rail,
+                LeftTab::ALL,
+                panel_frame(Margin::same(8)),
+            );
+            if let Some(tab) = picked {
+                self.left_tab = tab;
+                self.workspace.show(PanelId::Rail);
+            }
+        } else {
             egui::SidePanel::left("stage_left_rail")
-                .exact_width(276.0)
+                .exact_width(solved.rail.size)
                 .resizable(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(palette.panel)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::ZERO)
-                        .inner_margin(Margin::same(8)),
-                )
+                .frame(panel_frame(Margin::same(8)))
                 .show(ctx, |ui| {
                     let actions = show_left_rail(
                         ui,
@@ -1630,13 +1358,13 @@ impl eframe::App for StageApp {
                         &mut self.selected_clip_idx,
                         &mut self.selected_camera_idx,
                     );
+                    let panel = ui.max_rect().expand(8.0);
+                    self.workspace
+                        .splitter(ui, panel, PanelId::Rail, solved.rail);
                     for act in actions {
                         match act {
                             LeftRailAction::AddClip => self.browse_add_clip_dialog(),
-                            LeftRailAction::ImportFromMub => {
-                                self.rescan_mub_sessions();
-                                self.show_mub_modal = true;
-                            }
+                            LeftRailAction::ImportFromMub => self.open_new_project(),
                             LeftRailAction::AddResourcePackZip => {
                                 self.browse_add_resource_pack_dialog();
                             }
@@ -1661,18 +1389,24 @@ impl eframe::App for StageApp {
                 });
         }
 
-        // 4. Collapsible Right Inspector
-        if self.show_right_inspector {
+        // 4. Inspector, or its icon strip
+        if !solved.inspector.open {
+            let picked = side_strip(
+                ctx,
+                &palette,
+                PanelId::Inspector,
+                InspectorTab::ALL_TABS,
+                panel_frame(Margin::same(8)),
+            );
+            if let Some(tab) = picked {
+                self.inspector_tab = tab;
+                self.workspace.show(PanelId::Inspector);
+            }
+        } else {
             egui::SidePanel::right("stage_right_inspector")
-                .exact_width(296.0)
+                .exact_width(solved.inspector.size)
                 .resizable(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(palette.panel)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::ZERO)
-                        .inner_margin(Margin::same(8)),
-                )
+                .frame(panel_frame(Margin::same(8)))
                 .show(ctx, |ui| {
                     let insp_acts = show_inspector(
                         ui,
@@ -1686,17 +1420,16 @@ impl eframe::App for StageApp {
                             r.supports_ray_tracing() || r.supports_path_tracing()
                         }),
                     );
+                    let panel = ui.max_rect().expand(8.0);
+                    self.workspace
+                        .splitter(ui, panel, PanelId::Inspector, solved.inspector);
                     for act in insp_acts {
                         match act {
                             InspectorAction::JumpToPlayer => self.jump_to_next_player(),
                             InspectorAction::FrameWorld => self.frame_loaded_world(),
                             InspectorAction::OpenWorld => self.browse_world_folder(false),
                             InspectorAction::AttachWorld => self.browse_world_folder(true),
-                            InspectorAction::RemoveWorld => {
-                                let mut project = self.project.clone();
-                                project.saved_world = None;
-                                self.switch_project(project, self.project_file_path.clone(), false);
-                            }
+                            InspectorAction::RemoveWorld => self.remove_saved_world(),
                         }
                     }
                 });
@@ -1714,11 +1447,11 @@ impl eframe::App for StageApp {
                     &mut self.project,
                     &mut self.viewport,
                     self.session.as_mut(),
-                    self.playing,
                     elapsed_secs,
                     !self.show_export_modal
                         && !self.show_mub_modal
                         && !self.updater.open
+                        && !self.show_preferences
                         && !self.timeline.is_grabbing(),
                 );
             });
@@ -1844,6 +1577,8 @@ impl eframe::App for StageApp {
             ctx.request_repaint();
         }
         self.updater.show(ctx);
+        self.show_preferences_window(ctx, &palette);
+        self.sync_preferences(ctx);
 
         // 8. Interactive World Minimap (click-to-teleport)
         if self.show_minimap {

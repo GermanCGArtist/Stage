@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use stage_ui::ThemePreset;
 
 pub(crate) struct CliArgs {
-    pub theme: ThemePreset,
+    /// Overrides the saved theme for this run.
+    pub theme: Option<ThemePreset>,
     pub open_export_modal: bool,
     pub open_mub_modal: bool,
+    pub open_preferences: bool,
     pub jump_player: bool,
     pub export_codec: Option<stage_types::VideoCodec>,
     pub screenshot_path: Option<PathBuf>,
@@ -22,9 +24,10 @@ pub(crate) struct CliArgs {
 }
 
 pub(crate) fn parse_cli_args() -> CliArgs {
-    let mut theme = ThemePreset::SynthTerminal;
+    let mut theme = None;
     let mut open_export_modal = false;
     let mut open_mub_modal = false;
+    let mut open_preferences = false;
     let mut jump_player = false;
     let mut export_codec = None;
     let mut screenshot_path = None;
@@ -41,7 +44,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
         match arg.as_str() {
             "--theme" => {
                 if let Some(val) = args.next() {
-                    theme = ThemePreset::from_id(&val);
+                    theme = Some(ThemePreset::from_id(&val));
                 }
             }
             "--modal" => {
@@ -51,6 +54,8 @@ pub(crate) fn parse_cli_args() -> CliArgs {
                     } else if val.eq_ignore_ascii_case("mub") || val.eq_ignore_ascii_case("import")
                     {
                         open_mub_modal = true;
+                    } else if val.eq_ignore_ascii_case("preferences") {
+                        open_preferences = true;
                     }
                 }
             }
@@ -108,6 +113,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
         theme,
         open_export_modal,
         open_mub_modal,
+        open_preferences,
         jump_player,
         export_codec,
         screenshot_path,

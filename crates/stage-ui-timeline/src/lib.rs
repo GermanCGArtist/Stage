@@ -3,8 +3,8 @@
 //! Replay clips, time remap, director shots, individual camera tracks, and sky cues.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke,
-    StrokeKind, Vec2,
+    self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind,
+    Vec2,
 };
 use stage_types::{
     StageProject, average_timelapse_speed, effective_speed_multiplier, eval_time_remap_norm,
@@ -13,7 +13,11 @@ use stage_types::{
 
 pub mod timeline_history;
 
-use stage_ui::{self as theme, ButtonTone, Palette, with_alpha};
+use stage_ui::icons::hint;
+use stage_ui::{
+    self as theme, ButtonTone, Icon, Palette, icon_button, icon_button_sized, icon_text_button,
+    with_alpha,
+};
 use timeline_history::TimelineHistory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,12 +33,12 @@ pub enum TimelineSelection {
 impl TimelineSelection {
     fn delete_label(self) -> &'static str {
         match self {
-            Self::Clip(_) => "DELETE CLIP",
-            Self::Camera(_) => "DELETE CAMERA",
-            Self::Key(..) => "DELETE KEY",
-            Self::Cut(_) => "DELETE CUT",
-            Self::Remap(_) => "DELETE REMAP POINT",
-            Self::Sky(_) => "DELETE SKY CUE",
+            Self::Clip(_) => "Delete clip",
+            Self::Camera(_) => "Delete camera",
+            Self::Key(..) => "Delete keyframe",
+            Self::Cut(_) => "Delete cut",
+            Self::Remap(_) => "Delete remap point",
+            Self::Sky(_) => "Delete sky cue",
         }
     }
 
@@ -126,12 +130,12 @@ pub enum TimelineAction {
     FollowDirector,
     AddCut,
     AddClip,
-    ImportMub,
     SelectClip(usize),
     SelectCameraKeyframe(usize, usize),
 }
 
-const TRACK_HEADER_W: f32 = 158.0;
+/// Height the tracks need before the camera list starts to scroll.
+const TRACKS_COMFORT: f32 = 214.0;
 
 #[allow(clippy::too_many_arguments)]
 pub fn show_timeline_dock(
@@ -143,15 +147,12 @@ pub fn show_timeline_dock(
     selected_clip_idx: &mut usize,
     selected_camera_idx: &mut usize,
     keyboard_enabled: bool,
+    folded: bool,
 ) -> Vec<TimelineAction> {
     let mut actions = Vec::new();
 
-    let total_ticks = project.total_replay_ticks();
     let playhead = project.timeline.playhead_secs;
     let duration = project.timeline.target_duration_secs.max(1.0);
-    let mapped_tick = output_time_to_replay_tick(playhead, &project.timeline, total_ticks);
-    let avg_speed = average_timelapse_speed(&project.timeline, total_ticks);
-    let now_speed = effective_speed_multiplier(playhead, &project.timeline, total_ticks);
     let owns_keys = keyboard_enabled
         && !ui.ctx().wants_keyboard_input()
         && (ui.rect_contains_pointer(ui.max_rect()) || state.grab.is_some());
@@ -203,188 +204,322 @@ pub fn show_timeline_dock(
             }
         });
     }
-    let selecting = state.grab.is_none();
 
-    // 1. Transport & Timecode Bar
+    show_transport(ui, palette, project, state, playing, &mut actions);
+    if folded {
+        // A grab needs the ruler to show where the item will land.
+        state.grab = None;
+        return actions;
+    }
+    ui.add_space(4.0);
+    theme::term_divider(ui, palette);
+
+    let tight = ui.available_height() < TRACKS_COMFORT;
+    egui::ScrollArea::vertical()
+        .id_salt("timeline_tracks")
+        .auto_shrink([false, false])
+        .show_viewport(ui, |ui, visible| {
+            show_tracks(
+                ui,
+                palette,
+                project,
+                state,
+                selected_clip_idx,
+                *selected_camera_idx,
+                keyboard_enabled,
+                tight,
+                visible.height(),
+                &mut actions,
+            );
+        });
+    actions
+}
+
+/// Playback, editing and zoom in one row. Readouts give way first when it gets narrow, then the
+/// labels on the edit buttons; the buttons themselves always remain.
+fn show_transport(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    state: &mut TimelineUiState,
+    playing: bool,
+    actions: &mut Vec<TimelineAction>,
+) {
+    let width = ui.available_width();
+    let labels = width >= 1120.0;
+    let total_ticks = project.total_replay_ticks();
+    let playhead = project.timeline.playhead_secs;
+    let duration = project.timeline.target_duration_secs.max(1.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-
-        if theme::term_button_compact(ui, palette, "|<<", ButtonTone::Secondary).clicked() {
-            actions.push(TimelineAction::JumpStart);
-        }
-        if theme::term_button_compact(ui, palette, "<", ButtonTone::Secondary).clicked() {
-            actions.push(TimelineAction::StepFrame(-1));
-        }
-        let play_lbl = if playing { "PAUSE [Spc]" } else { "PLAY [Spc]" };
-        let play_tone = if playing {
-            ButtonTone::Warn
-        } else {
-            ButtonTone::Focus
-        };
-        if theme::term_button_compact(ui, palette, play_lbl, play_tone).clicked() {
-            actions.push(TimelineAction::TogglePlay);
-        }
-        if theme::term_button_compact(ui, palette, ">", ButtonTone::Secondary).clicked() {
-            actions.push(TimelineAction::StepFrame(1));
-        }
-        if theme::term_button_compact(ui, palette, ">>|", ButtonTone::Secondary).clicked() {
-            actions.push(TimelineAction::JumpEnd);
+        ui.set_height(26.0);
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for (icon, name, key, tone, action) in [
+            (
+                Icon::SkipStart,
+                "Go to start",
+                "Shift+Left",
+                ButtonTone::Quiet,
+                TimelineAction::JumpStart,
+            ),
+            (
+                Icon::StepBack,
+                "Previous frame",
+                "Left",
+                ButtonTone::Quiet,
+                TimelineAction::StepFrame(-1),
+            ),
+            (
+                if playing { Icon::Pause } else { Icon::Play },
+                if playing { "Pause" } else { "Play" },
+                "Space",
+                ButtonTone::Focus,
+                TimelineAction::TogglePlay,
+            ),
+            (
+                Icon::StepForward,
+                "Next frame",
+                "Right",
+                ButtonTone::Quiet,
+                TimelineAction::StepFrame(1),
+            ),
+            (
+                Icon::SkipEnd,
+                "Go to end",
+                "Shift+Right",
+                ButtonTone::Quiet,
+                TimelineAction::JumpEnd,
+            ),
+        ] {
+            if icon_button(ui, palette, icon, name, key, tone).clicked() {
+                actions.push(action);
+            }
         }
         let loop_tone = if project.timeline.looping {
-            ButtonTone::Mr
+            ButtonTone::Focus
         } else {
-            ButtonTone::Subtle
+            ButtonTone::Quiet
         };
-        if theme::term_button_compact(ui, palette, "LOOP", loop_tone).clicked() {
+        if icon_button(ui, palette, Icon::Loop, "Loop playback", "", loop_tone).clicked() {
             project.timeline.looping = !project.timeline.looping;
         }
 
-        ui.add_space(6.0);
-
-        // Output Timecode readout
-        theme::term_box(
-            ui,
-            palette.bg,
-            palette.border_hi,
-            Margin::symmetric(6, 2),
-            |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} / {}",
-                        format_timecode(playhead),
-                        format_timecode(duration)
-                    ))
-                    .monospace()
-                    .size(11.5)
-                    .strong()
-                    .color(palette.ink),
-                );
-            },
-        );
-
-        // Editable Target Video Duration
+        ui.add_space(4.0);
         ui.label(
-            RichText::new("TARGET")
-                .monospace()
-                .size(10.0)
-                .color(palette.ink_muted),
+            RichText::new(if width >= 620.0 {
+                format!(
+                    "{} / {}",
+                    format_timecode(playhead),
+                    format_timecode(duration)
+                )
+            } else {
+                format_timecode(playhead)
+            })
+            .monospace()
+            .size(12.0)
+            .strong()
+            .color(palette.ink),
         );
-        let mut target_s = project.timeline.target_duration_secs;
-        let dur_resp = ui.add(
-            egui::DragValue::new(&mut target_s)
-                .range(5.0..=1800.0)
-                .speed(0.5)
-                .suffix("s")
-                .max_decimals(1),
-        );
-        if dur_resp.changed() {
-            project.set_target_duration(target_s);
-        }
+        ui.add_space(4.0);
 
-        // Effective timelapse speed + mapped replay timecode/tick
-        theme::term_badge(
-            ui,
-            &format!("{now_speed:.0}x NOW · {avg_speed:.0}x AVG"),
-            palette.bot,
-            palette.bot_bg,
-        );
-        theme::term_badge_bordered(
-            ui,
-            &format!(
-                "REPLAY {} · T{}",
-                format_replay_hms(mapped_tick),
-                mapped_tick.round() as u64
-            ),
-            palette.player,
-            palette.bg,
-            palette.border_hi,
-        );
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::term_button_compact(ui, palette, "FIT", ButtonTone::Subtle).clicked() {
-                state.zoom_about(1.0, duration, playhead);
-            }
-            if theme::term_button_compact(ui, palette, "+", ButtonTone::Subtle).clicked() {
-                state.zoom_about(state.zoom * 1.5, duration, playhead);
-            }
-            ui.label(format!("{:.0}%", state.zoom * 100.0));
-            if theme::term_button_compact(ui, palette, "-", ButtonTone::Subtle).clicked() {
-                state.zoom_about(state.zoom / 1.5, duration, playhead);
-            }
-        });
-    });
-
-    ui.horizontal_wrapped(|ui| {
-        for (label, enabled, action) in [
-            ("Undo", state.history.can_undo(), TimelineAction::Undo),
-            ("Redo", state.history.can_redo(), TimelineAction::Redo),
-        ] {
-            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                actions.push(action);
-            }
-        }
-        for (label, tip, tone, action) in [
+        for (icon, name, enabled, action) in [
             (
-                "+ CAMERA",
+                Icon::Undo,
+                "Undo",
+                state.history.can_undo(),
+                TimelineAction::Undo,
+            ),
+            (
+                Icon::Redo,
+                "Redo",
+                state.history.can_redo(),
+                TimelineAction::Redo,
+            ),
+        ] {
+            let key = if icon == Icon::Undo {
+                "Ctrl+Z"
+            } else {
+                "Ctrl+Shift+Z"
+            };
+            ui.add_enabled_ui(enabled, |ui| {
+                if icon_button(ui, palette, icon, name, key, ButtonTone::Quiet).clicked() {
+                    actions.push(action);
+                }
+            });
+        }
+        ui.add_space(4.0);
+        for (icon, label, tip, key, tone, action) in [
+            (
+                Icon::Camera,
+                "New camera",
                 "Create a camera from the current view at the playhead",
-                ButtonTone::Focus,
+                "",
+                ButtonTone::Secondary,
                 TimelineAction::AddCamera,
             ),
             (
-                "CAPTURE KEY [K]",
+                Icon::Key,
+                "Keyframe",
                 "Save the current view as a keyframe on the selected camera",
-                ButtonTone::Player,
+                "K",
+                ButtonTone::Focus,
                 TimelineAction::AddKeyframe,
             ),
             (
-                "SET CUT [C]",
+                Icon::Cut,
+                "Cut here",
                 "Switch to the selected camera at the playhead",
-                ButtonTone::Warn,
+                "C",
+                ButtonTone::Secondary,
                 TimelineAction::AddCut,
             ),
-            (
-                "DIRECTOR",
-                "Preview the shots in the director row, as they will export",
-                ButtonTone::Secondary,
-                TimelineAction::FollowDirector,
-            ),
         ] {
-            if theme::term_button_compact(ui, palette, label, tone)
-                .on_hover_text(tip)
-                .clicked()
-            {
+            let clicked = if labels {
+                icon_text_button(ui, palette, icon, label, tone)
+                    .on_hover_text(hint(tip, key))
+                    .clicked()
+            } else {
+                icon_button(ui, palette, icon, tip, key, tone).clicked()
+            };
+            if clicked {
                 actions.push(action);
             }
         }
-        let label = state
-            .selection
-            .map_or("DELETE [X]", TimelineSelection::delete_label);
-        if ui
-            .add_enabled(state.selection.is_some(), egui::Button::new(label))
-            .on_hover_text(
-                "Select a clip, camera, key, cut or cue. Press X or Delete to remove it.",
+        if icon_button(
+            ui,
+            palette,
+            Icon::Clapper,
+            "Show the director's shots, as they will export",
+            "",
+            ButtonTone::Quiet,
+        )
+        .clicked()
+        {
+            actions.push(TimelineAction::FollowDirector);
+        }
+        ui.add_enabled_ui(state.selection.is_some(), |ui| {
+            let name = state.selection.map_or(
+                "Select a clip, camera, keyframe, cut or cue to delete it",
+                TimelineSelection::delete_label,
+            );
+            if icon_button(ui, palette, Icon::Trash, name, "X", ButtonTone::Quiet).clicked()
+                && let Some(item) = state.selection
+            {
+                actions.push(TimelineAction::Delete(item));
+            }
+        });
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if ui.available_width() < 110.0 {
+                return;
+            }
+            if icon_button(
+                ui,
+                palette,
+                Icon::Fit,
+                "Show the whole timeline",
+                "Home",
+                ButtonTone::Quiet,
             )
             .clicked()
-            && let Some(item) = state.selection
-        {
-            actions.push(TimelineAction::Delete(item));
-        }
-        if state.zoom > 1.0 {
-            let span = duration / f64::from(state.zoom);
-            ui.add(
-                egui::Slider::new(&mut state.start_secs, 0.0..=(duration - span))
-                    .show_value(false)
-                    .text("PAN"),
+            {
+                state.zoom_about(1.0, duration, playhead);
+            }
+            if icon_button(ui, palette, Icon::Plus, "Zoom in", "", ButtonTone::Quiet).clicked() {
+                state.zoom_about(state.zoom * 1.5, duration, playhead);
+            }
+            ui.label(
+                RichText::new(format!("{:.0}%", state.zoom * 100.0))
+                    .size(11.0)
+                    .color(palette.ink_dim),
             );
-        }
+            if icon_button(ui, palette, Icon::Minus, "Zoom out", "", ButtonTone::Quiet).clicked() {
+                state.zoom_about(state.zoom / 1.5, duration, playhead);
+            }
+            if state.zoom > 1.0 && ui.available_width() > 120.0 {
+                let span = duration / f64::from(state.zoom);
+                ui.spacing_mut().slider_width = 80.0;
+                ui.add(
+                    egui::Slider::new(&mut state.start_secs, 0.0..=(duration - span))
+                        .show_value(false),
+                )
+                .on_hover_text("Scroll the timeline");
+            }
+
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                if ui.available_width() < 130.0 {
+                    return;
+                }
+                ui.label(RichText::new("Length").size(11.0).color(palette.ink_muted));
+                let mut target = project.timeline.target_duration_secs;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut target)
+                            .range(5.0..=1800.0)
+                            .speed(0.5)
+                            .suffix(" s")
+                            .max_decimals(1),
+                    )
+                    .on_hover_text("Length of the finished video")
+                    .changed()
+                {
+                    project.set_target_duration(target);
+                }
+                let tick = output_time_to_replay_tick(playhead, &project.timeline, total_ticks);
+                let now = effective_speed_multiplier(playhead, &project.timeline, total_ticks);
+                let average = average_timelapse_speed(&project.timeline, total_ticks);
+                let speed = format!("{now:.0}× now · {average:.0}× average");
+                let replay = format!("Replay {}", format_replay_hms(tick));
+                for (text, tip) in [
+                    (replay, format!("Replay tick {}", tick.round() as u64)),
+                    (
+                        speed,
+                        "Playback speed compared with the recording".to_owned(),
+                    ),
+                ] {
+                    let text = RichText::new(text).size(11.0).color(palette.ink_dim);
+                    let galley = egui::WidgetText::from(text.clone()).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Body,
+                    );
+                    if galley.size().x + 12.0 > ui.available_width() {
+                        break;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(text).on_hover_text(tip);
+                }
+            });
+        });
     });
+}
 
-    ui.add_space(3.0);
-    theme::term_divider(ui, palette);
+#[allow(clippy::too_many_arguments)]
+fn show_tracks(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    state: &mut TimelineUiState,
+    selected_clip_idx: &mut usize,
+    selected_camera_idx: usize,
+    keyboard_enabled: bool,
+    tight: bool,
+    visible_height: f32,
+    actions: &mut Vec<TimelineAction>,
+) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let top = ui.cursor().top();
+    let total_ticks = project.total_replay_ticks();
+    let playhead = project.timeline.playhead_secs;
+    let duration = project.timeline.target_duration_secs.max(1.0);
+    let now_speed = effective_speed_multiplier(playhead, &project.timeline, total_ticks);
+    let selecting = state.grab.is_none();
 
-    // 2. Track Stack Geometry
-    let total_w = ui.available_width().max(400.0);
-    let lane_w = (total_w - TRACK_HEADER_W - 6.0).max(200.0);
+    let total_w = ui.available_width();
+    let header_w = if total_w < 700.0 { 104.0 } else { 150.0 };
+    let lane_w = (total_w - header_w - 4.0).max(40.0);
     let visible_duration = duration / f64::from(state.zoom);
     let start_secs = state.start_secs.clamp(0.0, duration - visible_duration);
     let end_secs = start_secs + visible_duration;
@@ -399,9 +534,9 @@ pub fn show_timeline_dock(
     // Ruler Row
     let ruler_h = 20.0;
     let (ruler_full, _) = ui.allocate_exact_size(Vec2::new(total_w, ruler_h), Sense::hover());
-    let ruler_hdr = Rect::from_min_size(ruler_full.min, Vec2::new(TRACK_HEADER_W, ruler_h));
+    let ruler_hdr = Rect::from_min_size(ruler_full.min, Vec2::new(header_w, ruler_h));
     let ruler_lane = Rect::from_min_size(
-        Pos2::new(ruler_full.left() + TRACK_HEADER_W + 4.0, ruler_full.top()),
+        Pos2::new(ruler_full.left() + header_w + 4.0, ruler_full.top()),
         Vec2::new(lane_w, ruler_h),
     );
     let ruler_resp = ui.interact(
@@ -427,7 +562,7 @@ pub fn show_timeline_dock(
             StrokeKind::Inside,
         );
         let g = p.layout_no_wrap(
-            format!("TIMELINE · {} FPS", project.timeline.fps),
+            format!("{} fps", project.timeline.fps),
             FontId::monospace(9.5),
             palette.ink_muted,
         );
@@ -482,36 +617,37 @@ pub fn show_timeline_dock(
         }
     }
 
-    ui.add_space(3.0);
-
-    // Track 1: FLASHBACK CLIPS (42px)
-    let t1_h = 42.0;
+    // Track 1: replay clips
+    let t1_h = if tight { 28.0 } else { 42.0 };
     let (t1_full, _) = ui.allocate_exact_size(Vec2::new(total_w, t1_h), Sense::hover());
-    let t1_hdr = Rect::from_min_size(t1_full.min, Vec2::new(TRACK_HEADER_W, t1_h));
+    let t1_hdr = Rect::from_min_size(t1_full.min, Vec2::new(header_w, t1_h));
     let t1_lane = Rect::from_min_size(
-        Pos2::new(t1_full.left() + TRACK_HEADER_W + 4.0, t1_full.top()),
+        Pos2::new(t1_full.left() + header_w + 4.0, t1_full.top()),
         Vec2::new(lane_w, t1_h),
     );
-    paint_track_header_box(ui, palette, t1_hdr, "01 FLASHBACK CLIPS", palette.player);
-    // Inline + ADD / MUB buttons inside track 1 header bottom row
-    let hdr1_btn_rect = Rect::from_min_size(
-        Pos2::new(t1_hdr.left() + 6.0, t1_hdr.bottom() - 22.0),
-        Vec2::new(TRACK_HEADER_W - 12.0, 21.0),
+    paint_track_header_box(ui, palette, t1_hdr, "Clips", palette.player);
+    let add = Rect::from_center_size(
+        Pos2::new(t1_hdr.right() - 15.0, t1_hdr.center().y),
+        Vec2::splat(22.0),
     );
-    let mut hdr1_ui = ui.new_child(egui::UiBuilder::new().max_rect(hdr1_btn_rect));
-    hdr1_ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        if theme::term_button_compact(ui, palette, "+ ADD", ButtonTone::Focus).clicked() {
-            actions.push(TimelineAction::AddClip);
-        }
-        if theme::term_button_compact(ui, palette, "IMPORT MUB", ButtonTone::Bot).clicked() {
-            actions.push(TimelineAction::ImportMub);
-        }
-    });
+    let mut add_ui = ui.new_child(egui::UiBuilder::new().max_rect(add));
+    if icon_button_sized(
+        &mut add_ui,
+        palette,
+        Icon::Plus,
+        "Add a replay clip",
+        "",
+        ButtonTone::Quiet,
+        22.0,
+    )
+    .clicked()
+    {
+        actions.push(TimelineAction::AddClip);
+    }
 
     // Paint stitched Flashback clip blocks
     {
-        let p = ui.painter().with_clip_rect(t1_lane);
+        let p = ui.painter_at(t1_lane);
         p.rect_filled(t1_lane, CornerRadius::ZERO, palette.bg);
         p.rect_stroke(
             t1_lane,
@@ -589,7 +725,8 @@ pub fn show_timeline_dock(
             }
 
             if block.width() > 54.0 {
-                let clip_p = p.with_clip_rect(block.shrink2(Vec2::new(6.0, 2.0)));
+                let clip_p =
+                    p.with_clip_rect(block.shrink2(Vec2::new(6.0, 2.0)).intersect(p.clip_rect()));
                 let g1 =
                     clip_p.layout_no_wrap(clip.name.clone(), FontId::monospace(10.5), palette.ink);
                 clip_p.galley(
@@ -615,25 +752,23 @@ pub fn show_timeline_dock(
             state
                 .selection
                 .filter(|item| matches!(item, TimelineSelection::Clip(_))),
-            &mut actions,
+            actions,
         );
     }
 
-    ui.add_space(3.0);
-
-    // Track 2: TIME REMAP CURVE EDITOR (42px)
-    let t2_h = 42.0;
+    // Track 2: time remap curve
+    let t2_h = if tight { 28.0 } else { 42.0 };
     let (t2_full, _) = ui.allocate_exact_size(Vec2::new(total_w, t2_h), Sense::hover());
-    let t2_hdr = Rect::from_min_size(t2_full.min, Vec2::new(TRACK_HEADER_W, t2_h));
+    let t2_hdr = Rect::from_min_size(t2_full.min, Vec2::new(header_w, t2_h));
     let t2_lane = Rect::from_min_size(
-        Pos2::new(t2_full.left() + TRACK_HEADER_W + 4.0, t2_full.top()),
+        Pos2::new(t2_full.left() + header_w + 4.0, t2_full.top()),
         Vec2::new(lane_w, t2_h),
     );
-    paint_track_header_box(ui, palette, t2_hdr, "02 TIME REMAP", palette.bot);
-    {
-        let p = ui.painter();
+    paint_track_header_box(ui, palette, t2_hdr, "Time remap", palette.bot);
+    if !tight {
+        let p = ui.painter_at(t2_hdr);
         let g = p.layout_no_wrap(
-            format!("SPEED {now_speed:.0}x · DRAG PTS"),
+            format!("{now_speed:.0}× · drag points"),
             FontId::monospace(9.5),
             palette.ink_muted,
         );
@@ -705,11 +840,11 @@ pub fn show_timeline_dock(
         state
             .selection
             .filter(|item| matches!(item, TimelineSelection::Remap(_))),
-        &mut actions,
+        actions,
     );
 
     {
-        let p = ui.painter().with_clip_rect(t2_lane);
+        let p = ui.painter_at(t2_lane);
         p.rect_filled(t2_lane, CornerRadius::ZERO, palette.bg);
         p.rect_stroke(
             t2_lane,
@@ -776,31 +911,29 @@ pub fn show_timeline_dock(
         }
     }
 
-    ui.add_space(3.0);
-
     draw_camera_lanes(
         ui,
         palette,
         project,
         state,
-        total_w,
-        lane_w,
+        (header_w, lane_w),
+        // Leaves room for the sky row, and lets the whole stack scroll when even that is short.
+        visible_height - (ui.cursor().top() - top) - 25.0 - 34.0,
         time_to_x,
         x_to_time,
-        *selected_camera_idx,
-        &mut actions,
+        selected_camera_idx,
+        actions,
     );
-    ui.add_space(3.0);
 
-    // Track 4: LOOK / SKY (28px)
-    let t4_h = 28.0;
+    // Track 4: sky cues
+    let t4_h = 26.0;
     let (t4_full, _) = ui.allocate_exact_size(Vec2::new(total_w, t4_h), Sense::hover());
-    let t4_hdr = Rect::from_min_size(t4_full.min, Vec2::new(TRACK_HEADER_W, t4_h));
+    let t4_hdr = Rect::from_min_size(t4_full.min, Vec2::new(header_w, t4_h));
     let t4_lane = Rect::from_min_size(
-        Pos2::new(t4_full.left() + TRACK_HEADER_W + 4.0, t4_full.top()),
+        Pos2::new(t4_full.left() + header_w + 4.0, t4_full.top()),
         Vec2::new(lane_w, t4_h),
     );
-    paint_track_header_box(ui, palette, t4_hdr, "04 LOOK / SKY", palette.cf);
+    paint_track_header_box(ui, palette, t4_hdr, "Sky", palette.cf);
 
     let look_click = ui.interact(t4_lane, ui.id().with("stage_look_lane"), Sense::click());
     if selecting
@@ -829,11 +962,11 @@ pub fn show_timeline_dock(
         state
             .selection
             .filter(|item| matches!(item, TimelineSelection::Sky(_))),
-        &mut actions,
+        actions,
     );
 
     {
-        let p = ui.painter().with_clip_rect(t4_lane);
+        let p = ui.painter_at(t4_lane);
         p.rect_filled(t4_lane, CornerRadius::ZERO, palette.bg);
 
         // Subtle atmospheric gradient ribbon across the lane
@@ -952,7 +1085,7 @@ pub fn show_timeline_dock(
                 Stroke::new(1.5_f32, palette.warn),
             );
         }
-        let verb = if grab.duplicate { "DUPLICATE" } else { "MOVE" };
+        let verb = if grab.duplicate { "Duplicate" } else { "Move" };
         let p = ui.painter();
         p.rect_filled(ruler_hdr, CornerRadius::ZERO, palette.surface);
         p.rect_stroke(
@@ -975,8 +1108,6 @@ pub fn show_timeline_dock(
             state.grab = None;
         }
     }
-
-    actions
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -985,15 +1116,15 @@ fn draw_camera_lanes(
     palette: &Palette,
     project: &mut StageProject,
     state: &mut TimelineUiState,
-    total_width: f32,
-    lane_width: f32,
+    (header_width, lane_width): (f32, f32),
+    list_height: f32,
     time_to_x: impl Fn(Rect, f64) -> f32,
     x_to_time: impl Fn(Rect, f32) -> f64,
     selected_track: usize,
     actions: &mut Vec<TimelineAction>,
 ) {
-    let (header, lane) = allocate_track_row(ui, total_width, lane_width, 25.0);
-    paint_track_header_box(ui, palette, header, "DIRECTOR CUTS", palette.warn);
+    let (header, lane) = allocate_track_row(ui, header_width, lane_width, 25.0);
+    paint_track_header_box(ui, palette, header, "Director", palette.warn);
     let director = ui.interact(lane, ui.id().with("director_cuts"), Sense::click_and_drag());
     if state.grab.is_none()
         && director.drag_started_by(egui::PointerButton::Primary)
@@ -1047,7 +1178,7 @@ fn draw_camera_lanes(
         actions,
     );
 
-    let painter = ui.painter().with_clip_rect(lane);
+    let painter = ui.painter_at(lane);
     painter.rect_filled(lane, CornerRadius::ZERO, palette.bg);
     for (index, cut) in project.camera_cuts.iter().enumerate() {
         let left = time_to_x(lane, cut.start_secs);
@@ -1076,37 +1207,37 @@ fn draw_camera_lanes(
             StrokeKind::Inside,
         );
         if segment.width() > 25.0 {
-            painter.with_clip_rect(segment).text(
-                Pos2::new(segment.left() + 7.0, segment.center().y),
-                egui::Align2::LEFT_CENTER,
-                shot.map_or(cut.label.as_str(), |track| track.name.as_str()),
-                FontId::monospace(10.0),
-                fg,
-            );
+            painter
+                .with_clip_rect(segment.intersect(painter.clip_rect()))
+                .text(
+                    Pos2::new(segment.left() + 7.0, segment.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    shot.map_or(cut.label.as_str(), |track| track.name.as_str()),
+                    FontId::monospace(10.0),
+                    fg,
+                );
         }
     }
 
     let reveal_camera = state.reveal_camera.take();
-    let t4_reserved_h = 34.0;
-    let max_cam_h = (ui.available_height() - t4_reserved_h).clamp(24.0, 180.0);
+    let max_cam_h = list_height.max(24.0);
     let needs_scrollbar = project.camera_tracks.len() as f32 * 24.0 > max_cam_h;
-    let scroll_pad = if needs_scrollbar { 8.0 } else { 0.0 };
-    let cam_total_w = (total_width - scroll_pad).max(300.0);
-    let cam_lane_w = (lane_width - scroll_pad).max(120.0);
+    let cam_lane_w = lane_width - if needs_scrollbar { 8.0 } else { 0.0 };
     egui::ScrollArea::vertical()
         .id_salt("camera_tracks")
         .max_height(max_cam_h)
+        .min_scrolled_height(24.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             for index in 0..project.camera_tracks.len() {
-                let (header, lane) = allocate_track_row(ui, cam_total_w, cam_lane_w, 23.0);
+                let (header, lane) = allocate_track_row(ui, header_width, cam_lane_w, 23.0);
                 let track = &project.camera_tracks[index];
                 let id = ui.id().with(&track.id);
                 let (fg, bg) = palette.slot_color(track.color_slot);
                 let row_selected = index == selected_track;
                 let name = if track.locked {
-                    format!("{} [LOCKED]", track.name)
+                    format!("{} (locked)", track.name)
                 } else {
                     track.name.clone()
                 };
@@ -1122,7 +1253,7 @@ fn draw_camera_lanes(
                     Some(TimelineSelection::Camera(index)),
                     actions,
                 );
-                let painter = ui.painter().with_clip_rect(header);
+                let painter = ui.painter_at(header);
                 painter.rect_filled(
                     header,
                     CornerRadius::ZERO,
@@ -1198,7 +1329,7 @@ fn draw_camera_lanes(
                     ),
                     actions,
                 );
-                let painter = ui.painter().with_clip_rect(lane);
+                let painter = ui.painter_at(lane);
                 painter.rect_filled(
                     lane,
                     CornerRadius::ZERO,
@@ -1251,9 +1382,15 @@ fn selection_menu(
     }
 }
 
-fn allocate_track_row(ui: &mut egui::Ui, width: f32, lane_width: f32, height: f32) -> (Rect, Rect) {
-    let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let header = Rect::from_min_size(row.min, Vec2::new(TRACK_HEADER_W, height));
+fn allocate_track_row(
+    ui: &mut egui::Ui,
+    header_width: f32,
+    lane_width: f32,
+    height: f32,
+) -> (Rect, Rect) {
+    let size = Vec2::new(header_width + 4.0 + lane_width, height);
+    let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+    let header = Rect::from_min_size(row.min, Vec2::new(header_width, height));
     let lane = Rect::from_min_size(
         Pos2::new(header.right() + 4.0, row.top()),
         Vec2::new(lane_width, height),
@@ -1268,7 +1405,7 @@ fn paint_track_header_box(
     title: &str,
     accent: Color32,
 ) {
-    let p = ui.painter();
+    let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::ZERO, palette.surface);
     p.rect_stroke(
         rect,
