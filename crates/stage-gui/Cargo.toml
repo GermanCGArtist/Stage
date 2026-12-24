@@ -26,6 +26,7 @@ stage-ui-inspector = { path = "../stage-ui-inspector" }
 stage-ui-left-rail = { path = "../stage-ui-left-rail" }
 stage-ui-modals = { path = "../stage-ui-modals" }
 anyhow.workspace = true
+crossbeam-channel.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true

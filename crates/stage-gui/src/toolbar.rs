@@ -200,15 +200,19 @@ impl StageApp {
                 );
             }
             let (loaded, target) = engine.world_loading_progress();
-            if engine.is_streaming() {
-                if target > 0 {
+            let uploads = engine.pending_upload_count();
+            if !self.scene_pending() && engine.is_streaming() {
+                // Reading terrain and copying it to the graphics card finish separately.
+                if target > loaded {
                     push(
                         Some(ratio(loaded, target)),
                         format!("Terrain {loaded}/{target}"),
                         palette.player,
                     );
+                } else if uploads > 0 {
+                    push(None, format!("Uploading {uploads} chunks"), palette.player);
                 } else {
-                    push(None, "Terrain".into(), palette.player);
+                    push(None, "Building terrain".into(), palette.player);
                 }
             }
             if engine.is_probing_encoders() {
@@ -224,6 +228,11 @@ impl StageApp {
                     palette.focus,
                 );
             }
+        }
+        if let Some(phase) = self.background_load()
+            && !self.scene_pending()
+        {
+            push(phase.fraction(), phase.label(), palette.focus);
         }
         if self.pack_reload_rx.is_some() {
             push(None, "Resource packs".into(), palette.meta);

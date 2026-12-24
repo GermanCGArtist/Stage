@@ -343,12 +343,30 @@ impl VirtualTimelinePlayer {
     /// Gracefully skips corrupt, unreadable, or 0-tick clips with a `tracing::warn!` and only
     /// returns an error if zero valid clips could be opened.
     pub fn from_clip_refs(refs: &[FlashbackClipRef]) -> Result<Self> {
+        Self::from_clip_refs_with(refs, |_, _| true)
+    }
+
+    /// Like [`Self::from_clip_refs`], and calls `progress` with the clips opened so far and their
+    /// total. Opening stops when it returns `false`.
+    pub fn from_clip_refs_with(
+        refs: &[FlashbackClipRef],
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Self> {
         let mut clips = Vec::new();
         let mut last_err: Option<ReplayError> = None;
+        let wanted = |r: &FlashbackClipRef| r.enabled && r.source_kind != ClipSourceKind::Demo;
+        let total = refs.iter().filter(|r| wanted(r)).count();
 
-        for (index, r) in refs.iter().enumerate() {
-            if !r.enabled || r.source_kind == ClipSourceKind::Demo {
-                continue;
+        for (done, (index, r)) in refs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| wanted(r))
+            .enumerate()
+        {
+            if !progress(done, total) {
+                return Err(ReplayError::Format(
+                    "Opening the replay was cancelled".into(),
+                ));
             }
             match VirtualClip::open(&r.path) {
                 Ok(opened) => {

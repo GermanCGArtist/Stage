@@ -249,6 +249,8 @@ impl StageProject {
         proj.name = name;
         proj.mc_version = mc_version;
         proj.clips = clips;
+        // The demo's other packs are samples that exist on nobody's disk.
+        proj.resource_packs.retain(|pack| pack.is_vanilla);
 
         let total_secs = proj.total_replay_secs();
         let target = if total_secs <= 30.0 {

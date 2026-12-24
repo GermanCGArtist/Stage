@@ -4,6 +4,7 @@
 mod benchmark;
 mod cli;
 mod layout;
+mod loading;
 mod preferences;
 mod startup;
 mod toolbar;
@@ -13,14 +14,15 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
 
-use cli::{CliArgs, parse_cli_args};
+use cli::{CaptureWhen, CliArgs, parse_cli_args};
 use layout::{PanelId, Workspace};
+use loading::{Loading, SceneInputs};
 use preferences::PreferenceStore;
 use toolbar::side_strip;
 
 use eframe::egui::{self, Margin, Stroke, Vec2};
 use stage_encode::ExportStatus;
-use stage_session::session::SessionEngine;
+use stage_session::{SceneAssets, SessionEngine};
 use stage_types::{
     ClipSourceKind, FlashbackClipRef, MubSessionSummary, ResourcePackEntry, StageProject,
 };
@@ -83,11 +85,15 @@ struct StageApp {
 
     // Background non-blocking task receivers
     mub_scan_rx: Option<mpsc::Receiver<Result<Vec<MubSessionSummary>, String>>>,
-    pack_reload_rx: Option<mpsc::Receiver<(SessionEngine, Result<String, String>)>>,
+    pack_reload_rx: Option<crossbeam_channel::Receiver<anyhow::Result<SceneAssets>>>,
+    loading: Option<Loading>,
+    scene_inputs: SceneInputs,
+    jump_player_when_loaded: bool,
 
     // Automated screenshot capture state
     benchmark: Option<benchmark::ViewportBench>,
     screenshot_path: Option<PathBuf>,
+    capture_when: CaptureWhen,
     frames_rendered: u32,
     screenshot_requested: bool,
     screenshot_saved: bool,
@@ -175,37 +181,35 @@ impl StageApp {
             status_notice: None,
             mub_scan_rx: None,
             pack_reload_rx: None,
+            loading: None,
+            scene_inputs: SceneInputs::default(),
+            jump_player_when_loaded: false,
             benchmark: None,
             screenshot_path: cli.screenshot_path,
+            capture_when: cli.capture_when,
             frames_rendered: 0,
             screenshot_requested: false,
             screenshot_saved: false,
         };
 
         app.timeline.history.reset(&app.project);
+        app.scene_inputs = SceneInputs::of(&app.project);
         if cli.open_mub_modal {
             progress("Finding recorded sessions");
             app.rescan_mub_sessions();
         }
 
-        if cli.open_project.is_some() || cli.open_zip.is_some() || cli.open_dir.is_some() {
-            progress("Opening replay and preparing terrain");
-        }
         if let Some(proj_path) = cli.open_project {
             app.load_stage_project_file(&proj_path);
         } else if let Some(zip_path) = cli.open_zip {
-            app.open_clip_paths(&[zip_path]);
+            app.open_clip_paths(&[zip_path], None);
         } else if let Some(dir_path) = cli.open_dir {
             app.open_session_dir(&dir_path);
         }
         if let Some(world_path) = cli.open_world {
-            progress("Opening Minecraft world");
             let attach = app.project_file_path.is_some() || !app.project.is_demo_project();
             app.benchmark = cli.benchmark.map(benchmark::ViewportBench::new);
             app.open_world_folder(world_path, attach);
-            if let Some(bench) = &mut app.benchmark {
-                bench.opened();
-            }
         }
 
         if let Some(codec) = cli.export_codec {
@@ -216,7 +220,11 @@ impl StageApp {
             );
         }
         if cli.jump_player {
-            app.jump_to_next_player();
+            if app.is_loading() {
+                app.jump_player_when_loaded = true;
+            } else {
+                app.jump_to_next_player();
+            }
         }
 
         app
@@ -224,14 +232,7 @@ impl StageApp {
 
     fn load_stage_project_file(&mut self, path: &Path) {
         match StageProject::load_from_file(path) {
-            Ok(loaded) => {
-                if self.switch_project(loaded, Some(path.to_path_buf()), false) {
-                    self.status_notice = Some(format!(
-                        "Opened {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                }
-            }
+            Ok(loaded) => self.open_project(loaded, Some(path.to_path_buf()), false),
             Err(e) => {
                 tracing::error!("Failed to load project {}: {e}", path.display());
                 self.status_notice = Some(format!("Open failed: {e}"));
@@ -246,6 +247,11 @@ impl StageApp {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
+        if attach && self.benchmark.is_none() {
+            self.project.saved_world = Some(folder);
+            self.refresh_scene();
+            return;
+        }
         let (mut project, save_path) = if attach {
             (self.project.clone(), self.project_file_path.clone())
         } else {
@@ -259,7 +265,7 @@ impl StageApp {
             project.world.render_distance_chunks = 64;
             project.look.renderer = stage_types::RenderMode::PathTracing;
         }
-        self.switch_project(project, save_path, !attach);
+        self.open_project(project, save_path, !attach);
     }
 
     fn browse_world_folder(&mut self, attach: bool) {
@@ -277,9 +283,8 @@ impl StageApp {
     }
 
     fn remove_saved_world(&mut self) {
-        let mut project = self.project.clone();
-        project.saved_world = None;
-        self.switch_project(project, self.project_file_path.clone(), false);
+        self.project.saved_world = None;
+        self.refresh_scene();
     }
 
     fn open_project_dialog(&mut self) {
@@ -378,24 +383,8 @@ impl StageApp {
         if self.pack_reload_rx.is_some() {
             return;
         }
-        let Some(mut eng) = self.session.take() else {
-            return;
-        };
-        let project_clone = self.project.clone();
-        let (tx, rx) = mpsc::channel();
-        self.pack_reload_rx = Some(rx);
-        self.status_notice = Some("Reloading resource packs...".into());
-        let spawned = std::thread::Builder::new()
-            .name("stage-pack-reload".into())
-            .spawn(move || {
-                let res = eng
-                    .reload_resource_packs(&project_clone)
-                    .map_err(|e| format!("Pack reload failed: {e}"));
-                let _ = tx.send((eng, res));
-            });
-        if let Err(e) = spawned {
-            self.pack_reload_rx = None;
-            self.status_notice = Some(format!("Pack reload thread failed: {e}"));
+        if let Some(engine) = &self.session {
+            self.pack_reload_rx = Some(engine.begin_pack_reload(&self.project));
         }
     }
 
@@ -439,74 +428,30 @@ impl StageApp {
             }
         }
 
-        if let Some(rx) = &self.pack_reload_rx {
-            match rx.try_recv() {
-                Ok((eng, res)) => {
-                    self.session = Some(eng);
-                    self.pack_reload_rx = None;
-                    self.status_notice = Some(match res {
-                        Ok(msg) => msg,
-                        Err(err) => err,
-                    });
-                    ctx.request_repaint();
+        if let Some(result) = self
+            .pack_reload_rx
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
+            self.pack_reload_rx = None;
+            self.status_notice = Some(match (result, &mut self.session) {
+                (Ok(assets), Some(engine)) => {
+                    engine.finish_pack_reload(assets);
+                    "Resource packs reloaded".into()
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint();
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pack_reload_rx = None;
-                }
-            }
+                (Err(error), _) => format!("Resource packs could not be loaded: {error:#}"),
+                (Ok(_), None) => return,
+            });
+            ctx.request_repaint();
         }
+        self.poll_loading(ctx);
     }
 
-    fn switch_project(
-        &mut self,
-        project: StageProject,
-        save_path: Option<PathBuf>,
-        initialize_cameras: bool,
-    ) -> bool {
-        let previous = std::mem::replace(&mut self.project, project);
-        if self.activate_loaded_project(initialize_cameras).is_err() {
-            self.project = previous;
-            return false;
-        }
-        self.project_file_path = save_path;
-        self.selected_clip_idx = 0;
-        self.selected_camera_idx = 0;
-        self.selected_keyframe_idx = 0;
-        self.playing = false;
-        self.timeline = TimelineUiState::default();
-        self.timeline.history.reset(&self.project);
-        true
-    }
-
-    fn activate_loaded_project(&mut self, initialize_cameras: bool) -> Result<(), String> {
-        if let Some(eng) = &mut self.session {
-            match eng.load_project_clips(&mut self.project, initialize_cameras) {
-                Ok(msg) => {
-                    let anchor = eng.world_spawn_or_center();
-                    self.viewport.focus_world_anchor(anchor, &self.project);
-                    self.minimap_state.invalidate();
-                    self.minimap_regions_cache.clear();
-                    self.minimap_chunks_cache.clear();
-                    self.minimap_last_refresh = Instant::now() - std::time::Duration::from_secs(10);
-                    self.player_jump_idx = 0;
-                    self.mub_modal_state.load_error = None;
-                    self.status_notice = Some(msg);
-                    Ok(())
-                }
-                Err(e) => {
-                    let err_msg = format!("Load error: {e:#}");
-                    tracing::error!("{err_msg}");
-                    self.mub_modal_state.load_error = Some(err_msg.clone());
-                    self.status_notice = Some(format!("Load error: {e}"));
-                    Err(err_msg)
-                }
-            }
-        } else {
-            Ok(())
-        }
+    fn forget_map(&mut self) {
+        self.minimap_state.invalidate();
+        self.minimap_regions_cache.clear();
+        self.minimap_chunks_cache.clear();
+        self.minimap_last_refresh = Instant::now() - std::time::Duration::from_secs(10);
     }
 
     fn jump_to_next_player(&mut self) {
@@ -533,7 +478,7 @@ impl StageApp {
         }
     }
 
-    fn open_clip_paths(&mut self, paths: &[PathBuf]) {
+    fn open_clip_paths(&mut self, paths: &[PathBuf], name: Option<String>) {
         let mut clips = Vec::new();
         for (i, path) in paths.iter().enumerate() {
             let name = path
@@ -569,7 +514,7 @@ impl StageApp {
         if clips.is_empty() {
             return;
         }
-        let proj_name = clips[0].name.clone();
+        let proj_name = name.unwrap_or_else(|| clips[0].name.clone());
         let mut project = StageProject::from_real_clips(
             proj_name,
             "26.3".into(),
@@ -577,7 +522,7 @@ impl StageApp {
             glam::Vec3::new(0.0, 64.0, 0.0),
         );
         project.saved_world = self.project.saved_world.clone();
-        self.switch_project(project, None, true);
+        self.open_project(project, None, true);
     }
 
     fn open_session_dir(&mut self, dir: &Path) {
@@ -597,12 +542,10 @@ impl StageApp {
             .collect();
         zips.sort();
         if !zips.is_empty() {
-            self.open_clip_paths(&zips);
-            if let Some(folder_name) = dir.file_name().map(|s| s.to_string_lossy().to_string()) {
-                self.project.name = folder_name;
-            }
+            let name = dir.file_name().map(|s| s.to_string_lossy().to_string());
+            self.open_clip_paths(&zips, name);
         } else {
-            self.open_clip_paths(&[dir.to_path_buf()]);
+            self.open_clip_paths(&[dir.to_path_buf()], None);
         }
     }
 
@@ -644,9 +587,8 @@ impl StageApp {
             clips,
             glam::Vec3::new(0.0, 64.0, 0.0),
         );
-        if self.switch_project(project, None, true) {
-            self.show_mub_modal = false;
-        }
+        self.show_mub_modal = false;
+        self.open_project(project, None, true);
     }
 
     fn browse_add_clip_dialog(&mut self) {
@@ -656,7 +598,7 @@ impl StageApp {
             .pick_files()
         {
             if self.project.is_demo_project() && !self.project.clips.is_empty() {
-                self.open_clip_paths(&files);
+                self.open_clip_paths(&files, None);
             } else {
                 for path in files {
                     let idx = self.project.clips.len();
@@ -683,7 +625,7 @@ impl StageApp {
                     });
                     self.selected_clip_idx = idx;
                 }
-                let _ = self.activate_loaded_project(false);
+                self.refresh_scene();
             }
         }
     }
@@ -787,15 +729,10 @@ impl StageApp {
         use TimelineSelection::*;
         let changed = match item {
             Clip(index) if index < self.project.clips.len() => {
-                let previous = self.project.clips.clone();
                 self.project.clips.remove(index);
-                if self.update_replay_clips() {
-                    self.selected_clip_idx = index.min(self.project.clips.len().saturating_sub(1));
-                    true
-                } else {
-                    self.project.clips = previous;
-                    return;
-                }
+                self.selected_clip_idx = index.min(self.project.clips.len().saturating_sub(1));
+                self.refresh_scene();
+                true
             }
             Camera(track) => {
                 if !self.project.delete_camera(track) {
@@ -912,11 +849,6 @@ impl StageApp {
         }
     }
 
-    fn update_replay_clips(&mut self) -> bool {
-        self.playing = false;
-        self.activate_loaded_project(false).is_ok()
-    }
-
     fn restore_timeline_edit(&mut self, redo: bool) {
         let clips = self.project.clips.clone();
         let changed = if redo {
@@ -928,15 +860,7 @@ impl StageApp {
             self.playing = false;
             self.timeline.clear_selection();
             if self.project.clips != clips {
-                if !self.update_replay_clips() {
-                    if redo {
-                        self.timeline.history.undo(&mut self.project);
-                    } else {
-                        self.timeline.history.redo(&mut self.project);
-                    }
-                    self.project.clips = clips;
-                    return;
-                }
+                self.refresh_scene();
                 self.selected_clip_idx = self
                     .selected_clip_idx
                     .min(self.project.clips.len().saturating_sub(1));
@@ -1105,6 +1029,23 @@ impl StageApp {
             return;
         }
 
+        let waiting = match self.capture_when {
+            CaptureWhen::Loading => !self.scene_pending(),
+            CaptureWhen::Ready => self.is_loading(),
+            CaptureWhen::Settled => {
+                self.is_loading()
+                    || self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.is_streaming())
+            }
+        };
+        // A window that never gets there is still captured, so a script cannot hang.
+        if waiting && self.started_at.elapsed().as_secs() < 90 {
+            self.frames_rendered = 0;
+            ctx.request_repaint();
+            return;
+        }
         self.frames_rendered = self.frames_rendered.saturating_add(1);
         if !self.screenshot_requested && self.frames_rendered >= 8 {
             self.screenshot_requested = true;
@@ -1369,9 +1310,7 @@ impl eframe::App for StageApp {
                                 self.browse_add_resource_pack_dialog();
                             }
                             LeftRailAction::AddCamera => self.add_camera(),
-                            LeftRailAction::ClipsChanged => {
-                                self.update_replay_clips();
-                            }
+                            LeftRailAction::ClipsChanged => self.refresh_scene(),
                             LeftRailAction::AddCameraKeyframe => self.add_keyframe_at_playhead(),
                             LeftRailAction::SelectClip(i) => {
                                 self.selected_clip_idx = i;
@@ -1438,15 +1377,23 @@ impl eframe::App for StageApp {
         // 5. Central 3D wgpu HDR Viewport Canvas
         let elapsed_secs = self.started_at.elapsed().as_secs_f32();
         let mut vp_actions = Vec::new();
+        let mut viewport_rect = egui::Rect::ZERO;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.inner_margin(Margin::same(8)))
             .show(ctx, |ui| {
+                viewport_rect = ui.max_rect();
+                // The loaded scene still belongs to the previous project while one opens.
+                let session = if self.scene_pending() {
+                    None
+                } else {
+                    self.session.as_mut()
+                };
                 vp_actions = show_viewport(
                     ui,
                     &palette,
                     &mut self.project,
                     &mut self.viewport,
-                    self.session.as_mut(),
+                    session,
                     elapsed_secs,
                     !self.show_export_modal
                         && !self.show_mub_modal
@@ -1455,6 +1402,7 @@ impl eframe::App for StageApp {
                         && !self.timeline.is_grabbing(),
                 );
             });
+        self.show_loading_card(ctx, &palette, viewport_rect);
         self.handle_panel_shortcuts(ctx);
         for act in vp_actions {
             match act {
@@ -1525,7 +1473,7 @@ impl eframe::App for StageApp {
                         .pick_files()
                     {
                         self.show_mub_modal = false;
-                        self.open_clip_paths(&files);
+                        self.open_clip_paths(&files, None);
                     }
                 }
                 MubImportAction::BrowseSessionDir => {
@@ -1677,8 +1625,11 @@ impl eframe::App for StageApp {
         }
 
         // 10. Automated Screenshot Capture Lifecycle
+        let loading = self.is_loading();
         if let Some(benchmark) = &mut self.benchmark {
-            benchmark.tick(ctx, self.session.as_ref(), &self.project);
+            if !loading {
+                benchmark.tick(ctx, self.session.as_ref(), &self.project);
+            }
         } else {
             self.process_screenshot_lifecycle(ctx);
         }

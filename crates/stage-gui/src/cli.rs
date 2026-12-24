@@ -4,6 +4,17 @@ use std::path::PathBuf;
 
 use stage_ui::ThemePreset;
 
+/// When `--screenshot` takes its picture.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum CaptureWhen {
+    /// While the project can be edited but its scene is still loading.
+    Loading,
+    #[default]
+    Ready,
+    /// Once all terrain has reached the graphics card.
+    Settled,
+}
+
 pub(crate) struct CliArgs {
     /// Overrides the saved theme for this run.
     pub theme: Option<ThemePreset>,
@@ -13,6 +24,7 @@ pub(crate) struct CliArgs {
     pub jump_player: bool,
     pub export_codec: Option<stage_types::VideoCodec>,
     pub screenshot_path: Option<PathBuf>,
+    pub capture_when: CaptureWhen,
     pub open_zip: Option<PathBuf>,
     pub open_dir: Option<PathBuf>,
     pub open_project: Option<PathBuf>,
@@ -31,6 +43,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
     let mut jump_player = false;
     let mut export_codec = None;
     let mut screenshot_path = None;
+    let mut capture_when = CaptureWhen::default();
     let mut open_zip = None;
     let mut open_dir = None;
     let mut open_project = None;
@@ -79,6 +92,13 @@ pub(crate) fn parse_cli_args() -> CliArgs {
                     screenshot_path = Some(PathBuf::from(val));
                 }
             }
+            "--capture" => {
+                capture_when = match args.next().as_deref() {
+                    Some("loading") => CaptureWhen::Loading,
+                    Some("settled") => CaptureWhen::Settled,
+                    _ => CaptureWhen::Ready,
+                };
+            }
             "--open" => {
                 if let Some(val) = args.next() {
                     open_zip = Some(PathBuf::from(val));
@@ -117,6 +137,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
         jump_player,
         export_codec,
         screenshot_path,
+        capture_when,
         open_zip,
         open_dir,
         open_project,

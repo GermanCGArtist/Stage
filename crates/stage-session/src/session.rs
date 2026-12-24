@@ -12,10 +12,7 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, unbounded};
 use glam::Vec3;
 use parking_lot::Mutex;
-use stage_assets::{
-    AssetBuildConfig, BlockRegistryVisuals, PlayerSkinBank, TextureAtlas, load_default_assets,
-    load_player_skins_from_packs,
-};
+use stage_assets::{PlayerSkinBank, TextureAtlas};
 use stage_encode::{
     EncoderCapabilityReport, ExportJobConfig, ExportProgress, ExportStatus, ResolvedBackend,
     VideoExporter,
@@ -27,15 +24,13 @@ use stage_render::{
 };
 use stage_replay::{
     AsyncReplayStream, EntityKind, EntitySnapshot, LocalPlayerPov, ReplayFrameDelta,
-    VirtualTimelinePlayer,
 };
-use stage_types::{
-    CameraPose, ClipSourceKind, SceneVisibility, StageProject, output_time_to_replay_tick,
-};
-use stage_world::{PreparedChunk, SavedWorld, WorldMeshManager};
+use stage_types::{CameraPose, SceneVisibility, StageProject, output_time_to_replay_tick};
+use stage_world::{PreparedChunk, WorldMeshManager};
 use tracing::{info, warn};
 
 use crate::live_world::LiveWorld;
+use crate::loader::{LoadedScene, SceneAssets, SceneLoad};
 use crate::offscreen_scene::{FrameAdjustments, FrameSampling, OffscreenScene};
 
 /// Converts `stage_assets::TextureAtlas` into `stage_render::AtlasUpload`.
@@ -357,7 +352,7 @@ pub struct SessionEngine {
     world: Option<LiveWorld>,
     live_pt: Option<bool>,
     pending_gpu_uploads: PendingGpuUploads,
-    cached_assets: Option<(String, Arc<TextureAtlas>, Arc<BlockRegistryVisuals>)>,
+    assets: Option<SceneAssets>,
     skin_bank: PlayerSkinBank,
     uploaded_skin_revision: u64,
     last_requested_tick: Option<u64>,
@@ -407,7 +402,7 @@ impl SessionEngine {
             world: None,
             live_pt: None,
             pending_gpu_uploads: PendingGpuUploads::default(),
-            cached_assets: None,
+            assets: None,
             skin_bank,
             uploaded_skin_revision,
             last_requested_tick: None,
@@ -672,253 +667,101 @@ impl SessionEngine {
         }
     }
 
-    fn ensure_assets_loaded(
-        &mut self,
-        mc_version: &str,
-        extra_pack_paths: &[PathBuf],
-        force_reload: bool,
-    ) -> Result<(Arc<TextureAtlas>, Arc<BlockRegistryVisuals>)> {
-        if !force_reload
-            && let Some((ref ver, ref atlas, ref visuals)) = self.cached_assets
-            && ver == mc_version
+    fn install_assets(&mut self, assets: SceneAssets) {
+        if self
+            .assets
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.atlas, &assets.atlas))
         {
-            return Ok((Arc::clone(atlas), Arc::clone(visuals)));
+            return;
         }
-        info!(
-            "Loading Minecraft vanilla assets for version '{}' (+ {} overlay pack(s))...",
-            mc_version,
-            extra_pack_paths.len()
-        );
-        let (atlas, visuals, stack) = load_default_assets(
-            Some(mc_version),
-            extra_pack_paths,
-            &AssetBuildConfig::default(),
-        )
-        .with_context(|| format!("Failed to load Minecraft assets for {mc_version}"))?;
-        let atlas = Arc::new(atlas);
-        let visuals = Arc::new(visuals);
-        let upload = atlas_to_upload(&atlas);
-
-        self.skin_bank = load_player_skins_from_packs(&stack);
-        let skin_uploads = skin_bank_to_uploads(&self.skin_bank);
+        self.skin_bank = assets.skins.clone();
         self.uploaded_skin_revision = self.skin_bank.revision();
-
-        {
-            let mut r = self.renderer.lock();
-            r.upload_atlas(&self.device, &self.queue, &upload);
-            r.upload_player_skins(&self.device, &self.queue, &skin_uploads);
-        }
-
-        self.cached_assets = Some((
-            mc_version.to_string(),
-            Arc::clone(&atlas),
-            Arc::clone(&visuals),
-        ));
-        Ok((atlas, visuals))
+        let mut renderer = self.renderer.lock();
+        renderer.upload_atlas(&self.device, &self.queue, &atlas_to_upload(&assets.atlas));
+        renderer.upload_player_skins(
+            &self.device,
+            &self.queue,
+            &skin_bank_to_uploads(&self.skin_bank),
+        );
+        drop(renderer);
+        self.assets = Some(assets);
     }
 
-    /// Reloads enabled resource packs over the vanilla JAR and re-meshes all loaded chunks.
-    pub fn reload_resource_packs(&mut self, project: &StageProject) -> Result<String> {
-        let extra_packs = enabled_extra_pack_paths(project);
-        let (_, visuals) = self.ensure_assets_loaded(&project.mc_version, &extra_packs, true)?;
+    /// Reads the enabled resource packs of `project` in the background.
+    pub fn begin_pack_reload(&self, project: &StageProject) -> Receiver<Result<SceneAssets>> {
+        let (send, receive) = unbounded();
+        let version = project.mc_version.clone();
+        let packs = enabled_extra_pack_paths(project);
+        let failed = send.clone();
+        let spawned = std::thread::Builder::new()
+            .name("stage-pack-reload".into())
+            .spawn(move || {
+                let _ = send.send(SceneAssets::load(&version, packs));
+            });
+        if let Err(error) = spawned {
+            let _ = failed.send(Err(error.into()));
+        }
+        receive
+    }
+
+    /// Switches to reloaded resource packs and re-meshes the loaded chunks with them.
+    pub fn finish_pack_reload(&mut self, assets: SceneAssets) {
         if let Some(world) = &self.world {
+            let visuals = Arc::clone(&assets.visuals);
             world.edit(|w| w.set_registry(visuals));
         }
-        Ok(format!(
-            "Reloaded {} overlay pack(s) over MC {}",
-            extra_packs.len(),
-            project.mc_version
-        ))
+        self.install_assets(assets);
     }
 
-    /// Opens and virtually stitches all real clips in `project`, decodes the initial tick,
-    /// meshes initial chunks synchronously, and hands the player off to `AsyncReplayStream`
-    /// for 100% non-blocking background playback & segment prefetch!
-    pub fn load_project_clips(
-        &mut self,
-        project: &mut StageProject,
-        initialize_cameras: bool,
-    ) -> Result<String> {
-        let has_enabled_clips = project.clips.iter().any(|clip| clip.enabled);
-        let has_replay = project
-            .clips
-            .iter()
-            .any(|clip| clip.enabled && clip.source_kind != ClipSourceKind::Demo);
-        let saved = project
-            .saved_world
-            .as_deref()
-            .map(SavedWorld::open)
-            .transpose()?;
-        if !has_replay {
-            let saved_world = if let Some(saved) = saved {
-                let version = saved.version.clone();
-                let mut anchor = saved.spawn;
-                let extra_packs = enabled_extra_pack_paths(project);
-                let (_, visuals) = self.ensure_assets_loaded(&version, &extra_packs, false)?;
-                let mut world = WorldMeshManager::new(visuals, project.world.clone());
-                world.attach_saved_world(saved, &version);
-                project.mc_version = version;
-                world.load_saved_world_sync(anchor, 12, || false);
-                if world.store().chunk_count() == 0 {
-                    if let Some(err) = world.saved_last_error() {
-                        anyhow::bail!(
-                            "Loaded 0 chunks from Minecraft world ({} unreadable; first error: {err})",
-                            world.saved_failed_chunks()
-                        );
-                    }
-                    anyhow::bail!(
-                        "Loaded 0 chunks from Minecraft world near ({:.0}, {:.0}, {:.0})",
-                        anchor.x,
-                        anchor.y,
-                        anchor.z
-                    );
-                }
-                if let Some((bmin, bmax)) = world.store().world_bounds() {
-                    anchor = Vec3::new(
-                        (bmin[0] + bmax[0]) as f32 * 0.5,
-                        bmin[1] as f32 * 0.25 + bmax[1] as f32 * 0.75,
-                        (bmin[2] + bmax[2]) as f32 * 0.5,
-                    );
-                }
-                if initialize_cameras {
-                    recenter_cameras_around(project, anchor);
-                }
-                Some((world, anchor))
-            } else {
-                None
-            };
-            self.stream = None;
-            self.world = None;
-            self.pending_gpu_uploads.clear();
-            self.last_requested_tick = None;
-            self.live_entities.clear();
-            self.live_local_player = None;
-            self.live_world_tod_hours = None;
-            self.live_rain_level = 0.0;
-            if let Some((world, anchor)) = saved_world {
-                self.start_live_world(world, anchor)?;
-                return Ok(format!(
-                    "Opened Minecraft world · MC {}",
-                    project.mc_version
-                ));
-            }
-            let mut r = self.renderer.lock();
-            r.clear_chunks();
-            if has_enabled_clips {
+    /// Opens the clips and terrain of `project` in the background. The current scene stays until
+    /// the result is passed to [`Self::install_scene`].
+    pub fn begin_load(&self, project: &StageProject, place_cameras: bool) -> Result<SceneLoad> {
+        SceneLoad::spawn(project.clone(), place_cameras, self.assets.clone())
+    }
+
+    /// Replaces the current scene with a loaded one.
+    pub fn install_scene(&mut self, scene: LoadedScene) -> Result<()> {
+        if let Some(assets) = scene.assets {
+            self.install_assets(assets);
+        }
+        self.stream = None;
+        self.world = None;
+        self.pending_gpu_uploads.clear();
+        self.last_requested_tick = None;
+        self.live_entities.clear();
+        self.live_local_player = None;
+        self.live_world_tod_hours = None;
+        self.live_rain_level = 0.0;
+        if let Some((world, anchor)) = scene.world {
+            self.start_live_world(world, anchor)?;
+        } else {
+            let mut renderer = self.renderer.lock();
+            renderer.clear_chunks();
+            if scene.show_demo {
                 for chunk in build_demo_citadel_chunks() {
-                    r.upload_chunk(&self.device, chunk, Vec3::new(0.0, 90.0, 90.0));
+                    renderer.upload_chunk(&self.device, chunk, Vec3::new(0.0, 90.0, 90.0));
                 }
             }
-            return Ok(if has_enabled_clips {
-                "Loaded Demo Citadel 3D scene"
-            } else {
-                "Timeline has no enabled clips"
-            }
-            .into());
         }
-
-        let mut player = VirtualTimelinePlayer::from_clip_refs(&project.clips)
-            .context("Failed to open Flashback clip(s)")?;
-
-        // A corrupt clip can be skipped while later clips still load. Match metadata to
-        // the original project slots so timeline lengths always match the live stream.
-        let mut accepted = player.clips().iter().peekable();
-        let mut detected_ver = project.mc_version.clone();
-        let mut skipped = 0;
-        for (index, clip_ref) in project.clips.iter_mut().enumerate() {
-            if !clip_ref.enabled || clip_ref.source_kind == ClipSourceKind::Demo {
-                continue;
-            }
-            if !accepted
-                .peek()
-                .is_some_and(|clip| clip.source_ref_idx == Some(index))
-            {
-                clip_ref.enabled = false;
-                skipped += 1;
-                continue;
-            }
-            let clip = accepted.next().expect("the accepted clip was just matched");
-            let meta = clip.archive.metadata();
-            clip_ref.total_ticks = clip.archive.total_ticks().max(1);
-            clip_ref.trim_in_ticks = clip.trim_in_ticks;
-            clip_ref.trim_out_ticks = clip.trim_out_ticks.max(1);
-            if !meta.version_string.is_empty() {
-                clip_ref.mc_version = meta.version_string.clone();
-                detected_ver = meta.version_string.clone();
-            }
-            if meta.data_version > 0 {
-                clip_ref.data_version = meta.data_version as u32;
-            }
+        if let Some(replay) = scene.replay {
+            self.live_entities = replay.entities;
+            self.live_local_player = replay.local_player;
+            self.live_world_tod_hours = Some(replay.tod_hours);
+            self.live_rain_level = replay.rain;
+            self.last_requested_tick = Some(replay.tick);
+            self.sync_entity_skins_to_gpu();
+            // Chunks are prepared inside the worker, not on the UI thread.
+            self.stream = Some(AsyncReplayStream::spawn_with_prepare(
+                replay.player,
+                |mut delta| {
+                    let prepared =
+                        PreparedChunk::prepare_all(std::mem::take(&mut delta.loaded_chunks));
+                    PreparedReplayDelta { delta, prepared }
+                },
+            ));
         }
-        project.mc_version = detected_ver.clone();
-
-        let extra_packs = enabled_extra_pack_paths(project);
-        let (_, visuals) = self.ensure_assets_loaded(&detected_ver, &extra_packs, false)?;
-
-        let mut world = WorldMeshManager::new(visuals, project.world.clone());
-        if let Some(saved) = saved {
-            world.attach_saved_world(saved, &detected_ver);
-        }
-        let target_tick = output_time_to_replay_tick(
-            project.timeline.playhead_secs,
-            &project.timeline,
-            player.total_ticks(),
-        )
-        .floor() as u64;
-
-        let mut delta = player
-            .seek_to_tick(target_tick)
-            .context("Failed to decode initial replay frame")?;
-
-        world.take_frame_delta(&mut delta);
-        self.live_entities = delta.entities;
-        self.live_local_player = delta.local_player;
-        self.live_world_tod_hours = Some(mc_ticks_to_hours(delta.time_of_day_ticks));
-        self.live_rain_level = delta.rain_level;
-        self.last_requested_tick = Some(target_tick);
-        self.sync_entity_skins_to_gpu();
-
-        let anchor = delta
-            .local_player
-            .map(|p| {
-                Vec3::new(
-                    p.position.x as f32,
-                    p.position.y as f32,
-                    p.position.z as f32,
-                )
-            })
-            .or_else(|| world.store().world_center())
-            .or_else(|| world.saved_spawn())
-            .unwrap_or(Vec3::new(0.0, 68.0, 0.0));
-
-        if initialize_cameras {
-            recenter_cameras_around(project, anchor);
-        }
-
-        let loaded = world.store().chunk_count();
-        self.start_live_world(world, anchor)?;
-        let clip_count = player.clip_count();
-        let mut summary =
-            format!("Loaded {clip_count} clip(s) · {loaded} chunks · MC {detected_ver}",);
-        if skipped > 0 {
-            use std::fmt::Write as _;
-            let _ = write!(summary, " | {skipped} unreadable clip(s) disabled");
-        }
-        info!(
-            "{summary} @ anchor=({:.1}, {:.1}, {:.1})",
-            anchor.x, anchor.y, anchor.z
-        );
-
-        // Move the initialized player onto the dedicated non-blocking background streamer,
-        // running `PreparedChunk::prepare_all` inside the worker thread!
-        self.stream = Some(AsyncReplayStream::spawn_with_prepare(
-            player,
-            |mut delta| {
-                let prepared = PreparedChunk::prepare_all(std::mem::take(&mut delta.loaded_chunks));
-                PreparedReplayDelta { delta, prepared }
-            },
-        ));
-        Ok(summary)
+        Ok(())
     }
 
     fn start_live_world(&mut self, mut world: WorldMeshManager, anchor: Vec3) -> Result<()> {
@@ -1185,9 +1028,9 @@ impl SessionEngine {
         let project_clone = project.clone();
         let caps_clone = self.capabilities.clone();
         let cached_assets = self
-            .cached_assets
+            .assets
             .as_ref()
-            .map(|(_, atlas, visuals)| (Arc::clone(atlas), Arc::clone(visuals)));
+            .map(|assets| (Arc::clone(&assets.atlas), Arc::clone(&assets.visuals)));
         let skins = self.skin_bank.clone();
 
         let total_frames = (project.timeline.target_duration_secs
@@ -1311,7 +1154,7 @@ pub(crate) fn mc_ticks_to_hours(time_of_day_ticks: i64) -> f32 {
     ((wrapped / 1000.0) + 6.0).rem_euclid(24.0)
 }
 
-fn recenter_cameras_around(project: &mut StageProject, anchor: Vec3) {
+pub(crate) fn recenter_cameras_around(project: &mut StageProject, anchor: Vec3) {
     let target = anchor + Vec3::new(0.0, 12.0, 0.0);
     let dur = project.timeline.target_duration_secs;
     let track_offsets: &[&[Vec3]] = &[
