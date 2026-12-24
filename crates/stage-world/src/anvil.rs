@@ -19,6 +19,7 @@ const MAX_NBT: usize = 16 * 1024 * 1024;
 const SECTOR: u64 = 4096;
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use std::io::Write;
 
@@ -972,17 +973,15 @@ impl SavedChunk {
 
     pub fn get_light(&self, x: usize, y: i32, z: usize) -> (u8, u8) {
         let idx = voxel(x, y, z);
-        self.section(y).map_or_else(
-            || {
-                (
-                    0,
-                    if y >= self.non_air_bounds.1 {
-                        self.default_sky
-                    } else {
-                        0
-                    },
-                )
-            },
+        self.section(y).map_or(
+            (
+                0,
+                if y >= self.non_air_bounds.1 {
+                    self.default_sky
+                } else {
+                    0
+                },
+            ),
             |sec| (sec.block.at(idx), sec.sky.at(idx)),
         )
     }
