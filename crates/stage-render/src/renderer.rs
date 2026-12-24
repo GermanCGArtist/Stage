@@ -2156,7 +2156,8 @@ impl StageRenderer {
         }
         self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         self.pt_generation = self.pt_generation.wrapping_add(1);
-        self.pt_in_flight = false;
+        // A previous render may still be queued. Keep its slot until we
+        // receive and discard its old-generation result.
         self.pt_prev_view_proj = None;
         self.pt_prev_inv_view_proj = None;
         self.pt_prev_camera_pos = None;
@@ -2791,16 +2792,14 @@ impl StageRenderer {
                                 depth_or_array_layers: 1,
                             },
                         );
-                        if res.progressive {
-                            let prev_spp = self.pt_accum_samples.saturating_sub(1);
-                            self.pt_accum_samples = if self.pt_accum_frames <= 1 || prev_spp == 0 {
-                                res.added_samples
-                            } else {
-                                self.pt_accum_samples + res.added_samples
-                            };
+                        // The preview is not accumulated by OptiX. Start the
+                        // count at the first progressive pass, then include
+                        // every pass even when each one adds just one sample.
+                        self.pt_accum_samples = if res.progressive && self.pt_accum_frames > 1 {
+                            self.pt_accum_samples.saturating_add(res.added_samples)
                         } else {
-                            self.pt_accum_samples = res.added_samples;
-                        }
+                            res.added_samples
+                        };
                         self.pt_accum_frames = self.pt_accum_frames.saturating_add(1);
                         self.pt_displayed = Some(self.pt_submitted);
                         self.pt_last_stats = res.stats;
@@ -2819,7 +2818,10 @@ impl StageRenderer {
             let max_bounces = pt_cfg.max_bounces.clamp(1, 8);
             self.pt_target_samples = max_samples;
 
-            let mut key = self.pt_scene_rev;
+            // A partial terrain preview is still useful at the same camera.
+            // Track scene revisions separately so only camera/look changes
+            // discard the frame, while any geometry change resets sampling.
+            let mut key = 0u64;
             let mix = |k: &mut u64, bits: u64| {
                 *k = k.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(bits);
             };
@@ -2900,18 +2902,29 @@ impl StageRenderer {
                 mix(&mut key, ent.pitch_rad.to_bits() as u64);
             }
 
-            let moved = key != self.pt_accum_key || self.pt_accum_size != (w, h);
-            if moved {
+            let view_changed = key != self.pt_accum_key || self.pt_accum_size != (w, h);
+            let moved = view_changed || self.pt_submitted != self.pt_scene_rev;
+            if view_changed {
                 self.pt_accum_key = key;
                 self.pt_accum_size = (w, h);
                 self.pt_generation = self.pt_generation.wrapping_add(1);
+            }
+            if moved {
                 self.pt_accum_frames = 0;
                 self.pt_accum_samples = 0;
             }
 
             // 3. Submit next async PT pass if the background worker is free and not yet converged.
             let converged = !moved && self.pt_accum_samples >= max_samples;
-            if !self.pt_in_flight && !converged {
+            // Limit intermediate IAS builds during heavy streaming. As soon
+            // as the upload queue drains, render the complete scene immediately.
+            let defer_preview = !view_changed
+                && self.pt_displayed.is_some()
+                && self.pending_pt_bytes() > 0
+                && self
+                    .pt_last_launch
+                    .is_some_and(|t| t.elapsed().as_millis() < 600);
+            if !self.pt_in_flight && !converged && !defer_preview {
                 let progressive = !moved && self.pt_accum_frames >= 1;
                 let can_upscale = pt_cfg.upscale_2x
                     && w >= 640

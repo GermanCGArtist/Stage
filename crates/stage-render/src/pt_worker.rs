@@ -134,8 +134,10 @@ impl PtWorker {
                                 }
                             }
                             PtCommand::Render(req) => {
-                                // Coalesce stale queued renders so slider/camera updates stay snappy.
+                                // Render exactly the geometry queued before this request.
+                                // Draining later uploads here can starve previews for seconds.
                                 pending_render = Some(*req);
+                                break;
                             }
                             PtCommand::Shutdown => {
                                 should_shutdown = true;

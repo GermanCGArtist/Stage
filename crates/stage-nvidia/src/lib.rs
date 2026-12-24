@@ -598,7 +598,7 @@ mod pt_tests {
                     },
                 ];
                 let inds = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
-                pt.upsert_chunk(&ChunkMeshUpload {
+                let upload = ChunkMeshUpload {
                     cx,
                     cz,
                     kind: MeshKind::Full,
@@ -610,8 +610,16 @@ mod pt_tests {
                     },
                     cutout: Default::default(),
                     translucent: Default::default(),
-                })
-                .expect("upsert_chunk");
+                };
+                if count == 0 {
+                    // Invalidate queued builds before their compaction fence.
+                    pt.upsert_chunk(&upload).unwrap();
+                    pt.upsert_chunk(&upload).unwrap();
+                    pt.remove_chunk(cx, cz);
+                    pt.upsert_chunk(&upload).unwrap();
+                    pt.clear_chunks();
+                }
+                pt.upsert_chunk(&upload).expect("upsert_chunk");
                 count += 1;
             }
         }
