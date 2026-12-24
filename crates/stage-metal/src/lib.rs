@@ -678,4 +678,236 @@ mod tests {
         let nonzero = out.iter().filter(|&&v| v != 0).count();
         assert!(nonzero > out.len() / 2);
     }
+
+    #[test]
+    fn metal_pt_fog_softens_distant_horizon_at_sunset() {
+        let mut pt = MetalPathTracer::new().expect("MetalPathTracer::new");
+        pt.upload_atlas(&AtlasUpload::default_procedural())
+            .expect("upload_atlas");
+
+        let push_box = |verts: &mut Vec<stage_render::TerrainVertex>,
+                        inds: &mut Vec<u32>,
+                        x0: f32,
+                        x1: f32,
+                        y0: f32,
+                        y1: f32,
+                        z0: f32,
+                        z1: f32,
+                        tint: u32| {
+            let faces = [
+                // +Z front face (normal index 4)
+                (
+                    [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+                    4u32,
+                ),
+                // +Y top face (normal index 0)
+                (
+                    [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]],
+                    0u32,
+                ),
+                // -X side face (normal index 3)
+                (
+                    [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+                    3u32,
+                ),
+                // +X side face (normal index 2)
+                (
+                    [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]],
+                    2u32,
+                ),
+            ];
+            for (corners, n) in faces {
+                let base = verts.len() as u32;
+                let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+                for (pos, uv) in corners.into_iter().zip(uvs) {
+                    verts.push(stage_render::TerrainVertex {
+                        pos,
+                        normal_ao_light: n | (15 << 16),
+                        uv_tile: [uv[0], uv[1], 1.0],
+                        tint_emissive: tint,
+                    });
+                }
+                inds.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+            }
+        };
+
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        // Flat terrain extending past 1200 blocks
+        push_box(
+            &mut verts,
+            &mut inds,
+            -1200.0,
+            1200.0,
+            62.0,
+            64.0,
+            -1400.0,
+            100.0,
+            0x0040_5240,
+        );
+        // Dark towers receding toward the sunset horizon
+        let towers = [
+            (-18.0, -80.0, 108.0),
+            (-10.0, -180.0, 118.0),
+            (0.0, -340.0, 130.0),
+            (16.0, -600.0, 145.0),
+            (40.0, -950.0, 165.0),
+        ];
+        for (tx, tz, top_y) in towers {
+            push_box(
+                &mut verts,
+                &mut inds,
+                tx - 8.0,
+                tx + 8.0,
+                64.0,
+                top_y,
+                tz - 8.0,
+                tz + 8.0,
+                0x0048_4448,
+            );
+        }
+        // Distant horizon ridge
+        push_box(
+            &mut verts,
+            &mut inds,
+            -1200.0,
+            1200.0,
+            64.0,
+            132.0,
+            -1100.0,
+            -1060.0,
+            0x002c_302c,
+        );
+
+        pt.upsert_chunk(&stage_render::ChunkMeshUpload {
+            cx: 0,
+            cz: 0,
+            kind: stage_render::MeshKind::Full,
+            aabb_min: [-1200.0, 62.0, -1400.0],
+            aabb_max: [1200.0, 170.0, 100.0],
+            opaque: stage_render::MeshBufferData {
+                vertices: verts,
+                indices: inds,
+            },
+            cutout: Default::default(),
+            translucent: Default::default(),
+        })
+        .expect("upsert fog test world");
+        pt.build_ias().expect("build_ias fog test");
+
+        let w = 640u32;
+        let h = 360u32;
+        let cam = glam::Vec3::new(0.0, 120.0, 20.0);
+        let target = glam::Vec3::new(10.0, 104.0, -400.0);
+        let proj = glam::Mat4::perspective_infinite_reverse_rh(
+            55f32.to_radians(),
+            w as f32 / h as f32,
+            0.2,
+        );
+        let vp = proj * glam::Mat4::look_at_rh(cam, target, glam::Vec3::Y);
+        let az = 65f32.to_radians();
+        let sun_dir = glam::Vec3::new(az.sin(), 0.0, -az.cos()).normalize();
+        let sky_horizon = [0.62, 0.2275, 0.0825];
+        let sky_zenith = [0.02275, 0.0755, 0.2285];
+
+        let mut render = |fog_density: f32, fog_steps: u32, save_as: Option<&str>| {
+            let mut out = vec![0u16; (w * h * 4) as usize];
+            let params = PathTracerFrameParams {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                prev_view_proj: vp.to_cols_array_2d(),
+                prev_inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_pos: cam.to_array(),
+                prev_camera_pos: cam.to_array(),
+                sun_dir: sun_dir.to_array(),
+                sun_color: [1.0, 0.465, 0.20],
+                sun_intensity: 1.85,
+                sky_zenith,
+                sky_horizon,
+                fog_density,
+                volumetric_fog_steps: fog_steps,
+                ..Default::default()
+            };
+            pt.render_frame(
+                w,
+                h,
+                &params,
+                &PathTracerConfig {
+                    spp: 4,
+                    max_bounces: 3,
+                    denoise: false,
+                    temporal: false,
+                    upscale_2x: false,
+                    reset_history: true,
+                    frame_index: 1,
+                    accumulate: false,
+                },
+                &mut out,
+            )
+            .expect("render fog frame");
+            if let Some(path) = save_as {
+                save_tonemapped_png(path, w, h, &out);
+            }
+            // Sample a band right across the distant horizon ridge (just below horizon line)
+            let mut sum = [0.0f32; 3];
+            let mut count = 0u32;
+            for x in (w / 4)..(3 * w / 4) {
+                let y = h / 2 - 4;
+                let idx = ((y * w + x) * 4) as usize;
+                sum[0] += f16_to_f32(out[idx]);
+                sum[1] += f16_to_f32(out[idx + 1]);
+                sum[2] += f16_to_f32(out[idx + 2]);
+                count += 1;
+            }
+            sum.map(|c| c / count as f32)
+        };
+
+        let dist_to_horizon = |rgb: [f32; 3]| {
+            ((rgb[0] - sky_horizon[0]).powi(2)
+                + (rgb[1] - sky_horizon[1]).powi(2)
+                + (rgb[2] - sky_horizon[2]).powi(2))
+            .sqrt()
+        };
+
+        let off = render(
+            0.0,
+            6,
+            Some(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../target/metal_pt_fog_off.png"
+            )),
+        );
+        let mid = render(
+            0.24,
+            6,
+            Some(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../target/metal_pt_fog_024.png"
+            )),
+        );
+        let mid_analytic = render(0.24, 0, None);
+        let dense = render(
+            0.58,
+            6,
+            Some(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../target/metal_pt_fog_058.png"
+            )),
+        );
+        eprintln!(
+            "horizon ridge rgb: off={off:?} fog024={mid:?} analytic024={mid_analytic:?} fog058={dense:?}"
+        );
+        assert!(
+            dist_to_horizon(mid) < dist_to_horizon(off) * 0.65,
+            "fog_density=0.24 should noticeably blend the distant ridge toward the horizon: off={off:?}, mid={mid:?}"
+        );
+        assert!(
+            dist_to_horizon(mid_analytic) < dist_to_horizon(off) * 0.65,
+            "analytic aerial perspective should still apply with fog_steps=0: off={off:?}, mid_analytic={mid_analytic:?}"
+        );
+        assert!(
+            dist_to_horizon(dense) < dist_to_horizon(mid),
+            "fog_density=0.58 should be foggier than 0.24: mid={mid:?}, dense={dense:?}"
+        );
+    }
 }

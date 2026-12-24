@@ -215,6 +215,45 @@ PT_FN float eval_water_caustics(float3 pos, float time_secs, PT_PARAMS p) {
     return clampf(net * 2.4f, 0.0f, 2.5f);
 }
 
+// Integrates an exponential height-fog layer clamped below `ref_y` along `[t_start, t_end]`.
+PT_FN float integrate_height_fog_layer(
+    float y0, float dy, float t_start, float t_end, float base_sigma, float ref_y, float falloff)
+{
+    if (t_end <= t_start || base_sigma <= 1e-8f) return 0.0f;
+    float ya = y0 + dy * t_start;
+    float yb = y0 + dy * t_end;
+    float tau = 0.0f;
+    float ta = t_start;
+    float tb = t_end;
+
+    if (ya < ref_y && yb < ref_y) {
+        return base_sigma * (tb - ta);
+    }
+    if (ya < ref_y && yb > ref_y) {
+        float t_cross = t_start + (ref_y - ya) / dy;
+        tau += base_sigma * (t_cross - t_start);
+        ta = t_cross;
+        ya = ref_y;
+    } else if (ya > ref_y && yb < ref_y) {
+        float t_cross = t_start + (ref_y - ya) / dy;
+        tau += base_sigma * (t_end - t_cross);
+        tb = t_cross;
+        yb = ref_y;
+    }
+
+    float len = tb - ta;
+    if (len <= 0.0f) return tau;
+    float s_a = base_sigma * expf(-falloff * fmaxf(ya - ref_y, 0.0f));
+    float s_b = base_sigma * expf(-falloff * fmaxf(yb - ref_y, 0.0f));
+    float k_dy = falloff * dy;
+    if (fabsf(k_dy * len) < 1e-3f) {
+        tau += 0.5f * (s_a + s_b) * len;
+    } else {
+        tau += (s_a - s_b) / k_dy;
+    }
+    return fmaxf(tau, 0.0f);
+}
+
 // Henyey-Greenstein phase function for volumetric single scattering.
 PT_FN float phase_hg(float cos_theta, float g) {
     float g2 = g * g;
@@ -1001,7 +1040,8 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
 
         float3 primary_orig = ray_orig;
         float3 primary_dir = ray_dir;
-        float primary_hit_t = 220.0f;
+        float primary_hit_t = 280.0f;
+        bool primary_hit = false;
 
         float3 throughput = f3(1.0f, 1.0f, 1.0f);
         float3 sample_rad = f3(0.0f, 0.0f, 0.0f);
@@ -1065,21 +1105,24 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
                 n = geo_n;
             }
 
-            if (step == 0u && s == 0u) {
-                out.hit = true;
-                out.pos = pay.pos;
-                out.f0 = pay.f0;
-                out.roughness = pay.roughness;
-                out.metallic = pay.metallic;
-                primary_hit_t = fminf(pay.t, 220.0f);
-                out.albedo = clamp3(pay.albedo, 0.0f, 1.0f);
-                out.normal = n;
-                if (p.reset_history == 0u) {
-                    float4 prev_clip = mul_mat4_vec4(p.prev_view_proj, f4(pay.pos.x, pay.pos.y, pay.pos.z, 1.0f));
-                    if (prev_clip.w > 1e-4f) {
-                        float puv_x = (prev_clip.x / prev_clip.w) * 0.5f + 0.5f;
-                        float puv_y = 0.5f - (prev_clip.y / prev_clip.w) * 0.5f;
-                        out.flow = f2((uv_x - puv_x) * float(w), (uv_y - puv_y) * float(h));
+            if (step == 0u) {
+                primary_hit = true;
+                primary_hit_t = pay.t;
+                if (s == 0u) {
+                    out.hit = true;
+                    out.pos = pay.pos;
+                    out.f0 = pay.f0;
+                    out.roughness = pay.roughness;
+                    out.metallic = pay.metallic;
+                    out.albedo = clamp3(pay.albedo, 0.0f, 1.0f);
+                    out.normal = n;
+                    if (p.reset_history == 0u) {
+                        float4 prev_clip = mul_mat4_vec4(p.prev_view_proj, f4(pay.pos.x, pay.pos.y, pay.pos.z, 1.0f));
+                        if (prev_clip.w > 1e-4f) {
+                            float puv_x = (prev_clip.x / prev_clip.w) * 0.5f + 0.5f;
+                            float puv_y = 0.5f - (prev_clip.y / prev_clip.w) * 0.5f;
+                            out.flow = f2((uv_x - puv_x) * float(w), (uv_y - puv_y) * float(h));
+                        }
                     }
                 }
             }
@@ -1352,35 +1395,74 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
             ++bounce;
         }
 
-        // Volumetric height-fog single scattering & god rays (quadratic physical curve so 0.01 is faint haze, 0.25 mist, 1.0 dense)
+        // Dual-layer atmospheric haze + low valley mist with volumetric sun god rays and
+        // exact analytic far-field aerial perspective matching the sky horizon.
         uint32_t fog_steps = min(p.volumetric_fog_steps, 16u);
         float fd = clampf(p.fog_density, 0.0f, 2.0f);
-        float base_fog = fd * fd * 0.004f * (1.0f + clampf(p.weather_intensity, 0.0f, 1.5f) * 1.4f);
-        if (fog_steps > 0u && base_fog > 1e-6f && primary_hit_t > 0.2f) {
+        float weather_boost = 1.0f + clampf(p.weather_intensity, 0.0f, 1.5f) * 1.4f;
+        float base_haze = (fd * 0.0032f + fd * fd * 0.0045f) * weather_boost;
+        float base_mist = (fd * fd * 0.0090f) * weather_boost;
+        constexpr float FOG_REF_Y = 62.0f;
+        constexpr float HAZE_FALLOFF = 0.004f;
+        constexpr float MIST_FALLOFF = 0.022f;
+        if ((base_haze + base_mist) > 1e-6f && primary_hit_t > 0.2f) {
             float3 sun_dir = normalize3(pt_load3(p.sun_dir));
-            if (sun_dir.y > -0.05f) {
-                float3 sun_col = pt_load3(p.sun_color);
-                float march_max = fminf(primary_hit_t, 180.0f);
+            float3 sun_col = pt_load3(p.sun_color);
+            float3 sky_zen = pt_load3(p.sky_zenith);
+            float3 sky_hor = pt_load3(p.sky_horizon);
+            float sun_mix = fmaxf(p.light_mix[0], 0.0f);
+            float sky_mix = fmaxf(p.light_mix[1], 0.0f);
+            float rain = clampf(p.weather_rain, 0.0f, 1.0f);
+            float rain_att = 1.0f - 0.55f * rain;
+            float cos_sun = dot3(primary_dir, sun_dir);
+            float sun_vis = smoothstepf(-0.06f, 0.06f, sun_dir.y);
+            float day_vis = smoothstepf(-0.12f, 0.12f, sun_dir.y);
+            float mie = powf(clampf(cos_sun, 0.0f, 1.0f), 16.0f) * 0.45f * day_vis * (1.0f - 0.7f * rain);
+            float fog_elev = powf(clampf(primary_dir.y, 0.0f, 1.0f), 0.52f);
+            float3 ambient_fog = lerp3(sky_hor, sky_zen, fog_elev) * sky_mix
+                               + sun_col * (mie * p.sun_intensity * 0.25f * sun_mix);
+            float trans = 1.0f;
+            float3 scatter = f3(0.0f, 0.0f, 0.0f);
+
+            // Near/mid volumetric ray march for shadowed sun shafts & god rays.
+            float march_max = 0.0f;
+            if (fog_steps > 0u && sun_vis > 1e-4f && (base_haze + base_mist) > 5e-5f) {
+                march_max = fminf(primary_hit_t, 280.0f);
                 float dt = march_max / float(fog_steps);
-                float phase = phase_hg(dot3(primary_dir, sun_dir), 0.62f);
-                float rain_att = 1.0f - 0.55f * clampf(p.weather_rain, 0.0f, 1.0f);
-                float sun_mix = fmaxf(p.light_mix[0], 0.0f);
-                float trans = 1.0f;
-                float3 scatter = f3(0.0f, 0.0f, 0.0f);
+                float phase = phase_hg(cos_sun, 0.62f);
                 for (uint32_t k = 0u; k < fog_steps; ++k) {
                     float t_s = (float(k) + randf(rng)) * dt;
                     float3 p_s = primary_orig + primary_dir * t_s;
-                    float height_atten = expf(-fmaxf(p_s.y - 62.0f, 0.0f) * 0.032f);
-                    float sigma = base_fog * height_atten;
+                    float h_above = fmaxf(p_s.y - FOG_REF_Y, 0.0f);
+                    float sigma = base_haze * expf(-h_above * HAZE_FALLOFF)
+                                + base_mist * expf(-h_above * MIST_FALLOFF);
                     if (sigma > 1e-6f) {
+                        float step_trans = expf(-sigma * dt);
+                        float step_ext = 1.0f - step_trans;
                         float3 tr_sun = trace_shadow_transmittance(PT_SCENE_ARGS, p_s, sun_dir, WORLD_RAY_MAX);
                         float tr_cloud = eval_cloud_transmittance(p_s, sun_dir, p);
-                        scatter = scatter + sun_col * tr_sun * (trans * sigma * dt * phase * tr_cloud * p.sun_intensity * rain_att * sun_mix);
-                        trans *= expf(-sigma * dt);
+                        float3 sun_in = sun_col * tr_sun * (phase * tr_cloud * p.sun_intensity * rain_att * sun_mix * sun_vis);
+                        scatter = scatter + (ambient_fog + sun_in) * (trans * step_ext);
+                        trans *= step_trans;
                     }
                 }
-                sample_rad = sample_rad * trans + scatter;
             }
+
+            // Exact analytic far-field aerial perspective for terrain beyond the ray-march range
+            // (and full-range height fog when volumetric ray marching is disabled or at night).
+            if (primary_hit) {
+                float far_end = fminf(primary_hit_t, 4000.0f);
+                if (far_end > march_max) {
+                    float tau_far = integrate_height_fog_layer(
+                                        primary_orig.y, primary_dir.y, march_max, far_end, base_haze, FOG_REF_Y, HAZE_FALLOFF)
+                                  + integrate_height_fog_layer(
+                                        primary_orig.y, primary_dir.y, march_max, far_end, base_mist, FOG_REF_Y, MIST_FALLOFF);
+                    float far_trans = expf(-tau_far);
+                    scatter = scatter + ambient_fog * (trans * (1.0f - far_trans));
+                    trans *= far_trans;
+                }
+            }
+            sample_rad = sample_rad * trans + scatter;
         }
 
         // Preserve HDR highlights for crisp polygonal DoF bokeh while still clamping extreme fireflies.
