@@ -97,7 +97,7 @@ impl ViewportBench {
                 "elapsed_ms":now, "open_ms":self.open_ms, "first_pt_ms":self.first,
                 "stream_drained_ms": self.drained, "final_pt_ms":self.capture,
                 "radius": project.world.render_distance_chunks, "near": project.world.near_detail_chunks,
-                "loaded":loaded, "target":target, "full":project.telemetry.chunks_full,
+                "cached_regions":session.cached_regions(),"loaded":loaded, "target":target, "full":project.telemetry.chunks_full,
                 "lod":project.telemetry.chunks_lod, "ui_frames":self.frames,
                 "upload_ms":self.upload_ms, "peak_queue":self.peak_pending,
                 "peak_pt_mb":self.peak_pt >> 20, "pt_chunks":chunks, "pt_upload_errors":errors,

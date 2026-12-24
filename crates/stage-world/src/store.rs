@@ -272,6 +272,12 @@ impl Default for WorldStore {
 }
 
 impl WorldStore {
+    pub(crate) fn replay_coords(&self) -> HashSet<(i32, i32)> {
+        self.chunks
+            .iter()
+            .filter_map(|(&k, v)| (!v.is_saved()).then_some(k))
+            .collect()
+    }
     pub fn new(keep_unloaded_chunks: bool, ram_budget_mb: u32) -> Self {
         Self {
             chunks: HashMap::new(),

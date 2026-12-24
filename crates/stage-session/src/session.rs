@@ -477,6 +477,11 @@ impl SessionEngine {
     }
 
     /// Returns `(loaded_chunks, target_chunks)` for world streaming progress UI.
+    pub fn cached_regions(&self) -> usize {
+        self.world
+            .as_ref()
+            .map_or(0, |w| w.read(|m| m.cached_regions()))
+    }
     pub fn world_loading_progress(&self) -> (usize, usize) {
         self.world.as_ref().map_or((0, 0), LiveWorld::progress)
     }
@@ -1067,7 +1072,7 @@ impl SessionEngine {
                 // decoded columns and feed the new backend nearest-first.
                 self.renderer.lock().clear_chunks();
                 self.pending_gpu_uploads.clear();
-                world.edit(|w| w.store_mut().mark_all_dirty());
+                world.edit(|w| w.invalidate_renderer());
             }
             let (stats, batches) = world.poll(camera.position);
             polled_world_stats = Some(stats);
