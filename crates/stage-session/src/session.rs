@@ -355,6 +355,7 @@ pub struct SessionEngine {
     // Active real-replay async session state (None when in synthetic Demo Citadel mode)
     stream: Option<AsyncReplayStream>,
     world: Option<LiveWorld>,
+    live_pt: Option<bool>,
     pending_gpu_uploads: PendingGpuUploads,
     cached_assets: Option<(String, Arc<TextureAtlas>, Arc<BlockRegistryVisuals>)>,
     skin_bank: PlayerSkinBank,
@@ -404,6 +405,7 @@ impl SessionEngine {
             encoder_probe_rx,
             stream: None,
             world: None,
+            live_pt: None,
             pending_gpu_uploads: PendingGpuUploads::default(),
             cached_assets: None,
             skin_bank,
@@ -925,6 +927,7 @@ impl SessionEngine {
             world.set_face_queue(queue);
         }
         self.world = Some(LiveWorld::spawn(world, anchor)?);
+        self.live_pt = None;
         self.pending_gpu_uploads.clear();
         let mut renderer = self.renderer.lock();
         renderer.clear_chunks();
@@ -956,7 +959,7 @@ impl SessionEngine {
             let Some(up) = self.pending_gpu_uploads.pop_nearest(cam_pos) else {
                 break;
             };
-            r.upload_chunk(&self.device, up, cam_pos);
+            r.upload_live_chunk(&self.device, up, cam_pos, self.live_pt == Some(true));
             uploaded += 1;
             if uploaded >= max_uploads
                 || (uploaded.is_multiple_of(4) && start.elapsed().as_secs_f32() >= budget_secs)
@@ -1053,6 +1056,19 @@ impl SessionEngine {
             }
         }
         if let Some(world) = &mut self.world {
+            let pt = project.look.renderer == stage_types::RenderMode::PathTracing
+                && self.renderer.lock().supports_path_tracing();
+            if self
+                .live_pt
+                .replace(pt)
+                .is_some_and(|previous| previous != pt)
+            {
+                // A renderer change invalidates only GPU geometry. Reuse the
+                // decoded columns and feed the new backend nearest-first.
+                self.renderer.lock().clear_chunks();
+                self.pending_gpu_uploads.clear();
+                world.edit(|w| w.store_mut().mark_all_dirty());
+            }
             let (stats, batches) = world.poll(camera.position);
             polled_world_stats = Some(stats);
             for updates in batches {

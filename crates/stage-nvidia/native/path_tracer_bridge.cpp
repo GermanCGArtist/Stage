@@ -86,6 +86,21 @@ struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) SbtRecord {
 struct EmptyData {};
 
 struct ChunkLayerGas {
+    // All operations for a layer are ordered on this context's stream.
+    // On devices without CUDA memory pools, keep ordinary allocations.
+    cudaStream_t allocation_stream = nullptr;
+    cudaError_t allocate(CUdeviceptr& dst, size_t bytes) {
+        return allocation_stream
+            ? cudaMallocAsync((void**)&dst, bytes, allocation_stream)
+            : cudaMalloc((void**)&dst, bytes);
+    }
+    void release(CUdeviceptr& dst) {
+        if (!dst) return;
+        if (allocation_stream) cudaFreeAsync((void*)dst, allocation_stream);
+        else cudaFree((void*)dst);
+        dst = 0;
+    }
+
     CUdeviceptr d_verts = 0;
     CUdeviceptr d_inds = 0;
     CUdeviceptr d_gas = 0;
@@ -94,9 +109,9 @@ struct ChunkLayerGas {
     uint32_t index_count = 0;
 
     void free_all() {
-        if (d_verts) { cudaFree((void*)d_verts); d_verts = 0; }
-        if (d_inds)  { cudaFree((void*)d_inds);  d_inds = 0; }
-        if (d_gas)   { cudaFree((void*)d_gas);   d_gas = 0; }
+        release(d_verts);
+        d_inds = 0; // Interior pointer in d_verts.
+        release(d_gas);
         handle = 0;
         vertex_count = 0;
         index_count = 0;
@@ -153,6 +168,9 @@ struct StageNvPtContext {
     CUdeviceptr d_chunk_tmp = 0;
     size_t chunk_tmp_cap = 0;
     CUdeviceptr d_chunk_size = 0;
+    CUdeviceptr d_build_output = 0;
+    size_t build_output_cap = 0;
+    bool use_pool = false;
     CUdeviceptr d_ias_tmp = 0;
     size_t ias_tmp_cap = 0;
     OptixTraversableHandle ias_handle = 0;
@@ -306,14 +324,14 @@ static int32_t build_layer_gas(
 
     const size_t vbytes = (size_t)vcount * sizeof(PtTerrainVertex);
     const size_t ibytes = (size_t)icount * sizeof(uint32_t);
-    CHECK_CUDA(cudaMalloc((void**)&out.d_verts, vbytes));
-    CHECK_CUDA(cudaMalloc((void**)&out.d_inds, ibytes));
-    CHECK_CUDA(cudaMemcpy((void*)out.d_verts, verts, vbytes, cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy((void*)out.d_inds, inds, ibytes, cudaMemcpyHostToDevice));
+    out.allocation_stream = ctx->use_pool ? ctx->stream : nullptr;
+    CHECK_CUDA(out.allocate(out.d_verts, vbytes + ibytes));
+    out.d_inds = out.d_verts + vbytes;
+    // The compacted-size readback below also fences both host inputs.
+    CHECK_CUDA(cudaMemcpyAsync((void*)out.d_verts, verts, vbytes, cudaMemcpyHostToDevice, ctx->stream));
+    CHECK_CUDA(cudaMemcpyAsync((void*)out.d_inds, inds, ibytes, cudaMemcpyHostToDevice, ctx->stream));
 
-    uint32_t flags[1] = {
-        layer == 0 ? OPTIX_GEOMETRY_FLAG_NONE : OPTIX_GEOMETRY_FLAG_NONE
-    };
+    uint32_t flags[1] = { OPTIX_GEOMETRY_FLAG_NONE };
     OptixBuildInput input{};
     input.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
     input.triangleArray.vertexBuffers = &out.d_verts;
@@ -339,66 +357,37 @@ static int32_t build_layer_gas(
     if (!ctx->d_chunk_size) {
         CHECK_CUDA(cudaMalloc((void**)&ctx->d_chunk_size, sizeof(uint64_t)));
     }
-    CUdeviceptr d_uncompacted = 0;
-    CHECK_CUDA(cudaMalloc((void**)&d_uncompacted, sizes.outputSizeInBytes));
+    if (ensure_cap(ctx->d_build_output, ctx->build_output_cap, sizes.outputSizeInBytes, err_buf, err_cap) != 0)
+        return -1;
 
     OptixAccelEmitDesc emit{};
     emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
     emit.result = ctx->d_chunk_size;
 
-    OptixResult res = optixAccelBuild(
-        ctx->optix_ctx,
-        ctx->stream,
-        &opts,
-        &input,
-        1,
-        ctx->d_chunk_tmp,
-        sizes.tempSizeInBytes,
-        d_uncompacted,
-        sizes.outputSizeInBytes,
-        &out.handle,
-        &emit,
-        1);
-    if (res != OPTIX_SUCCESS) {
-        cudaFree((void*)d_uncompacted);
-        out.free_all();
-        write_err(err_buf, err_cap, std::string("optixAccelBuild(GAS): ") + optixGetErrorString(res));
-        return -1;
-    }
+    CHECK_OPTIX(optixAccelBuild(
+        ctx->optix_ctx, ctx->stream, &opts, &input, 1, ctx->d_chunk_tmp,
+        sizes.tempSizeInBytes, ctx->d_build_output, sizes.outputSizeInBytes,
+        &out.handle, &emit, 1));
 
     uint64_t compacted_size = 0;
-    // Attach the buffer before any fallible operation so cleanup on
-    // failure also owns the uncompressed GAS.
-    out.d_gas = d_uncompacted;
     CHECK_CUDA(cudaMemcpyAsync(&compacted_size, (void*)ctx->d_chunk_size, sizeof(uint64_t),
                                cudaMemcpyDeviceToHost, ctx->stream));
     CHECK_CUDA(cudaStreamSynchronize(ctx->stream));
 
-    if (compacted_size > 0 && compacted_size < sizes.outputSizeInBytes) {
-        CUdeviceptr d_compacted = 0;
-        if (cudaMalloc((void**)&d_compacted, compacted_size) == cudaSuccess) {
-            OptixTraversableHandle compacted_handle = 0;
-            OptixResult cres = optixAccelCompact(
-                ctx->optix_ctx,
-                ctx->stream,
-                out.handle,
-                d_compacted,
-                compacted_size,
-                &compacted_handle);
-            if (cres == OPTIX_SUCCESS) {
-                cudaError_t sync = cudaStreamSynchronize(ctx->stream);
-                if (sync != cudaSuccess) {
-                    cudaFree((void*)d_compacted);
-                    write_err(err_buf, err_cap, cudaGetErrorString(sync));
-                    return -1;
-                }
-                cudaFree((void*)d_uncompacted);
-                out.d_gas = d_compacted;
-                out.handle = compacted_handle;
-            } else {
-                cudaFree((void*)d_compacted);
-            }
-        }
+    if (compacted_size && compacted_size < sizes.outputSizeInBytes &&
+        out.allocate(out.d_gas, compacted_size) == cudaSuccess) {
+        // Compaction, the next build reusing d_build_output, and IAS
+        // construction all execute in order. No second host wait is needed.
+        OptixTraversableHandle compacted = 0;
+        CHECK_OPTIX(optixAccelCompact(ctx->optix_ctx, ctx->stream, out.handle,
+                                     out.d_gas, compacted_size, &compacted));
+        out.handle = compacted;
+    } else {
+        // Preserve the original handle if compaction cannot save memory.
+        // This buffer was allocated by ensure_cap with ordinary cudaMalloc.
+        out.d_gas = ctx->d_build_output;
+        ctx->d_build_output = 0;
+        ctx->build_output_cap = 0;
     }
     out.vertex_count = vcount;
     out.index_count = icount;
@@ -543,6 +532,11 @@ extern "C" StageNvPtContext* nv_pt_create(
     auto* ctx = new StageNvPtContext();
     cuCtxGetCurrent(&ctx->cu_ctx);
     cudaStreamCreate(&ctx->stream);
+    int device = 0, supported = 0;
+    if (cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, device) == cudaSuccess) {
+        ctx->use_pool = supported != 0;
+    }
     cudaEventCreate(&ctx->ev_start);
     cudaEventCreate(&ctx->ev_after_trace);
     cudaEventCreate(&ctx->ev_after_denoise);
@@ -795,6 +789,7 @@ extern "C" void nv_pt_destroy(StageNvPtContext* ctx) {
     if (ctx->d_ias_inst) { cudaFree((void*)ctx->d_ias_inst); ctx->d_ias_inst = 0; ctx->ias_inst_cap = 0; }
     if (ctx->d_chunk_tmp) cudaFree((void*)ctx->d_chunk_tmp);
     if (ctx->d_chunk_size) cudaFree((void*)ctx->d_chunk_size);
+    if (ctx->d_build_output) cudaFree((void*)ctx->d_build_output);
     if (ctx->d_ias_tmp) { cudaFree((void*)ctx->d_ias_tmp); ctx->d_ias_tmp = 0; ctx->ias_tmp_cap = 0; }
     ctx->ias_handle = 0;
     for (auto& kv : ctx->chunks) kv.second.free_all();
@@ -984,6 +979,7 @@ extern "C" int32_t nv_pt_upsert_chunk(
     if (build_layer_gas(ctx, opaque_verts, opaque_vcount, opaque_inds, opaque_icount, 0, entry.layers[0], err_buf, err_cap) != 0 ||
         build_layer_gas(ctx, cutout_verts, cutout_vcount, cutout_inds, cutout_icount, 1, entry.layers[1], err_buf, err_cap) != 0 ||
         build_layer_gas(ctx, trans_verts, trans_vcount, trans_inds, trans_icount, 2, entry.layers[2], err_buf, err_cap) != 0) {
+        cudaStreamSynchronize(ctx->stream); // Retire any outstanding host copies on error.
         nv_pt_remove_chunk(ctx, cx, cz);
         return -1;
     }

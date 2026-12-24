@@ -2070,16 +2070,40 @@ impl StageRenderer {
     }
 
     pub fn upload_chunk(&mut self, device: &wgpu::Device, upload: ChunkMeshUpload, cam_pos: Vec3) {
-        // The arena stages its own writes. Transfer ownership of the original
-        // vectors to OptiX instead of copying every full-detail mesh.
         self.arena.upload_ref(device, &upload, cam_pos);
+        self.upload_traced_chunk(upload);
+    }
+
+    /// The live viewport keeps geometry only in its active renderer. Offline
+    /// callers can still use upload_chunk when they need both representations.
+    pub fn upload_live_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        upload: ChunkMeshUpload,
+        cam_pos: Vec3,
+        path_tracing: bool,
+    ) {
+        if path_tracing && self.pt_worker.is_some() {
+            self.upload_traced_chunk(upload);
+        } else {
+            self.update_anchors(&upload);
+            self.arena.upload_ref(device, &upload, cam_pos);
+        }
+    }
+
+    fn update_anchors(&mut self, upload: &ChunkMeshUpload) {
         if matches!(upload.kind, MeshKind::Full) {
-            let anchors = extract_chunk_particle_anchors(&upload);
-            self.particle_anchors
-                .insert((upload.cx, upload.cz), anchors);
-            if let Some(worker) = &self.pt_worker {
-                worker.upsert_chunk(upload);
-            }
+            self.particle_anchors.insert(
+                (upload.cx, upload.cz),
+                extract_chunk_particle_anchors(upload),
+            );
+        }
+    }
+
+    fn upload_traced_chunk(&mut self, upload: ChunkMeshUpload) {
+        self.update_anchors(&upload);
+        if let Some(worker) = &self.pt_worker {
+            worker.upsert_chunk(upload);
             self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
     }
@@ -2110,10 +2134,12 @@ impl StageRenderer {
     pub fn remove_chunk_kind(&mut self, cx: i32, cz: i32, kind: MeshKind) {
         if matches!(kind, MeshKind::Full) {
             self.particle_anchors.remove(&(cx, cz));
-            if let Some(worker) = &self.pt_worker {
-                worker.remove_chunk(cx, cz);
-                self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
-            }
+        }
+        // OptiX stores a single active tier at each coordinate. World updates
+        // remove the previous tier before submitting its replacement.
+        if let Some(worker) = &self.pt_worker {
+            worker.remove_chunk(cx, cz);
+            self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
         self.arena.remove_chunk_kind(cx, cz, kind);
     }
@@ -2139,6 +2165,7 @@ impl StageRenderer {
         self.pt_accum_key = 0;
         self.pt_accum_size = (0, 0);
         self.pt_entities_cleared = true;
+        self.pt_displayed = None;
         self.pt_last_stats = None;
         self.pt_last_launch = None;
     }
@@ -2165,6 +2192,7 @@ impl StageRenderer {
         self.pt_accum_key = 0;
         self.pt_accum_size = (0, 0);
         self.pt_entities_cleared = true;
+        self.pt_displayed = None;
         self.pt_last_stats = None;
         self.pt_last_render_ms = 0.0;
         self.pt_last_launch = None;
@@ -2188,6 +2216,7 @@ impl StageRenderer {
         self.pt_accum_key = 0;
         self.pt_accum_size = (0, 0);
         self.pt_entities_cleared = true;
+        self.pt_displayed = None;
         self.pt_last_stats = None;
         self.pt_last_render_ms = 0.0;
         self.pt_last_launch = None;
