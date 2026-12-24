@@ -22,7 +22,7 @@ members = [
 [workspace.package]
 # The release number, used only by the binaries (stage-gui, stage-resolve-worker).
 # Library crates stay at 0.0.0 so a new release does not rebuild them.
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 
