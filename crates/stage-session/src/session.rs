@@ -1090,10 +1090,13 @@ impl SessionEngine {
             streaming,
             now,
         );
+        // As in exports. By the clock on the wall, limbs would swing on while the video stands
+        // still, and the path tracer would mix all their positions.
+        let anim_secs = project.timeline.playhead_secs as f32;
         let entities = if self.is_real_replay_loaded() {
             let mut entities = convert_entities(
                 &self.live_entities,
-                elapsed_secs,
+                anim_secs,
                 sub_tick_alpha,
                 project.visibility,
                 &self.skin_bank,
@@ -1109,7 +1112,7 @@ impl SessionEngine {
             }
             entities
         } else if project.is_demo_project() {
-            demo_entities(project, elapsed_secs)
+            demo_entities(project, anim_secs)
         } else {
             Vec::new()
         };
