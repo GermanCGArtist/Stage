@@ -118,6 +118,35 @@ impl StageApp {
                 }
             }
         }
+        #[cfg(all(not(feature = "optix-cuda"), target_os = "macos", feature = "metal-pt"))]
+        if let Some(session) = &session {
+            progress("Initializing Metal path tracer");
+            match stage_metal::MetalPathTracer::new() {
+                Ok(mut pt) => {
+                    let atlas = stage_render::AtlasUpload::default_procedural();
+                    if let Err(err) = stage_render::PathTracerBackend::upload_atlas(&mut pt, &atlas)
+                    {
+                        tracing::warn!("Metal path tracer atlas upload failed: {err:#}");
+                    }
+                    for chunk in stage_render::build_demo_citadel_chunks() {
+                        if let Err(err) =
+                            stage_render::PathTracerBackend::upsert_chunk(&mut pt, &chunk)
+                        {
+                            tracing::warn!("Metal path tracer demo chunk upload failed: {err:#}");
+                        }
+                    }
+                    if let Err(err) = pt.build_ias() {
+                        tracing::warn!("Metal path tracer IAS build failed: {err:#}");
+                    }
+                    let label = stage_render::PathTracerBackend::name(&pt).to_owned();
+                    session.renderer.lock().set_path_tracer(Some(Box::new(pt)));
+                    tracing::info!("{label} attached to live viewport");
+                }
+                Err(err) => {
+                    tracing::warn!("Metal path tracer unavailable: {err:#}");
+                }
+            }
+        }
 
         let mut export_state = ExportModalState::default();
         if cli.open_export_modal {

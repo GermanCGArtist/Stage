@@ -196,7 +196,7 @@ jobs:
         run: |
           set -euo pipefail
           export STAGE_BUNDLED_FFMPEG="$(python -c 'from pathlib import Path; import os; print((Path("target/bundled-ffmpeg") / "ffmpeg").resolve())')"
-          cargo build --locked --release -p stage-gui --features stage-session/bundled-ffmpeg --target ${{ matrix.target }}
+          cargo build --locked --release -p stage-gui --features stage-session/bundled-ffmpeg,metal-pt --target ${{ matrix.target }}
       - name: Smoke-test and package the native binary
         shell: bash
         run: |

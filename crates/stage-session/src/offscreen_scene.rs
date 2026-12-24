@@ -322,10 +322,27 @@ impl OffscreenScene {
                 }
             }
         }
-        #[cfg(not(feature = "optix-cuda"))]
+        #[cfg(all(not(feature = "optix-cuda"), target_os = "macos", feature = "metal-pt"))]
+        if project.look.renderer == RenderMode::PathTracing {
+            match stage_metal::MetalPathTracer::new() {
+                Ok(pt) => {
+                    tracing::info!("Attached Metal path tracer to offscreen renderer.");
+                    renderer.set_path_tracer(Some(Box::new(pt)));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Offscreen Metal path tracer unavailable ({err:#}). Falling back to raster."
+                    );
+                }
+            }
+        }
+        #[cfg(all(
+            not(feature = "optix-cuda"),
+            not(all(target_os = "macos", feature = "metal-pt"))
+        ))]
         if project.look.renderer == RenderMode::PathTracing {
             tracing::warn!(
-                "Offscreen export requested PathTracing, but binary was built without `optix-cuda`. Using raster."
+                "Offscreen export requested PathTracing, but binary was built without `optix-cuda` or `metal-pt`. Using raster."
             );
         }
         renderer.set_vram_budget_mb(project.world.vram_budget_mb);
