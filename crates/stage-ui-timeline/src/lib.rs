@@ -533,6 +533,9 @@ fn show_tracks(
         start_secs + f64::from(fraction) * visible_duration
     };
 
+    // Markers attract the playhead and dragged keyframes within a few pixels.
+    let marker_reach = visible_duration * 6.0 / f64::from(lane_w);
+
     // Ruler Row
     let ruler_h = 20.0;
     let (ruler_full, _) = ui.allocate_exact_size(Vec2::new(total_w, ruler_h), Sense::hover());
@@ -550,7 +553,8 @@ fn show_tracks(
         && (ruler_resp.clicked() || ruler_resp.dragged())
         && let Some(pos) = ruler_resp.interact_pointer_pos()
     {
-        project.timeline.playhead_secs = project.timeline.snap_time(x_to_time(ruler_lane, pos.x));
+        project.timeline.playhead_secs =
+            project.snap_to_marker(x_to_time(ruler_lane, pos.x), marker_reach);
         actions.push(TimelineAction::Scrub);
     }
 
@@ -617,6 +621,36 @@ fn show_tracks(
             }
             t += minor_step;
         }
+    }
+
+    // Moments that were marked while recording
+    let hovered = ruler_resp.hover_pos();
+    let mut label = None;
+    for (time, marker) in project.marker_times() {
+        if !(start_secs..=end_secs).contains(&time) {
+            continue;
+        }
+        let x = time_to_x(ruler_lane, time);
+        let [r, g, b] = marker.color;
+        let (top, bottom) = (ruler_lane.top() + 1.0, ruler_lane.bottom());
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(x - 4.0, top),
+                Pos2::new(x + 4.0, top),
+                Pos2::new(x + 4.0, top + 7.0),
+                Pos2::new(x, bottom),
+                Pos2::new(x - 4.0, top + 7.0),
+            ],
+            Color32::from_rgb(r, g, b),
+            Stroke::new(1.0_f32, palette.bg),
+        ));
+        if hovered.is_some_and(|pos| (pos.x - x).abs() <= 6.0) {
+            let name = marker.label.trim();
+            label = Some(if name.is_empty() { "Marker" } else { name }.to_owned());
+        }
+    }
+    if let Some(label) = label {
+        ruler_resp.on_hover_text(label);
     }
 
     // Track 1: replay clips
@@ -1076,7 +1110,7 @@ fn show_tracks(
             )
         });
         let delta = f64::from((pointer_x - grab.origin_x) / ruler_lane.width()) * visible_duration;
-        let time = project.timeline.snap_time(grab.start_time + delta);
+        let time = project.snap_to_marker(grab.start_time + delta, marker_reach);
         let x = time_to_x(ruler_lane, time);
         if ruler_lane.x_range().contains(x) {
             ui.painter().line_segment(

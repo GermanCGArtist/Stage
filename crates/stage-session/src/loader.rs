@@ -17,7 +17,8 @@ use stage_assets::{
 };
 use stage_replay::{EntitySnapshot, LocalPlayerPov, VirtualTimelinePlayer};
 use stage_types::{
-    CameraTrack, ClipSourceKind, FlashbackClipRef, StageProject, output_time_to_replay_tick,
+    CameraTrack, ClipMarker, ClipSourceKind, FlashbackClipRef, StageProject,
+    output_time_to_replay_tick,
 };
 use stage_world::{SavedWorld, WorldMeshManager};
 
@@ -77,6 +78,7 @@ impl ProjectDetails {
             };
             clip.enabled = found.enabled;
             clip.total_ticks = found.total_ticks;
+            clip.markers.clone_from(&found.markers);
             clip.trim_in_ticks = found.trim_in_ticks;
             clip.trim_out_ticks = found.trim_out_ticks;
             clip.mc_version.clone_from(&found.mc_version);
@@ -419,6 +421,13 @@ fn read_details(
         };
         let meta = opened.archive.metadata();
         clip.total_ticks = opened.archive.total_ticks().max(1);
+        clip.markers = (meta.markers.iter())
+            .map(|marker| ClipMarker {
+                tick: marker.tick,
+                label: marker.description.clone(),
+                color: [16, 8, 0].map(|shift| (marker.colour >> shift) as u8),
+            })
+            .collect();
         clip.trim_in_ticks = opened.trim_in_ticks;
         clip.trim_out_ticks = opened.trim_out_ticks.max(1);
         if !meta.version_string.is_empty() {

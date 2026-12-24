@@ -568,6 +568,7 @@ impl StageProject {
     pub fn demo_citadel() -> Self {
         let clips = vec![
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "clip_01".into(),
                 name: "clip_01_foundation".into(),
                 path: "replays/citadel/clip_01_foundation.zip".into(),
@@ -584,6 +585,7 @@ impl StageProject {
                 source_kind: ClipSourceKind::Demo,
             },
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "clip_02".into(),
                 name: "clip_02_walls".into(),
                 path: "replays/citadel/clip_02_walls.zip".into(),
@@ -600,6 +602,7 @@ impl StageProject {
                 source_kind: ClipSourceKind::Demo,
             },
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "clip_03".into(),
                 name: "clip_03_spires".into(),
                 path: "replays/citadel/clip_03_spires.zip".into(),
@@ -616,6 +619,7 @@ impl StageProject {
                 source_kind: ClipSourceKind::Demo,
             },
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "clip_04".into(),
                 name: "clip_04_finishing".into(),
                 path: "replays/citadel/clip_04_finishing.zip".into(),
@@ -1007,6 +1011,18 @@ pub struct FlashbackClipRef {
     pub enabled: bool,
     #[serde(default)]
     pub source_kind: ClipSourceKind,
+    /// Moments that were marked while recording.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<ClipMarker>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipMarker {
+    /// Counted from the start of the untrimmed recording.
+    pub tick: u64,
+    #[serde(default)]
+    pub label: String,
+    pub color: [u8; 3],
 }
 
 impl FlashbackClipRef {

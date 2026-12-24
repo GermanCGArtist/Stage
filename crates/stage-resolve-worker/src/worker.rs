@@ -364,6 +364,7 @@ fn open_replay(path: &Path) -> Result<(StageProject, VirtualTimelinePlayer)> {
     let version = metadata.version_string.clone();
     let name = source_name(path);
     let clip_ref = FlashbackClipRef {
+        markers: Vec::new(),
         id: "clip_01".into(),
         name: name.clone(),
         path: path.to_string_lossy().into_owned(),

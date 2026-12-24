@@ -537,6 +537,7 @@ impl StageApp {
                 ClipSourceKind::FlashbackZip
             };
             clips.push(FlashbackClipRef {
+                markers: Vec::new(),
                 id: format!("clip_{:02}", i + 1),
                 name,
                 path: std::path::absolute(path)
@@ -600,6 +601,7 @@ impl StageApp {
             .iter()
             .enumerate()
             .map(|(i, c)| FlashbackClipRef {
+                markers: Vec::new(),
                 id: format!("clip_{:02}", i + 1),
                 name: c.name.clone(),
                 path: c.path.clone(),
@@ -653,6 +655,7 @@ impl StageApp {
                         .unwrap_or_else(|| format!("clip_{:02}", idx + 1));
                     let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     self.project.clips.push(FlashbackClipRef {
+                        markers: Vec::new(),
                         id: format!("clip_{:02}", idx + 1),
                         name,
                         path: path.display().to_string(),

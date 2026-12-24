@@ -1841,6 +1841,7 @@ mod tests {
 
         let refs = vec![
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "missing".into(),
                 name: "missing.zip".into(),
                 path: r"Z:\does_not_exist\corrupt.zip".into(),
@@ -1857,6 +1858,7 @@ mod tests {
                 source_kind: ClipSourceKind::FlashbackZip,
             },
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "zero_trim".into(),
                 name: "zero_trim".into(),
                 path: valid_clip.to_string_lossy().into_owned(),
@@ -1873,6 +1875,7 @@ mod tests {
                 source_kind: ClipSourceKind::FlashbackZip,
             },
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "good".into(),
                 name: "seg_0003".into(),
                 path: valid_clip.to_string_lossy().into_owned(),
