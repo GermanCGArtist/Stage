@@ -2,7 +2,15 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/wgsl_to_cuda.rs"]
+mod wgsl_to_cuda;
+
+const SKY_WGSL: &str = "../stage-render/src/sky.wgsl";
+
 fn main() {
+    println!("cargo:rerun-if-changed={SKY_WGSL}");
+    println!("cargo:rerun-if-changed=src/wgsl_to_cuda.rs");
+    println!("cargo:rerun-if-changed=native/sky_types.h");
     println!("cargo:rerun-if-changed=native/nvidia_bridge.h");
     println!("cargo:rerun-if-changed=native/nvidia_bridge.cpp");
     println!("cargo:rerun-if-changed=native/ray_lighting.cu");
@@ -76,6 +84,13 @@ fn main() {
     run_nvcc(&nvcc, &ptx_args);
     println!("cargo:rustc-env=STAGE_OPTIX_PTX={}", ptx_path.display());
 
+    let sky = std::fs::read_to_string(SKY_WGSL).expect("the sky shader");
+    std::fs::write(
+        out_dir.join("sky_generated.h"),
+        wgsl_to_cuda::wgsl_to_cuda(&sky),
+    )
+    .expect("write the translated sky");
+
     // 1b. Compile path_tracer.cu -> PTX for OptiX 9.1 full path tracer.
     let pt_ptx_path = out_dir.join("path_tracer.ptx");
     let mut pt_ptx_args = nvcc_common.clone();
@@ -85,6 +100,7 @@ fn main() {
         "--use_fast_math".into(),
         "-std=c++17".into(),
         "-Inative".into(),
+        format!("-I{}", out_dir.display()),
         format!("-I{}", cuda_include.display()),
         format!("-I{}", optix_include.display()),
         "native/path_tracer.cu".into(),

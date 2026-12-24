@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use stage_types::{
-    CameraInterpolation, CameraKeyframe, CameraPose, EasingKind, LookKeyframe, LookPresetKind,
-    StageProject, TimeRemapPoint, TraceQuality, evaluate_camera_track,
+    CameraInterpolation, CameraKeyframe, CameraPose, CueLook, EasingKind, LookKeyframe,
+    LookPresetKind, StageProject, TimeRemapPoint, TraceQuality, evaluate_camera_track,
 };
 
 /// One change to a project. Cameras are named by id or by their exact name, everything else by id.
@@ -93,6 +93,10 @@ pub enum EditCommand {
         label: Option<String>,
         #[serde(default)]
         preset: Option<LookPresetKind>,
+        /// Also stores the project's current colors, clouds and sky in the cue, which blend
+        /// from cue to cue.
+        #[serde(default)]
+        capture_look: bool,
     },
     MoveSkyCue {
         cue: String,
@@ -637,6 +641,7 @@ impl EditCommand {
                 rain,
                 label,
                 preset,
+                capture_look,
             } => {
                 let time = valid_time(project, *time_secs)?;
                 check(
@@ -646,7 +651,11 @@ impl EditCommand {
                 let index = at(project, time, |project| {
                     project.capture_sky_cue(*time_of_day, *rain)
                 });
+                let look = CueLook::of(&project.look);
                 let cue = &mut project.look_keyframes[index];
+                if *capture_look {
+                    cue.look = Some(look);
+                }
                 if let Some(label) = label {
                     cue.label.clone_from(label);
                 }

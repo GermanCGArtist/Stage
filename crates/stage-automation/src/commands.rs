@@ -58,7 +58,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
          easing is Linear, EaseIn, EaseOut, EaseInOut or Hold.",
     ),
     (
-        r#"{"type":"set_sky_cue","time_secs":20,"time_of_day":18.5,"rain":0,"label":"Sunset"}"#,
+        r#"{"type":"set_sky_cue","time_secs":20,"time_of_day":18.5,"rain":0,"label":"Sunset","capture_look":true}"#,
         "Adds or changes a time of day (hours) and weather cue.",
     ),
     (

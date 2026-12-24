@@ -13,6 +13,7 @@ pub mod pt_worker;
 pub mod ray_tracing;
 pub mod renderer;
 pub mod shaders;
+pub mod sky;
 pub mod types;
 
 pub use arena::ChunkGpuArena;

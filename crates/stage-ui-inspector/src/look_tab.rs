@@ -2,7 +2,8 @@
 
 use eframe::egui::{self, Margin, RichText, Vec2};
 use stage_types::{
-    ClockSource, LookPresetKind, RenderMode, StageProject, TonemapperKind, VisualStyle, WeatherKind,
+    ClockSource, CueLook, LookPresetKind, RenderMode, StageProject, TonemapperKind, VisualStyle,
+    WeatherKind,
 };
 use stage_ui::{self as theme, ButtonTone, Palette};
 
@@ -77,7 +78,38 @@ pub(crate) fn ui_look_hdr_section(
                 project.look.clock = Some(ClockSource::Timeline);
                 changed = true;
             }
+            if theme::term_button_compact(ui, palette, "Set look cue", ButtonTone::Focus)
+                .on_hover_text(
+                    "Keyframe the time, weather, colors, clouds and sky effects at the playhead. \
+                     They blend from cue to cue.",
+                )
+                .clicked()
+            {
+                let cue =
+                    project.capture_sky_cue(project.look.time_of_day, project.look.weather_rain);
+                project.look_keyframes[cue].look = Some(CueLook::of(&project.look));
+                project.look.clock = Some(ClockSource::Timeline);
+                changed = true;
+            }
         }
+        if clock != ClockSource::Manual
+            && let Some(shown) = project.cue_look_at(project.timeline.playhead_secs)
+            && shown != CueLook::of(&project.look)
+        {
+            ui.label(
+                RichText::new("Look cues control colors, clouds and sky here.")
+                    .size(11.0)
+                    .color(palette.warn),
+            );
+            if theme::term_button_compact(ui, palette, "Edit this moment", ButtonTone::Subtle)
+                .on_hover_text("Copies the look at the playhead into the sliders. Set a look cue to keep your changes.")
+                .clicked()
+            {
+                shown.apply(&mut project.look);
+                changed = true;
+            }
+        }
+        changed |= crate::sky_section::ui_sky(ui, palette, &mut project.look);
         egui::CollapsingHeader::new("Block lights").show(ui, |ui| {
             let label_font = egui::TextStyle::Body.resolve(ui.style());
             let label_width = stage_types::SceneLight::ALL

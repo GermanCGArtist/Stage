@@ -12,8 +12,8 @@ use stage_render::{
 use stage_replay::{EntitySnapshot, VirtualTimelinePlayer};
 use stage_types::{
     CameraPose, CameraTrack, ClipSourceKind, EvaluatedCamera, ExportSettings, LensEffects,
-    LookPresetKind, LookSettings, RenderMode, SceneVisibility, StageProject, TonemapperKind,
-    VisualStyle, evaluate_camera_track, output_time_to_replay_tick,
+    LookPresetKind, LookSettings, RenderMode, SceneVisibility, SkyPreset, StageProject,
+    TonemapperKind, VisualStyle, evaluate_camera_track, output_time_to_replay_tick,
 };
 use stage_world::{SavedWorld, WorldMeshManager};
 
@@ -50,10 +50,69 @@ pub struct FrameAdjustments {
     pub sun: Option<[f32; 2]>,
     /// Streaks, streak angle, flares, vignette, and chromatic fringing.
     pub lens: Option<[f32; 5]>,
+    pub sky_preset: Option<SkyPreset>,
+    pub sky: Option<SkyOverride>,
+    /// Focus distance in blocks and aperture as an f-number.
+    pub focus: Option<[f32; 2]>,
     /// Multipliers indexed by `SceneLight` discriminant, like `SceneLightMix::strength`.
     pub lights: [f32; 12],
     /// Players, mobs, and other entities. Each is combined with the project setting.
     pub visibility: [bool; 3],
+}
+
+/// Sky effects that replace those of the project.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkyOverride {
+    pub stars: f32,
+    pub milky_way: f32,
+    pub meteors: f32,
+    pub star_rotation: f32,
+    pub moon_brightness: f32,
+    pub moon_size: f32,
+    pub moon_phase: f32,
+    pub moonlight: f32,
+    pub aurora: f32,
+    pub aurora_coverage: f32,
+    pub aurora_speed: f32,
+    pub sun_size: f32,
+    pub eclipse: f32,
+    pub halo: f32,
+    pub rainbow: f32,
+    pub lightning: f32,
+    pub cirrus: f32,
+    pub cloud_height: f32,
+    pub cloud_speed: f32,
+}
+
+impl SkyOverride {
+    pub fn apply(&self, sky: &mut stage_types::SkySettings) {
+        for (value, target) in [
+            (self.stars, &mut sky.stars),
+            (self.milky_way, &mut sky.milky_way),
+            (self.meteors, &mut sky.meteors),
+            (self.star_rotation, &mut sky.star_rotation_deg),
+            (self.moon_brightness, &mut sky.moon),
+            (self.moon_size, &mut sky.moon_size),
+            (self.moon_phase, &mut sky.moon_phase),
+            (self.moonlight, &mut sky.moonlight),
+            (self.aurora, &mut sky.aurora),
+            (self.aurora_coverage, &mut sky.aurora_coverage),
+            (self.aurora_speed, &mut sky.aurora_speed),
+            (self.sun_size, &mut sky.sun_size),
+            (self.eclipse, &mut sky.eclipse),
+            (self.halo, &mut sky.halo),
+            (self.rainbow, &mut sky.rainbow),
+            (self.lightning, &mut sky.lightning),
+            (self.cirrus, &mut sky.cirrus),
+            (self.cloud_height, &mut sky.cloud_height),
+            (self.cloud_speed, &mut sky.cloud_speed),
+        ] {
+            if value.is_finite() {
+                *target = value;
+            }
+        }
+    }
 }
 
 /// Anti-aliasing and motion blur of one frame.
@@ -116,6 +175,9 @@ impl Default for FrameAdjustments {
             water: 1.0,
             sun: None,
             lens: None,
+            sky_preset: None,
+            sky: None,
+            focus: None,
             lights: [1.0; 12],
             visibility: [true; 3],
         }
@@ -221,6 +283,17 @@ impl FrameAdjustments {
             look.water_caustics = graded.water_caustics;
             look.bloom_intensity = graded.bloom_intensity;
             look.tonemapper = graded.tonemapper;
+        }
+        if let Some(preset) = self.sky_preset {
+            look.apply_sky_preset(preset);
+        }
+        if let Some(sky) = &self.sky {
+            sky.apply(&mut look.sky);
+        }
+        if let Some([distance, f_stop]) = self.focus {
+            look.path_tracer.dof_enabled = true;
+            look.path_tracer.dof_focal_distance = distance.max(0.1);
+            look.path_tracer.dof_f_stop = f_stop.max(0.3);
         }
         if let Some(style) = self.style {
             look.style = style;
@@ -521,6 +594,7 @@ impl OffscreenScene {
             orthographic_height: None,
             look,
             time_secs: time as f32,
+            sky_time: time as f32,
             render_distance_chunks: project.world.render_distance_chunks,
             entities,
             gizmos: Vec::new(),
@@ -628,7 +702,7 @@ mod tests {
         };
         assert_eq!((shown(&project, 0), shown(&project, 1)), (10.0, 11.0));
         // Projects from before the setting existed keep their fixed focus.
-        let mut saved = serde_json::to_value(&project.look.path_tracer).unwrap();
+        let mut saved = serde_json::to_value(project.look.path_tracer).unwrap();
         saved.as_object_mut().unwrap().remove("dof_from_camera");
         project.look.path_tracer = serde_json::from_value(saved).unwrap();
         assert_eq!(shown(&project, 1), 18.0);

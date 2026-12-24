@@ -16,7 +16,7 @@ use anyhow::{Context as _, Result};
 use glam::{Mat4, Quat, Vec3};
 use hashbrown::HashMap;
 use parking_lot::Mutex;
-use stage_types::{CameraPose, LookSettings, RenderMode, TonemapperKind};
+use stage_types::{CameraPose, RenderMode, TonemapperKind};
 use wgpu::util::DeviceExt;
 
 use crate::arena::ChunkGpuArena;
@@ -34,10 +34,10 @@ use crate::shaders::{
     FrameUniforms, PostBlurUniforms, ShadowPassUniforms, entity_shadow_wgsl, entity_wgsl,
     gizmo_wgsl, post_wgsl, ray_mask_wgsl, shadow_wgsl, sky_wgsl, terrain_wgsl,
 };
+use crate::sky::sky_frame;
 use crate::types::{
     AtlasUpload, ChunkMeshUpload, Frustum, GizmoVertex, LiveBackends, MeshKind, PlayerSkinUpload,
-    RenderFrameParams, RendererStats, TerrainVertex, compute_sun_direction,
-    reversed_camera_projection,
+    RenderFrameParams, RendererStats, TerrainVertex, reversed_camera_projection,
 };
 
 const DEFAULT_SHADOW_MAP_SIZE: u32 = 2048;
@@ -2401,9 +2401,7 @@ impl StageRenderer {
         }
         config.frame_index = self.pt_frame_index;
 
-        let sun_dir = compute_sun_direction(&frame.look);
-        let (sky_zenith, sky_horizon, sun_color, sun_intensity) =
-            Self::compute_sky_palette(&frame.look, sun_dir);
+        let sky = sky_frame(&frame.look, frame.sky_time);
         let pt_cfg = &frame.look.path_tracer;
         let weather_kind = match frame.look.weather.kind {
             stage_types::WeatherKind::Clear => 0u32,
@@ -2419,13 +2417,14 @@ impl StageRenderer {
             camera_pos: frame.camera.position.to_array(),
             prev_camera_pos: prev_cam_pos.to_array(),
             time_secs: frame.time_secs,
-            sun_dir: sun_dir.to_array(),
-            sun_intensity,
-            sun_color,
+            sun_dir: sky.light_dir.to_array(),
+            sun_intensity: sky.light_intensity,
+            sun_color: sky.light_color,
+            sky: sky.rows,
             weather_rain: frame.look.weather_rain,
-            sky_zenith,
+            sky_zenith: sky.zenith,
             fog_density: frame.look.fog_density,
-            sky_horizon,
+            sky_horizon: sky.horizon,
             exposure_ev: frame.look.exposure_ev,
             water_reflection: frame.look.water_reflection,
             water_caustics: frame.look.water_caustics,
@@ -2752,57 +2751,6 @@ impl StageRenderer {
         });
     }
 
-    fn compute_sky_palette(
-        look: &LookSettings,
-        sun_dir: Vec3,
-    ) -> ([f32; 3], [f32; 3], [f32; 3], f32) {
-        let elev = sun_dir.y.clamp(-1.0, 1.0);
-        let rain = look.weather_rain.clamp(0.0, 1.0);
-        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
-            let t = t.clamp(0.0, 1.0);
-            [
-                a[0] + (b[0] - a[0]) * t,
-                a[1] + (b[1] - a[1]) * t,
-                a[2] + (b[2] - a[2]) * t,
-            ]
-        };
-
-        let (zen, hor, sun_col, sun_int) = if elev < -0.08 {
-            (
-                [0.005, 0.011, 0.036],
-                [0.016, 0.026, 0.066],
-                [0.55, 0.72, 1.0],
-                0.32,
-            )
-        } else if elev < 0.24 {
-            let t = ((elev + 0.08) / 0.32).clamp(0.0, 1.0);
-            (
-                lerp3([0.012, 0.024, 0.078], [0.055, 0.23, 0.68], t),
-                lerp3([0.52, 0.15, 0.05], [0.92, 0.46, 0.18], t),
-                lerp3([1.0, 0.36, 0.12], [1.0, 0.78, 0.44], t),
-                1.5 + t * 1.4,
-            )
-        } else {
-            let t = ((elev - 0.24) / 0.65).clamp(0.0, 1.0);
-            (
-                lerp3([0.055, 0.23, 0.68], [0.038, 0.20, 0.74], t),
-                lerp3([0.72, 0.64, 0.58], [0.42, 0.70, 0.94], t),
-                lerp3([1.0, 0.86, 0.66], [1.0, 0.96, 0.88], t),
-                2.85 + t * 0.65,
-            )
-        };
-
-        let ov_zen = [0.13, 0.15, 0.20];
-        let ov_hor = [0.28, 0.32, 0.37];
-        let r = rain * 0.78;
-        (
-            lerp3(zen, ov_zen, r),
-            lerp3(hor, ov_hor, r),
-            lerp3(sun_col, [0.78, 0.82, 0.88], r * 0.7),
-            sun_int * (1.0 - r * 0.5),
-        )
-    }
-
     /// Encodes one frame for the viewport: shadows, the HDR scene, bloom, and SDR tone mapping.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_viewport(
@@ -2871,7 +2819,7 @@ impl StageRenderer {
             // 2. Hash EVERY camera, look, PT, weather, wave, wind, particle, and entity parameter
             //    so any Inspector slider change immediately cancels stale accumulation.
             let pt_cfg = frame.look.path_tracer;
-            let sun_dir = compute_sun_direction(&frame.look);
+            let sky = sky_frame(&frame.look, frame.sky_time);
             let max_samples = pt_cfg.max_samples.clamp(4, 512);
             let spp_per_pass = pt_cfg.spp_per_pass.clamp(1, 16);
             let max_bounces = pt_cfg.max_bounces.clamp(1, 8);
@@ -2903,9 +2851,6 @@ impl StageRenderer {
                 frame.look.cloud_density,
                 frame.look.water_reflection,
                 frame.look.water_caustics,
-                sun_dir.x,
-                sun_dir.y,
-                sun_dir.z,
                 pt_cfg.dof_f_stop,
                 pt_cfg.dof_focal_distance,
                 pt_cfg.adaptive_threshold,
@@ -2932,6 +2877,9 @@ impl StageRenderer {
                 frame.look.particles.splashes,
             ] {
                 mix(&mut key, v.to_bits() as u64);
+            }
+            for value in sky.rows.iter().flatten().chain(&sky.zenith) {
+                mix(&mut key, value.to_bits() as u64);
             }
             for &s in &frame.look.lights.strength {
                 mix(&mut key, s.to_bits() as u64);
@@ -3058,9 +3006,15 @@ impl StageRenderer {
         fxaa_convert_to_linear: bool,
     ) {
         let aspect = w as f32 / h.max(1) as f32;
-        let sun_dir = compute_sun_direction(&frame.look);
+        let sky = sky_frame(&frame.look, frame.sky_time);
         let vanilla = frame.look.style == stage_types::VisualStyle::Vanilla;
-        let (zen, hor, sun_col, sun_int) = Self::compute_sky_palette(&frame.look, sun_dir);
+        let (zen, hor, sun_col, sun_int) = (
+            sky.zenith,
+            sky.horizon,
+            sky.light_color,
+            sky.light_intensity,
+        );
+        let sun_dir = sky.light_dir;
         let lens = frame.look.lens;
         let (streak_y, streak_x) = lens.streak_angle_deg.to_radians().sin_cos();
         let tm_id = match frame.look.tonemapper {
@@ -3318,21 +3272,15 @@ impl StageRenderer {
         let inv_view_proj = view_proj.inverse();
         let frustum = Frustum::from_view_proj(view_proj);
 
-        let sun_dir = compute_sun_direction(&frame.look);
+        let sky = sky_frame(&frame.look, frame.sky_time);
         let vanilla = frame.look.style == stage_types::VisualStyle::Vanilla;
-        let (mut zen, mut hor, sun_col, sun_int) = Self::compute_sky_palette(&frame.look, sun_dir);
-        if vanilla {
-            let daylight = ((sun_dir.y + 0.13) / 0.24).clamp(0.0, 1.0);
-            let rain = frame.look.weather_rain.clamp(0.0, 1.0);
-            zen = Vec3::new(0.004, 0.008, 0.02)
-                .lerp(Vec3::new(0.22, 0.46, 0.95), daylight)
-                .lerp(Vec3::splat(0.20 * daylight), rain * 0.65)
-                .to_array();
-            hor = Vec3::new(0.009, 0.014, 0.032)
-                .lerp(Vec3::new(0.56, 0.72, 0.95), daylight)
-                .lerp(Vec3::splat(0.32 * daylight), rain * 0.65)
-                .to_array();
-        }
+        let (zen, hor, sun_col, sun_int) = (
+            sky.zenith,
+            sky.horizon,
+            sky.light_color,
+            sky.light_intensity,
+        );
+        let sun_dir = sky.light_dir;
         let lens = frame.look.lens;
         let (streak_y, streak_x) = lens.streak_angle_deg.to_radians().sin_cos();
 
@@ -3443,8 +3391,9 @@ impl StageRenderer {
                     }
                     _ => frame.look.weather_rain * 0.65,
                 },
-                0.0,
+                sample.jitter[0] + 0.5,
             ],
+            sky: sky.rows,
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 

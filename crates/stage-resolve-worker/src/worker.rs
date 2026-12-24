@@ -29,13 +29,13 @@ use stage_assets::{
 use stage_encode::{ConversionParams, GpuReadbackRing, PixelOutputFormat};
 use stage_replay::{VirtualClip, VirtualTimelinePlayer};
 use stage_types::{
-    ClipSourceKind, FlashbackClipRef, HdrMode, LookPresetKind, RenderMode, StageProject,
+    ClipSourceKind, FlashbackClipRef, HdrMode, LookPresetKind, RenderMode, SkyPreset, StageProject,
     TonemapperKind, VisualStyle,
 };
 use stage_world::SavedWorld;
 
 use stage_session::offscreen_scene::{
-    FrameAdjustments, FrameSampling, LoadedAssets, OffscreenScene,
+    FrameAdjustments, FrameSampling, LoadedAssets, OffscreenScene, SkyOverride,
 };
 use stage_session::session::enabled_extra_pack_paths;
 
@@ -122,7 +122,7 @@ struct FrameRequest {
     /// 0 = project, 1 = Vibrant Visuals, 2 = Vanilla.
     #[serde(default)]
     style: u8,
-    /// 0 = project, then `TonemapperKind::ALL` in order.
+    /// 0 = project, then `TONEMAPPERS` in order.
     #[serde(default)]
     tonemapper: u8,
     #[serde(default = "one")]
@@ -143,6 +143,14 @@ struct FrameRequest {
     sun: Option<[f32; 2]>,
     #[serde(default)]
     lens: Option<[f32; 5]>,
+    /// 0 = project, then `SkyPreset::ALL` in order.
+    #[serde(default)]
+    sky_preset: u8,
+    #[serde(default)]
+    sky: Option<SkyOverride>,
+    /// Focus distance in blocks and f-number.
+    #[serde(default)]
+    focus: Option<[f32; 2]>,
     #[serde(default = "full_lights")]
     lights: [f32; 12],
     #[serde(default = "all_visible")]
@@ -157,6 +165,15 @@ struct FrameRequest {
     #[serde(default)]
     drift: [f32; 7],
 }
+
+/// The order of the choices in the plugin. Resolve projects store the position, so new ones go last.
+const TONEMAPPERS: [TonemapperKind; 5] = [
+    TonemapperKind::AgxPunchy,
+    TonemapperKind::AcesFilmic,
+    TonemapperKind::KhronosPbrNeutral,
+    TonemapperKind::ReinhardExtended,
+    TonemapperKind::AgX,
+];
 
 fn one_sample() -> u32 {
     1
@@ -198,8 +215,7 @@ impl FrameRequest {
                 2 => Some(VisualStyle::Vanilla),
                 _ => None,
             },
-            tonemapper: index(self.tonemapper, TonemapperKind::ALL.len())
-                .map(|i| TonemapperKind::ALL[i]),
+            tonemapper: index(self.tonemapper, TONEMAPPERS.len()).map(|i| TONEMAPPERS[i]),
             contrast: finite(self.contrast, 1.0).clamp(0.0, 4.0),
             saturation: finite(self.saturation, 1.0).clamp(0.0, 4.0),
             vibrance: finite(self.vibrance, 1.0).clamp(0.0, 4.0),
@@ -209,6 +225,11 @@ impl FrameRequest {
             water: finite(self.water, 1.0).clamp(0.0, 8.0),
             sun: self.sun.filter(|sun| sun.iter().all(|v| v.is_finite())),
             lens: self.lens.filter(|lens| lens.iter().all(|v| v.is_finite())),
+            sky_preset: index(self.sky_preset, SkyPreset::ALL.len()).map(|i| SkyPreset::ALL[i].0),
+            sky: self.sky,
+            focus: self
+                .focus
+                .filter(|focus| focus.iter().all(|v| v.is_finite())),
             lights: self.lights.map(|v| finite(v, 1.0).clamp(0.0, 16.0)),
             visibility: self.visibility,
         }
@@ -1054,4 +1075,52 @@ fn write_response(output: &mut impl Write, status: u8, payload: &[u8]) -> Result
     output.write_all(&u32::try_from(payload.len())?.to_le_bytes())?;
     output.write_all(payload)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stage_types::SkySettings;
+
+    const PLUGIN: &str = include_str!("../../../integrations/resolve/StageGenerator.cpp");
+
+    #[test]
+    fn sky_effects_of_the_plugin_are_known_here_and_start_as_the_plain_sky() {
+        let table = PLUGIN.split("effect_controls[] = {").nth(1).unwrap();
+        let table = table.split("\n};").next().unwrap();
+        let values: serde_json::Map<_, _> = (table.lines().map(str::trim))
+            .filter(|line| line.starts_with('{'))
+            .map(|line| {
+                let text: Vec<&str> = line.split('"').collect();
+                let initial = text[8].split(',').nth(1).unwrap().trim();
+                let initial: f32 = initial.parse().unwrap();
+                (text[1].to_owned(), initial.into())
+            })
+            .collect();
+        let sky: SkyOverride = serde_json::from_value(values.into()).unwrap();
+        let mut settings = SkySettings::default();
+        sky.apply(&mut settings);
+        assert_eq!(settings, SkySettings::default());
+    }
+
+    #[test]
+    fn choices_of_the_plugin_mean_what_they_say() {
+        let options = |parameter: &str| {
+            let define = format!("define_choice(set, {parameter},");
+            let list = PLUGIN.split(&define).nth(1).unwrap();
+            let list = list.split('{').nth(1).unwrap().split('}').next().unwrap();
+            let names = list.split('"').skip(1).step_by(2).skip(1);
+            names.map(str::to_owned).collect::<Vec<_>>()
+        };
+        let tonemappers = options("tonemapper_parameter");
+        assert_eq!(tonemappers.len(), TONEMAPPERS.len());
+        for (shown, meant) in tonemappers.iter().zip(TONEMAPPERS) {
+            assert!(shown.starts_with(meant.label()), "{shown} {meant:?}");
+        }
+        assert_eq!(options("sky_preset_parameter").len(), SkyPreset::ALL.len());
+        assert_eq!(
+            options("preset_parameter").len(),
+            LookPresetKind::PRESETS.len()
+        );
+    }
 }

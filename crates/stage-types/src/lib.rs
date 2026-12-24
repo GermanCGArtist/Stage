@@ -3,10 +3,12 @@
 mod camera_edit;
 pub mod paths;
 mod preview;
+mod sky;
 
 use glam::{Mat4, Vec3};
 pub use preview::{PreviewMode, PreviewSettings, TraceQuality};
 use serde::{Deserialize, Serialize};
+pub use sky::{SkyPreset, SkySettings};
 
 /// WGSL tone mapping functions shared by the viewport and the video encoder.
 pub const TONEMAP_WGSL: &str = include_str!("tonemap.wgsl");
@@ -349,6 +351,7 @@ impl StageProject {
                 preset: LookPresetKind::CinematicVibrant,
                 time_of_day: 10.2,
                 weather_rain: 0.0,
+                look: None,
             },
             LookKeyframe {
                 id: "lk_02".into(),
@@ -357,6 +360,7 @@ impl StageProject {
                 preset: LookPresetKind::GoldenHourHdr,
                 time_of_day: 17.4,
                 weather_rain: 0.0,
+                look: None,
             },
         ];
         proj
@@ -468,6 +472,30 @@ impl StageProject {
         )
     }
 
+    /// The look between the two nearest cues that hold one.
+    pub fn cue_look_at(&self, time_secs: f64) -> Option<CueLook> {
+        let mut before: Option<(f64, CueLook)> = None;
+        let mut after: Option<(f64, CueLook)> = None;
+        for cue in &self.look_keyframes {
+            let Some(look) = cue.look else { continue };
+            let time = cue.time_secs;
+            if time <= time_secs {
+                if before.is_none_or(|(best, _)| time >= best) {
+                    before = Some((time, look));
+                }
+            } else if after.is_none_or(|(best, _)| time < best) {
+                after = Some((time, look));
+            }
+        }
+        match (before, after) {
+            (Some((start, a)), Some((end, b))) => {
+                let t = ((time_secs - start) / (end - start).max(1e-6)) as f32;
+                Some(a.blend(&b, t * t * (3.0 - 2.0 * t)))
+            }
+            (one, other) => one.or(other).map(|(_, look)| look),
+        }
+    }
+
     pub fn effective_look_at(&self, time: f64, replay_sky: Option<(f32, f32)>) -> LookSettings {
         let mut look = self.look.clone();
         let timeline_sky = || {
@@ -479,6 +507,11 @@ impl StageProject {
             ClockSource::Replay => replay_sky.unwrap_or_else(timeline_sky),
             ClockSource::Timeline => timeline_sky(),
         };
+        if look.clock_source() != ClockSource::Manual
+            && let Some(cue) = self.cue_look_at(time)
+        {
+            cue.apply(&mut look);
+        }
         look.time_of_day = clock.rem_euclid(24.0);
         look.weather_rain = rain;
         look
@@ -524,6 +557,7 @@ impl StageProject {
                 preset: self.look.preset,
                 time_of_day,
                 weather_rain: rain,
+                look: None,
             },
         );
         index
@@ -822,6 +856,7 @@ impl StageProject {
                 preset: LookPresetKind::GoldenHourHdr,
                 time_of_day: 6.4,
                 weather_rain: 0.0,
+                look: None,
             },
             LookKeyframe {
                 id: "lk_02".into(),
@@ -830,6 +865,7 @@ impl StageProject {
                 preset: LookPresetKind::CinematicVibrant,
                 time_of_day: 11.2,
                 weather_rain: 0.0,
+                look: None,
             },
             LookKeyframe {
                 id: "lk_03".into(),
@@ -838,6 +874,7 @@ impl StageProject {
                 preset: LookPresetKind::GoldenHourHdr,
                 time_of_day: 17.8,
                 weather_rain: 0.0,
+                look: None,
             },
             LookKeyframe {
                 id: "lk_04".into(),
@@ -846,6 +883,7 @@ impl StageProject {
                 preset: LookPresetKind::NeonNight,
                 time_of_day: 20.6,
                 weather_rain: 0.15,
+                look: None,
             },
         ];
 
@@ -1176,6 +1214,67 @@ pub struct LookKeyframe {
     pub preset: LookPresetKind,
     pub time_of_day: f32,
     pub weather_rain: f32,
+    /// Color, clouds and sky at this cue. Cues without it only change the time and the rain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<CueLook>,
+}
+
+/// The part of a look that sky cues can animate.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CueLook {
+    pub exposure_ev: f32,
+    pub vibrance: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub cloud_coverage: f32,
+    pub cloud_density: f32,
+    pub fog_density: f32,
+    pub bloom_intensity: f32,
+    #[serde(default)]
+    pub sky: SkySettings,
+}
+
+impl CueLook {
+    pub fn of(look: &LookSettings) -> Self {
+        Self {
+            exposure_ev: look.exposure_ev,
+            vibrance: look.vibrance,
+            saturation: look.saturation,
+            contrast: look.contrast,
+            cloud_coverage: look.cloud_coverage,
+            cloud_density: look.cloud_density,
+            fog_density: look.fog_density,
+            bloom_intensity: look.bloom_intensity,
+            sky: look.sky,
+        }
+    }
+
+    pub fn apply(&self, look: &mut LookSettings) {
+        look.exposure_ev = self.exposure_ev;
+        look.vibrance = self.vibrance;
+        look.saturation = self.saturation;
+        look.contrast = self.contrast;
+        look.cloud_coverage = self.cloud_coverage;
+        look.cloud_density = self.cloud_density;
+        look.fog_density = self.fog_density;
+        look.bloom_intensity = self.bloom_intensity;
+        look.sky = self.sky;
+    }
+
+    fn blend(&self, next: &Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            exposure_ev: mix(self.exposure_ev, next.exposure_ev),
+            vibrance: mix(self.vibrance, next.vibrance),
+            saturation: mix(self.saturation, next.saturation),
+            contrast: mix(self.contrast, next.contrast),
+            cloud_coverage: mix(self.cloud_coverage, next.cloud_coverage),
+            cloud_density: mix(self.cloud_density, next.cloud_density),
+            fog_density: mix(self.fog_density, next.fog_density),
+            bloom_intensity: mix(self.bloom_intensity, next.bloom_intensity),
+            sky: self.sky.blend(&next.sky, t),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1312,6 +1411,8 @@ pub struct LookSettings {
     pub wind: WindSettings,
     #[serde(default)]
     pub particles: ParticleSettings,
+    #[serde(default)]
+    pub sky: SkySettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1569,6 +1670,7 @@ impl LookSettings {
                 waves: WaveSettings::default(),
                 wind: WindSettings::default(),
                 particles: ParticleSettings::default(),
+                sky: SkySettings::default(),
             },
             LookPresetKind::GoldenHourHdr => Self {
                 style: VisualStyle::Vibrant,
@@ -1601,6 +1703,7 @@ impl LookSettings {
                 waves: WaveSettings::default(),
                 wind: WindSettings::default(),
                 particles: ParticleSettings::default(),
+                sky: SkySettings::default(),
             },
             LookPresetKind::NoonArchitect => Self {
                 style: VisualStyle::Vibrant,
@@ -1633,6 +1736,7 @@ impl LookSettings {
                 waves: WaveSettings::default(),
                 wind: WindSettings::default(),
                 particles: ParticleSettings::default(),
+                sky: SkySettings::default(),
             },
             LookPresetKind::MoodyOvercast => Self {
                 renderer: RenderMode::default(),
@@ -1665,6 +1769,7 @@ impl LookSettings {
                 waves: WaveSettings::default(),
                 wind: WindSettings::default(),
                 particles: ParticleSettings::default(),
+                sky: SkySettings::default(),
             },
             LookPresetKind::NeonNight | LookPresetKind::Custom => Self {
                 renderer: RenderMode::default(),
@@ -1697,6 +1802,7 @@ impl LookSettings {
                 waves: WaveSettings::default(),
                 wind: WindSettings::default(),
                 particles: ParticleSettings::default(),
+                sky: SkySettings::default(),
             },
         }
     }

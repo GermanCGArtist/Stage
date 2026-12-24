@@ -3,6 +3,7 @@
 
 mod look_tab;
 mod preview_section;
+mod sky_section;
 mod widgets;
 mod world_tab;
 

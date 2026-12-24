@@ -122,6 +122,9 @@ struct PtLaunchParams {
     // Light mixer multipliers
     float light_mix[12];
 
+    // Rows of stage_render::sky, four values each
+    float sky[80];
+
     // Sampling & denoiser dimensions
     uint32_t render_width;
     uint32_t render_height;

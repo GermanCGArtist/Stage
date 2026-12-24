@@ -303,6 +303,7 @@ pub struct StageNvPtFrameParams {
     pub wind_gustiness: f32,
     pub pad0: u32,
     pub light_mix: [f32; 12],
+    pub sky: [[f32; 4]; stage_render::sky::SKY_ROWS],
 }
 
 #[repr(C)]

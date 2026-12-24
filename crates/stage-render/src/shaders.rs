@@ -54,8 +54,10 @@ pub struct FrameUniforms {
     pub wave_weather: [f32; 4],
     /// `x = wind_strength`, `y = wind_direction_rad`, `z = wind_gustiness`, `w = weather_intensity`
     pub wind_params: [f32; 4],
-    /// `x = wetness`, `y = puddle_coverage`, `z = rain_ripple_strength`, `w = reserved`
+    /// `x = wetness`, `y = puddle_coverage`, `z = rain_ripple_strength`, `w = noise offset of the sample`
     pub surface_weather: [f32; 4],
+    /// See [`crate::sky::sky_frame`].
+    pub sky: crate::sky::SkyRows,
 }
 
 /// Per-cascade uniforms allow all shadow passes to share one encoder.
@@ -99,8 +101,11 @@ struct FrameUniforms {
     wave_weather: vec4<f32>,
     wind_params: vec4<f32>,
     surface_weather: vec4<f32>,
+    sky: array<vec4<f32>, 20>,
 };
 "#;
+
+pub const SKY_WGSL: &str = include_str!("sky.wgsl");
 
 const VANILLA_WGSL: &str = r#"
 fn vanilla_light(normal: vec3<f32>, sky: f32, block: f32) -> f32 {
@@ -283,149 +288,16 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyVsOut {{
     return out;
 }}
 
-fn hash21(p_in: vec2<f32>) -> f32 {{
-    var p = fract(p_in * vec2<f32>(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}}
-
-fn value_noise(p: vec2<f32>) -> f32 {{
-    let i = floor(p);
-    let f = fract(p);
-    let u = f * f * (3.0 - 2.0 * f);
-    let a = hash21(i);
-    let b = hash21(i + vec2<f32>(1.0, 0.0));
-    let c = hash21(i + vec2<f32>(0.0, 1.0));
-    let d = hash21(i + vec2<f32>(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}}
-
-fn fbm_clouds(p_in: vec2<f32>) -> f32 {{
-    var p = p_in;
-    var val = 0.0;
-    var amp = 0.52;
-    for (var i = 0; i < 5; i = i + 1) {{
-        val += amp * value_noise(p);
-        p = p * 2.04 + vec2<f32>(13.7, 7.3);
-        amp *= 0.48;
-    }}
-    return val;
-}}
-
+{SKY_WGSL}
 @fragment
 fn fs_sky(in: SkyVsOut) -> @location(0) vec4<f32> {{
     let world_far = frame.inv_view_proj * vec4<f32>(in.ndc, 0.0, 1.0);
     let world_near = frame.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
-    let ray_dir = normalize(world_far.xyz / world_far.w - world_near.xyz / world_near.w);
-
-    let sun_dir = normalize(frame.sun_dir_tod.xyz);
-    let rain = clamp(frame.sky_zenith_rain.w, 0.0, 1.0);
-    let zenith = frame.sky_zenith_rain.rgb;
-    let horizon = frame.sky_horizon_fog.rgb;
-    let sun_col = frame.sun_color_intensity.rgb;
-
-    if (frame.lens_style.z > 0.5) {{
-        let light_dir = select(-sun_dir, sun_dir, sun_dir.y >= -0.02);
-        let reference = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(light_dir.y) > 0.95);
-        let right = normalize(cross(light_dir, reference));
-        let up = cross(right, light_dir);
-        let square = max(abs(dot(ray_dir, right)), abs(dot(ray_dir, up)));
-        let disk = (1.0 - smoothstep(0.036, 0.041, square)) * step(0.0, dot(ray_dir, light_dir));
-        let sun_moon = select(vec3<f32>(0.66, 0.73, 0.88), vec3<f32>(1.0, 0.92, 0.70), sun_dir.y >= -0.02);
-        let sky_gradient = mix(horizon, zenith, smoothstep(-0.08, 0.55, ray_dir.y));
-        var sky = mix(sky_gradient, sun_moon, disk * (1.0 - rain * 0.85));
-        if ((192.0 - frame.camera_pos_time.y) * ray_dir.y > 0.0 && abs(ray_dir.y) > 0.025 && frame.cloud_water.x > 0.02) {{
-            let ray_length = abs(192.0 - frame.camera_pos_time.y) / abs(ray_dir.y);
-            let wind = vec2<f32>(frame.camera_pos_time.w * 0.85, 0.0);
-            let cell = floor((frame.camera_pos_time.xz + ray_dir.xz * ray_length + wind) / 12.0);
-            let mask = step(0.82 - frame.cloud_water.x * 0.58, value_noise(cell / 6.0));
-            let coverage = mask * (1.0 - smoothstep(280.0, 900.0, ray_length)) * (0.66 - rain * 0.35);
-            let daylight = smoothstep(-0.12, 0.12, sun_dir.y);
-            sky = mix(sky, mix(vec3<f32>(0.12, 0.14, 0.21), vec3<f32>(0.79, 0.83, 0.9), daylight), coverage);
-        }}
-        return vec4<f32>(sky, 1.0);
-    }}
-
-    // Two-band Rayleigh atmospheric gradient (horizon haze -> mid-sky -> deep zenith)
-    let up_elev = clamp(ray_dir.y, 0.0, 1.0);
-    let mid_sky = mix(horizon, zenith, 0.42);
-    var sky = mix(horizon, mid_sky, smoothstep(0.0, 0.24, up_elev));
-    sky = mix(sky, zenith, pow(up_elev, 0.62));
-
-    // Warm anti-solar & golden horizon belt when sun is low
-    let golden = smoothstep(0.38, -0.04, sun_dir.y) * smoothstep(-0.22, -0.02, sun_dir.y);
-    let horizon_band = exp(-abs(ray_dir.y) * 9.5);
-    sky += vec3<f32>(0.95, 0.34, 0.10) * horizon_band * golden * 0.55 * (1.0 - rain * 0.8);
-
-    // Subtle ground hemisphere gradient below horizon
-    if (ray_dir.y < 0.0) {{
-        let down_t = clamp(-ray_dir.y * 3.8, 0.0, 1.0);
-        let ground = mix(horizon * 0.86, zenith * 0.14, down_t);
-        sky = mix(sky, ground, smoothstep(0.0, 0.18, -ray_dir.y));
-    }}
-
-    // Mie forward-scattering solar aureole & crisp HDR sun disc
-    let sun_cos = dot(ray_dir, sun_dir);
-    let sun_vis = smoothstep(-0.14, 0.10, sun_dir.y);
-    let mie_wide = pow(max(sun_cos, 0.0), 5.0) * 0.36;
-    let mie_corona = pow(max(sun_cos, 0.0), 48.0) * 1.10;
-    sky += sun_col * (mie_wide + mie_corona) * sun_vis * (1.0 - rain * 0.82);
-
-    let sun_disc = smoothstep(0.9984, 0.9994, sun_cos);
-    sky += sun_col * sun_disc * 9.5 * sun_vis * (1.0 - rain * 0.94);
-
-    // Moon Disc + Twinkling Night Stars
-    let night_factor = smoothstep(0.14, -0.18, sun_dir.y);
-    if (night_factor > 0.01 && ray_dir.y > 0.0) {{
-        let moon_cos = dot(ray_dir, -sun_dir);
-        let moon_disc = smoothstep(0.9986, 0.9994, moon_cos);
-        let moon_halo = pow(max(moon_cos, 0.0), 26.0) * 0.24;
-        sky += vec3<f32>(0.72, 0.85, 1.08) * (moon_disc * 3.0 + moon_halo) * night_factor * (1.0 - rain * 0.85);
-
-        let star_uv = floor((ray_dir.xz / (ray_dir.y + 0.18)) * 125.0);
-        let star_rnd = hash21(star_uv);
-        if (star_rnd > 0.9915) {{
-            let twinkle = 0.65 + 0.35 * sin(frame.camera_pos_time.w * 2.2 + star_rnd * 900.0);
-            let star_bright = (star_rnd - 0.9915) / 0.0085;
-            sky += vec3<f32>(0.86, 0.93, 1.12) * star_bright * twinkle * 1.9 * night_factor * smoothstep(0.02, 0.22, ray_dir.y) * (1.0 - rain);
-        }}
-    }}
-
-    // Multi-layer Animated Volumetric-Style Clouds (High Cirrus + Lower Cumulus Deck with Silver-Lining)
-    let cloud_cov = clamp(frame.cloud_water.x, 0.0, 1.0);
-    let cloud_dens = clamp(frame.cloud_water.y, 0.0, 1.0);
-    if (ray_dir.y > 0.02 && cloud_cov > 0.02 && cloud_dens > 0.02) {{
-        let horizon_fade = smoothstep(0.02, 0.20, ray_dir.y);
-
-        // Layer 1: High wispy cirrus streaks
-        let t_cirrus = 420.0 / ray_dir.y;
-        let wind_hi = vec2<f32>(frame.camera_pos_time.w * 5.0, frame.camera_pos_time.w * 1.8);
-        let cirrus_p = (frame.camera_pos_time.xz * 0.05 + ray_dir.xz * t_cirrus + wind_hi) * vec2<f32>(0.0018, 0.0042);
-        let cirrus_n = fbm_clouds(cirrus_p);
-        let cirrus_mask = smoothstep(0.56, 0.82, cirrus_n) * cloud_cov * 0.36 * horizon_fade;
-        let cirrus_col = mix(horizon * 1.15, sun_col * 1.25, 0.35 * sun_vis);
-        sky = mix(sky, cirrus_col, cirrus_mask);
-
-        // Layer 2: Sculpted cumulus deck with directional self-shadowing & Mie silver-lining
-        let t_cumulus = 195.0 / ray_dir.y;
-        let wind_lo = vec2<f32>(frame.camera_pos_time.w * 2.8, frame.camera_pos_time.w * 0.9);
-        let cpos = (frame.camera_pos_time.xz * 0.10 + ray_dir.xz * t_cumulus + wind_lo) * 0.0042;
-        let n_main = fbm_clouds(cpos);
-        let n_sun = fbm_clouds(cpos + sun_dir.xz * 0.075);
-
-        let threshold = mix(0.76, 0.25, cloud_cov);
-        let mask = smoothstep(threshold, threshold + 0.20, n_main);
-        let alpha = mask * cloud_dens * horizon_fade * 0.94;
-
-        let lit = clamp(0.56 + (n_main - n_sun) * 2.2, 0.22, 1.32);
-        let c_shadow = mix(zenith * 0.42 + vec3<f32>(0.05, 0.08, 0.14), horizon * 0.78, 0.48);
-        let c_lit = mix(vec3<f32>(0.96, 0.98, 1.02), sun_col * 1.42, 0.50 * sun_vis + 0.12);
-        let silver_rim = pow(max(sun_cos, 0.0), 10.0) * 0.72 * sun_vis * (1.0 - mask * 0.55);
-        let cloud_rgb = mix(c_shadow, c_lit, lit * (1.0 - rain * 0.45)) + sun_col * silver_rim;
-        sky = mix(sky, cloud_rgb, alpha);
-    }}
-
-    return vec4<f32>(max(sky, vec3<f32>(0.0)), 1.0);
+    let ray = normalize(world_far.xyz / world_far.w - world_near.xyz / world_near.w);
+    let pixel = length(fwidth(ray)) * 0.6;
+    let grain = fract(52.9829189 * fract(dot(in.clip_pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    let jitter = fract(grain + frame.surface_weather.w);
+    return vec4<f32>(full_sky(ray, pixel, 1.0, true, jitter), 1.0);
 }}
 "#
     )
@@ -480,6 +352,7 @@ pub fn terrain_wgsl(ray_tracing: bool) -> String {
 
 {CSM_SAMPLER_WGSL}
 {scene_lighting}
+{SKY_WGSL}
 {VANILLA_WGSL}
 
 @group(2) @binding(0) var scene_depth: texture_depth_2d;
@@ -609,6 +482,18 @@ fn compute_atlas_uv_and_grad(uv_tile: vec3<f32>) -> AtlasUvGrad {{
     return res;
 }}
 
+/// 1 in sunlight, about 0.2 under a full moon and 0 without either.
+fn light_level() -> f32 {{
+    let light = frame.sun_color_intensity;
+    return clamp(max(light.r, max(light.g, light.b)) * light.w * 0.5, 0.0, 1.0);
+}}
+
+/// Water below the horizon line still mirrors the lowest part of the sky.
+fn reflected_sky(ray: vec3<f32>) -> vec3<f32> {{
+    let up = normalize(vec3<f32>(ray.x, max(ray.y, 0.012), ray.z));
+    return min(full_sky(up, 0.0016, 0.15, true, 0.5), vec3<f32>(6.0));
+}}
+
 fn apply_atmospheric_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {{
     let cam = frame.camera_pos_time.xyz;
     let rel = world_pos - cam;
@@ -689,7 +574,7 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
         surf_n = normalize(n + vec3<f32>(dir.x, 0.0, dir.y) * ring * ripple_str * puddle_mask * 0.28);
     }}
 
-    let shadow = scene_shadow(in.world_pos, n, sun_dir, in.clip_pos);
+    let shadow = scene_shadow(in.world_pos, n, sun_dir, in.clip_pos) * cloud_shadow(in.world_pos, sun_dir);
     let ndl = max(dot(surf_n, sun_dir), 0.0);
     let direct_sun = frame.sun_color_intensity.rgb * frame.sun_color_intensity.w * ndl * shadow * sun_vis * (1.0 - rain * 0.60);
 
@@ -709,13 +594,13 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
     let wet_smooth = mix(smoothness, max(smoothness, 0.92), clamp(wet_mask * 0.65 + puddle_mask * 0.85, 0.0, 1.0));
     let spec_pow = mix(14.0, 160.0, wet_smooth);
     let spec_strength = mix(0.035, 0.48, wet_smooth);
-    let spec = pow(max(dot(surf_n, half_v), 0.0), spec_pow) * spec_strength * shadow * sun_vis * ndl;
+    let spec = pow(max(dot(surf_n, half_v), 0.0), spec_pow) * spec_strength * shadow * sun_vis * ndl * light_level();
 
     // Glossy puddle sky reflection
     var puddle_refl = vec3<f32>(0.0);
     if (puddle_mask > 0.01) {{
         let rdir = reflect(-view_dir, surf_n);
-        let sky_r = mix(frame.sky_horizon_fog.rgb, frame.sky_zenith_rain.rgb, pow(clamp(rdir.y, 0.0, 1.0), 0.55));
+        let sky_r = reflected_sky(rdir);
         let ndv = clamp(dot(surf_n, view_dir), 0.0, 1.0);
         let pf = 0.04 + 0.88 * pow(1.0 - ndv, 4.0);
         puddle_refl = sky_r * pf * puddle_mask * (0.35 + 0.65 * sky_light);
@@ -815,8 +700,7 @@ fn fs_translucent(in: TerrainVsOut) -> @location(0) vec4<f32> {{
         let fresnel = (0.02 + 0.88 * pow(1.0 - ndv, 5.0)) * reflect_strength;
 
         let reflected = reflect(-view_dir, n);
-        let sky_refl = mix(frame.sky_horizon_fog.rgb, frame.sky_zenith_rain.rgb,
-                           pow(clamp(reflected.y, 0.0, 1.0), 0.55));
+        let sky_refl = reflected_sky(reflected);
 
         // Reconstruct the scene's view depth from reversed Z, then measure along the view ray.
         let z = textureLoad(scene_depth, vec2<i32>(in.clip_pos.xy), 0);
@@ -835,7 +719,9 @@ fn fs_translucent(in: TerrainVsOut) -> @location(0) vec4<f32> {{
         let shadow = sample_csm_shadow(in.world_pos, base_normal, sun_dir);
         let skylight = in.ao_sky_block_emissive.y;
         let local_light = in.ao_sky_block_emissive.z;
-        let light = 0.30 + skylight * (0.25 + 0.45 * sun_vis * mix(0.55, 1.0, shadow))
+        let day = light_level();
+        let light = (0.30 + skylight * 0.25) * mix(0.14, 1.0, day)
+                    + skylight * 0.45 * sun_vis * day * mix(0.55, 1.0, shadow)
                     + local_light * local_light * 0.35;
         let deep_blue = vec3<f32>(0.014, 0.080, 0.175);
         let shallow_blue = vec3<f32>(0.045, 0.225, 0.335);
@@ -846,7 +732,7 @@ fn fs_translucent(in: TerrainVsOut) -> @location(0) vec4<f32> {{
         let half_v = normalize(sun_dir + view_dir);
         let glint = pow(max(dot(n, half_v), 0.0), 72.0) * 0.95 * sun_vis * shadow * reflect_strength;
         let alpha = mix(mix(0.91, 0.31, shallow), 0.97, fresnel);
-        let caustic_light = vec3<f32>(0.10, 0.19, 0.24) * caustics * sun_vis * shadow;
+        let caustic_light = vec3<f32>(0.10, 0.19, 0.24) * caustics * sun_vis * shadow * day;
         let col = mix(body + foam + caustic_light, sky_refl * (0.45 + 0.55 * skylight), fresnel)
                 + frame.sun_color_intensity.rgb * glint;
         return vec4<f32>(apply_atmospheric_fog(col, in.world_pos), alpha);
@@ -861,7 +747,7 @@ fn fs_translucent(in: TerrainVsOut) -> @location(0) vec4<f32> {{
         let spec = pow(max(dot(n, half_v), 0.0), 96.0) * 0.28 * sun_vis;
 
         let base = tex_albedo.rgb * in.tint_rgb;
-        var col = mix(base * (0.45 + 0.75 * sun_vis), refl, fresnel * 0.52) + frame.sun_color_intensity.rgb * spec;
+        var col = mix(base * mix(0.10, 0.45 + 0.75 * sun_vis, light_level()), refl, fresnel * 0.52) + frame.sun_color_intensity.rgb * spec;
         col = apply_atmospheric_fog(col, in.world_pos);
         // Keep the vanilla texture coverage, including fully transparent pane pixels.
         let alpha = mix(tex_albedo.a, 1.0, fresnel * 0.16 * tex_albedo.a);

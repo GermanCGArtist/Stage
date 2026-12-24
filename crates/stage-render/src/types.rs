@@ -492,6 +492,9 @@ pub struct RenderFrameParams {
     pub orthographic_height: Option<f32>,
     pub look: LookSettings,
     pub time_secs: f32,
+    /// Moment on the timeline that clouds, the aurora and shooting stars are drawn at, so the
+    /// viewport shows them where the export does.
+    pub sky_time: f32,
     pub render_distance_chunks: u32,
     pub entities: Vec<EntityRenderInstance>,
     pub gizmos: Vec<GizmoVertex>,
@@ -517,6 +520,7 @@ impl Default for RenderFrameParams {
             orthographic_height: None,
             look: LookSettings::from_preset(stage_types::LookPresetKind::CinematicVibrant),
             time_secs: 0.0,
+            sky_time: 0.0,
             render_distance_chunks: 64,
             entities: Vec::new(),
             gizmos: Vec::new(),

@@ -992,6 +992,7 @@ impl SessionEngine {
             orthographic_height,
             look: eff_look,
             time_secs: elapsed_secs,
+            sky_time: project.timeline.playhead_secs as f32,
             render_distance_chunks: project.preview.world.render_distance_chunks,
             entities,
             gizmos,

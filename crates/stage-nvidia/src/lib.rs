@@ -480,6 +480,7 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
             wind_gustiness: params.wind_gustiness,
             pad0: 0,
             light_mix: params.light_mix,
+            sky: params.sky,
         };
         let cfg = ffi::StageNvPtConfig {
             out_width,
@@ -712,6 +713,7 @@ mod pt_tests {
             wind_strength: 0.4,
             wind_direction_deg: 45.0,
             wind_gustiness: 0.2,
+            ..Default::default()
         };
 
         // Frame 0: interactive moved frame (upscale_2x + temporal + denoise)
@@ -779,6 +781,33 @@ mod pt_tests {
             nonzero > out.len() / 2,
             "expected mostly non-zero pixels, got {nonzero}/{}",
             out.len()
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "wgsl_to_cuda.rs"]
+mod wgsl_to_cuda;
+
+#[cfg(test)]
+mod sky_translation_tests {
+    use super::wgsl_to_cuda::wgsl_to_cuda;
+
+    #[test]
+    fn nothing_of_the_sky_shader_is_left_untranslated() {
+        let cuda = wgsl_to_cuda(include_str!("../../stage-render/src/sky.wgsl"));
+        for left in ["fn ", "let ", "var ", "vec", "f32", "i32", "frame.", "->"] {
+            let found = cuda.lines().find(|line| {
+                line.match_indices(left).any(|(at, _)| {
+                    !line[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+            });
+            assert_eq!(found, None, "{left}");
+        }
+        assert!(cuda.contains("SKY_FN v3 full_sky(v3 ray, float pixel,"));
+        assert_eq!(
+            wgsl_to_cuda("    let a = frame.sky[12 + i * 2].xyz * 1e-6;").trim(),
+            "const auto a = frame_sky(12 + i * 2).xyz() * 1e-6f;"
         );
     }
 }

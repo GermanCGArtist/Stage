@@ -722,6 +722,7 @@ fn ui_looks_tab(
                 lens: project.look.lens,
                 lights: project.look.lights,
                 renderer: project.look.renderer,
+                sky: project.look.sky,
                 ..sample
             };
             actions.push(LeftRailAction::StatusNotice(format!(
