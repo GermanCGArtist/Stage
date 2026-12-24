@@ -669,9 +669,9 @@ PT_FN float3 trace_shadow_transmittance(PT_SCENE_PARAMS, float3 origin, float3 d
 // Terrain faces
 // ---------------------------------------------------------------------------
 // Corner of triangle `prim`, where triangles 2i and 2i + 1 belong to face i.
-PT_FN PtTerrainVertex pt_face_vertex(PT_LOCAL_REF(PtFace) face, uint32_t prim, uint32_t vertex) {
+PT_FN PtTerrainVertex pt_face_vertex(PT_LOCAL_REF(PtFace) face, uint32_t prim, uint32_t vert) {
     // Corners 0, 1, 2 for the first triangle and 0, 2, 3 for the second.
-    const uint32_t corner = (vertex == 0u) ? 0u : vertex + (prim & 1u);
+    const uint32_t corner = (vert == 0u) ? 0u : vert + (prim & 1u);
     const float a = (corner == 1u || corner == 2u) ? 1.0f : 0.0f;
     const float b = (corner >= 2u) ? 1.0f : 0.0f;
     PtTerrainVertex v;
