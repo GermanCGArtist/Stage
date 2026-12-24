@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 use stage_types::{
     CameraFollow, CameraInterpolation, CameraKeyframe, CameraMotion, CameraMove, CameraPose,
     CueLook, EasingKind, EvaluatedCamera, LookKeyframe, LookPresetKind, StageProject,
-    TimeRemapPoint, TraceQuality, evaluate_camera_track,
+    TimeRemapPoint, Title, TitleFont, TraceQuality, evaluate_camera_track,
 };
 
 /// One change to a project. Cameras are named by id or by their exact name, everything else by id.
@@ -128,6 +128,17 @@ pub enum EditCommand {
     RemoveSkyCue {
         cue: String,
     },
+    /// Shows text. The values are those of a title in the project file.
+    AddTitle {
+        values: Map<String, Value>,
+    },
+    UpdateTitle {
+        title: String,
+        values: Map<String, Value>,
+    },
+    RemoveTitle {
+        title: String,
+    },
     UpdateClip {
         clip: String,
         #[serde(default)]
@@ -228,6 +239,8 @@ pub struct Selected {
     pub cut: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cue: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// Times snap to whole frames, so this can differ from the requested one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_secs: Option<f64>,
@@ -458,6 +471,22 @@ fn patch<T: Serialize + DeserializeOwned>(
         }
         Err(error) => invalid(error.to_string()),
     }
+}
+
+fn check_title(title: &Title, values: &Map<String, Value>) -> Result<()> {
+    check(
+        !values.contains_key("id"),
+        "the id of a title cannot change",
+    )?;
+    check(
+        title.is_valid(),
+        "a title must end after it starts, x and y must be between 0 and 1, and size between \
+         0.005 and 1",
+    )?;
+    check(
+        title.font != TitleFont::File || title.font_file.is_some(),
+        "the font \"file\" needs a font_file",
+    )
 }
 
 /// Rejects settings that the renderer or the encoder cannot work with.
@@ -792,6 +821,31 @@ impl EditCommand {
             Self::RemoveSkyCue { cue } => {
                 let index = find_cue(project, cue)?;
                 project.look_keyframes.remove(index);
+            }
+            Self::AddTitle { values } => {
+                let mut title = Title::default();
+                patch(&mut title, values)?;
+                if !values.contains_key("end_secs") {
+                    title.end_secs =
+                        (title.start_secs + 4.0).min(project.timeline.target_duration_secs);
+                }
+                check_title(&title, values)?;
+                title.id = project.new_title_id();
+                selected.title = Some(title.id.clone());
+                selected.time_secs = Some(title.start_secs);
+                project.titles.push(title);
+            }
+            Self::UpdateTitle { title, values } => {
+                let index = find(&project.titles, "titles", "title", title, |title| &title.id)?;
+                let mut changed = project.titles[index].clone();
+                patch(&mut changed, values)?;
+                check_title(&changed, values)?;
+                project.titles[index] = changed;
+                selected.title = Some(title.clone());
+            }
+            Self::RemoveTitle { title } => {
+                let index = find(&project.titles, "titles", "title", title, |title| &title.id)?;
+                project.titles.remove(index);
             }
             Self::UpdateClip {
                 clip,

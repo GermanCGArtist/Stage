@@ -43,6 +43,8 @@ pub enum InspectorAction {
     OpenWorld,
     AttachWorld,
     RemoveWorld,
+    /// Asks for a `.cube` file.
+    ChooseLut,
     /// Find out which players there are.
     ReadRecordings,
     /// Lets the selected camera follow this player, or nobody.
@@ -101,7 +103,7 @@ pub fn show_inspector(
                 ui.add_space(6.0);
             }
             if matches!(*tab, InspectorTab::All | InspectorTab::LookHdr) {
-                changed |= ui_look_hdr_section(ui, palette, project, support);
+                changed |= ui_look_hdr_section(ui, palette, project, support, &mut actions);
                 ui.add_space(6.0);
             }
             if matches!(*tab, InspectorTab::All | InspectorTab::World) {

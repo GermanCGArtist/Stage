@@ -19,11 +19,40 @@ struct ColorspaceUniforms {
     /// Display contrast pivot for SDR mode
     contrast: f32,
     vanilla: u32,
+    /// Corner and size of the text. No text has no size.
+    overlay: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> cfg: ColorspaceUniforms;
 @group(0) @binding(1) var hdr_input: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> out_words: array<u32>;
+/// sRGB with the color multiplied by alpha.
+@group(0) @binding(3) var overlay_picture: texture_2d<f32>;
+@group(0) @binding(4) var lut_table: texture_3d<f32>;
+@group(0) @binding(5) var lut_sampler: sampler;
+
+fn overlay_at(x: u32, y: u32) -> vec4<f32> {
+    let place = vec2<i32>(i32(x), i32(y)) - vec2<i32>(cfg.overlay.xy);
+    if (any(place < vec2<i32>(0)) || any(place >= vec2<i32>(cfg.overlay.zw))) {
+        return vec4<f32>(0.0);
+    }
+    return textureLoad(overlay_picture, place, 0);
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, c / 12.92, c <= vec3<f32>(0.04045));
+}
+
+/// Puts text over an encoded colour. In HDR its white is as bright as paper.
+fn with_overlay(encoded: vec3<f32>, x: u32, y: u32, hdr: bool) -> vec3<f32> {
+    let text = overlay_at(x, y);
+    if (text.a <= 0.0) { return encoded; }
+    if (!hdr) { return encoded * (1.0 - text.a) + text.rgb; }
+    let wide = rec709_to_rec2020(srgb_to_linear(text.rgb / text.a));
+    let color = select(encode_hlg(wide), encode_pq(wide), cfg.hdr_mode == 1u);
+    return mix(encoded, color, text.a);
+}
 
 // Exact ITU-R BT.709 linear RGB -> BT.2020 linear RGB matrix
 fn rec709_to_rec2020(c: vec3<f32>) -> vec3<f32> {
@@ -79,10 +108,13 @@ fn encode_hlg(linear_2020: vec3<f32>) -> vec3<f32> {
 }
 
 fn map_sdr_srgb(hdr: vec3<f32>) -> vec3<f32> {
+    var srgb: vec3<f32>;
     if (cfg.vanilla != 0u) {
-        return linear_to_srgb(clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)));
+        srgb = linear_to_srgb(clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)));
+    } else {
+        srgb = tonemap_to_srgb(hdr, cfg.tonemapper_id, cfg.contrast);
     }
-    return tonemap_to_srgb(hdr, cfg.tonemapper_id, cfg.contrast);
+    return apply_lut(srgb, lut_table, lut_sampler);
 }
 
 /// Rolls highlights off towards `peak` instead of clipping them. Scaling every channel by the
@@ -142,7 +174,7 @@ fn cs_hdr_to_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let hdr = textureLoad(hdr_input, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
-    let srgb = map_sdr_srgb(hdr);
+    let srgb = with_overlay(map_sdr_srgb(hdr), gid.x, gid.y, false);
     // Ordered noise below one code value hides 8-bit banding in skies. It is fixed per pixel,
     // so it does not flicker or cost bitrate, and pure black and white stay exact.
     let noise = fract(52.9829189 * fract(dot(vec2<f32>(gid.xy), vec2<f32>(0.06711056, 0.00583715))));
@@ -177,7 +209,7 @@ fn cs_hdr_to_yuv420p10(@builtin(global_invocation_id) gid: vec3<u32>) {
             let px = min(bx + dx, cfg.width - 1u);
             let py = min(by + dy, cfg.height - 1u);
             let hdr = textureLoad(hdr_input, vec2<i32>(i32(px), i32(py)), 0).rgb;
-            let enc = encode_hdr_transfer(hdr);
+            let enc = with_overlay(encode_hdr_transfer(hdr), px, py, cfg.hdr_mode != 0u);
             let ycc = rgb_to_ycbcr_2020(enc);
             y_vals[dy][dx] = quantize_y10(ycc.x);
             let c_idx = dx / 2u;
@@ -231,7 +263,7 @@ fn cs_hdr_to_p010(@builtin(global_invocation_id) gid: vec3<u32>) {
             let px = min(bx + dx, cfg.width - 1u);
             let py = min(by + dy, cfg.height - 1u);
             let hdr = textureLoad(hdr_input, vec2<i32>(i32(px), i32(py)), 0).rgb;
-            let enc = encode_hdr_transfer(hdr);
+            let enc = with_overlay(encode_hdr_transfer(hdr), px, py, cfg.hdr_mode != 0u);
             let ycc = rgb_to_ycbcr_2020(enc);
             y_vals[dy][dx] = quantize_y10(ycc.x) << 6u;
             cb_sum += ycc.y;
@@ -260,7 +292,7 @@ fn cs_hdr_to_rgba64(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let hdr = textureLoad(hdr_input, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
-    let enc = encode_hdr_transfer(hdr);
+    let enc = with_overlay(encode_hdr_transfer(hdr), gid.x, gid.y, cfg.hdr_mode != 0u);
     let r = u32(clamp(round(enc.r * 65535.0), 0.0, 65535.0));
     let g = u32(clamp(round(enc.g * 65535.0), 0.0, 65535.0));
     let b = u32(clamp(round(enc.b * 65535.0), 0.0, 65535.0));
@@ -304,7 +336,7 @@ fn cs_hdr_to_nv12(@builtin(global_invocation_id) gid: vec3<u32>) {
             let px = min(bx + dx, cfg.width - 1u);
             let py = min(by + dy, cfg.height - 1u);
             let hdr = textureLoad(hdr_input, vec2<i32>(i32(px), i32(py)), 0).rgb;
-            let srgb = map_sdr_srgb(hdr);
+            let srgb = with_overlay(map_sdr_srgb(hdr), px, py, false);
             let ycc = rgb_to_ycbcr_709(srgb);
             // Fixed per-pixel ordered dither < 1 LSB hides banding in skies.
             let noise = fract(52.9829189 * fract(dot(vec2<f32>(f32(px), f32(py)), vec2<f32>(0.06711056, 0.00583715))));

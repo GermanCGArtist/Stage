@@ -907,6 +907,8 @@ struct PostBlurUniforms {{
 @group(0) @binding(2) var tex_primary: texture_2d<f32>;
 @group(0) @binding(3) var tex_secondary: texture_2d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
+@group(1) @binding(0) var lut_table: texture_3d<f32>;
+@group(1) @binding(1) var lut_sampler: sampler;
 
 struct FullscreenOut {{
     @builtin(position) clip_pos: vec4<f32>,
@@ -1071,11 +1073,11 @@ fn fs_tonemap_sdr(in: FullscreenOut) -> @location(0) vec4<f32> {{
     let graded = select(apply_color_grade(scene), scene, frame.lens_style.z > 0.5);
 
     if (frame.lens_style.z > 0.5) {{
-        let srgb = clamp(linear_to_srgb(scene), vec3<f32>(0.0), vec3<f32>(1.0));
+        let srgb = apply_lut(clamp(linear_to_srgb(scene), vec3<f32>(0.0), vec3<f32>(1.0)), lut_table, lut_sampler);
         return vec4<f32>(srgb, dot(srgb, vec3<f32>(0.299, 0.587, 0.114)));
     }}
 
-    let srgb = tonemap_to_srgb(graded, u32(round(frame.post_params.y)), frame.grade_params.w);
+    let srgb = apply_lut(tonemap_to_srgb(graded, u32(round(frame.post_params.y)), frame.grade_params.w), lut_table, lut_sampler);
     let luma = dot(srgb, vec3<f32>(0.299, 0.587, 0.114));
     return vec4<f32>(srgb, luma);
 }}

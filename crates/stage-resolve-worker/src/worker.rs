@@ -664,17 +664,16 @@ impl Clip {
         }
         let (width, height) = frame.size;
         let (format, hdr_mode) = request.output_format();
-        let device = &self.scene.gpu.device;
         if self
             .readback
             .as_ref()
             .is_none_or(|(size, current, _)| *size != frame.size || *current != format)
         {
-            self.readback = Some((
-                frame.size,
-                format,
-                GpuReadbackRing::new(device, width, height, format)?,
-            ));
+            let lut = self.scene.lut(&self.project)?;
+            let gpu = &self.scene.gpu;
+            let mut ring = GpuReadbackRing::new(&gpu.device, width, height, format)?;
+            ring.set_lut(&gpu.device, &gpu.queue, lut.as_deref());
+            self.readback = Some((frame.size, format, ring));
         }
         let params = self
             .scene
@@ -689,6 +688,9 @@ impl Clip {
         if cold_load {
             progress(LoadPhase::Frame)?;
         }
+        let overlay = self
+            .scene
+            .overlay(&self.project, frame.seconds, &params, frame.size);
         let gpu = &self.scene.gpu;
         let texture = self.scene.renderer.render_offscreen_hdr(
             &gpu.device,
@@ -701,6 +703,7 @@ impl Clip {
             .readback
             .as_mut()
             .expect("readback ring was initialized");
+        ring.set_overlay(&gpu.device, &gpu.queue, overlay.as_deref());
         let pixels = ring.convert_and_read(
             &gpu.device,
             &gpu.queue,

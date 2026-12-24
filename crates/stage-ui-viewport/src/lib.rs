@@ -8,10 +8,11 @@ use eframe::egui::{
 };
 use glam::Vec3;
 use stage_types::{
-    CameraPose, CameraTrack, EvaluatedCamera, FlyCamState, PreviewMode, RenderMode, StageProject,
-    eval_time_remap_norm,
+    CameraPose, CameraTrack, EvaluatedCamera, FlyCamState, OverlayPicture, PreviewMode, RenderMode,
+    StageProject, eval_time_remap_norm,
 };
 
+use stage_session::Canvas;
 use stage_session::session::SessionEngine;
 use stage_ui::{self as theme, Palette, rgba, with_alpha};
 
@@ -106,6 +107,7 @@ pub struct ViewportState {
     pub show_frustum: bool,
     pub show_thirds: bool,
     pub safe_frame: SafeFrameMode,
+    overlay: Option<(Arc<OverlayPicture>, egui::TextureHandle)>,
 }
 
 impl Default for ViewportState {
@@ -136,6 +138,7 @@ impl Default for ViewportState {
             show_frustum: false,
             show_thirds: true,
             safe_frame: SafeFrameMode::Export,
+            overlay: None,
         }
     }
 }
@@ -149,6 +152,41 @@ pub enum ViewportAction {
 }
 
 impl ViewportState {
+    /// Draws titles and names over the picture in `rect`.
+    fn show_overlay(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        picture: Option<Arc<OverlayPicture>>,
+    ) {
+        let Some(picture) = picture else {
+            self.overlay = None;
+            return;
+        };
+        let scale = painter.ctx().pixels_per_point();
+        let place = Rect::from_min_size(
+            rect.min + Vec2::new(picture.x as f32, picture.y as f32) / scale,
+            Vec2::new(picture.width as f32, picture.height as f32) / scale,
+        );
+        if !matches!(&self.overlay, Some((shown, _)) if Arc::ptr_eq(shown, &picture)) {
+            let size = [picture.width as usize, picture.height as usize];
+            let image = egui::ColorImage::from_rgba_premultiplied(size, &picture.rgba);
+            let options = egui::TextureOptions::LINEAR;
+            let texture = match self.overlay.take() {
+                Some((_, mut texture)) => {
+                    texture.set(image, options);
+                    texture
+                }
+                None => painter.ctx().load_texture("overlay", image, options),
+            };
+            self.overlay = Some((picture, texture));
+        }
+        if let Some((_, texture)) = &self.overlay {
+            let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(texture.id(), place, whole, egui::Color32::WHITE);
+        }
+    }
+
     /// Resets orbit & fly-cam around a new world anchor (e.g. after loading a real Flashback replay).
     pub fn focus_world_anchor(&mut self, anchor: Vec3, project: &StageProject) {
         self.orbit_target = anchor + Vec3::new(0.0, 10.0, 0.0);
@@ -640,8 +678,28 @@ pub fn show_viewport(
         );
         tod = frame_params.look.time_of_day;
         renderer = frame_params.look.renderer;
+        let overlay = {
+            let scale = ui.ctx().pixels_per_point();
+            let (width, height) = project.export.dimensions();
+            let export = fit_aspect_rect(rect, width as f32 / height as f32);
+            let corner = (export.min - rect.min) * scale;
+            let canvas = Canvas {
+                size: (
+                    (rect.width() * scale).round() as u32,
+                    (rect.height() * scale).round() as u32,
+                ),
+                export: [
+                    corner.x,
+                    corner.y,
+                    export.width() * scale,
+                    export.height() * scale,
+                ],
+            };
+            eng.overlay(project, &frame_params, canvas)
+        };
         let cb = stage_render::paint_callback(rect, Arc::clone(&eng.renderer), frame_params);
         painter.add(cb);
+        state.show_overlay(&painter, rect, overlay);
     } else {
         painter.rect_filled(rect, CornerRadius::ZERO, palette.bg);
     }

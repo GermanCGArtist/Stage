@@ -164,6 +164,7 @@ Encoders:
             contrast: 1.08,
             vanilla: false,
             custom_ffmpeg_path: None,
+            lut: None,
         };
 
         let spec = build_ffmpeg_command(&job, &report).expect("build cmd");
@@ -327,12 +328,14 @@ Encoders:
                 contrast: look.contrast,
                 vanilla: false,
                 custom_ffmpeg_path: None,
+                lut: None,
             };
 
             let (tx, rx) = unbounded();
             let cancel = Arc::new(AtomicBool::new(false));
-            let mut exporter = VideoExporter::begin(&ctx.device, &job, &report, Some(tx), cancel)
-                .expect("spawn VideoExporter");
+            let mut exporter =
+                VideoExporter::begin((&ctx.device, &ctx.queue), &job, &report, Some(tx), cancel)
+                    .expect("spawn VideoExporter");
             let spec = exporter.command_spec().clone();
             let (w, h) = exporter.dimensions();
 
@@ -377,7 +380,7 @@ Encoders:
 
                 let hdr_tex = renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, w, h, &frame);
                 exporter
-                    .submit_hdr_frame(&ctx.device, &ctx.queue, hdr_tex)
+                    .submit_hdr_frame(&ctx.device, &ctx.queue, hdr_tex, None)
                     .expect("submit_hdr_frame");
             }
 

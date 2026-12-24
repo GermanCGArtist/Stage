@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use crossbeam_channel::Sender;
-use stage_types::{ExportSettings, HdrMode, TonemapperKind, VideoCodec};
+use stage_types::{ExportSettings, HdrMode, Lut, OverlayPicture, TonemapperKind, VideoCodec};
 
 use crate::background_command;
 use crate::probe::{EncoderCapabilityReport, ResolvedBackend, SelectedEncoder, select_encoder};
@@ -29,6 +29,8 @@ pub struct ExportJobConfig {
     pub contrast: f32,
     pub vanilla: bool,
     pub custom_ffmpeg_path: Option<String>,
+    /// Color table for SDR videos and PNG files.
+    pub lut: Option<Arc<Lut>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -794,14 +796,18 @@ pub struct VideoExporter {
 
 impl VideoExporter {
     pub fn begin(
-        device: &wgpu::Device,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
         cfg: &ExportJobConfig,
         report: &EncoderCapabilityReport,
         progress_tx: Option<Sender<ExportProgress>>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self> {
         let spec = build_ffmpeg_command(cfg, report)?;
-        let ring = GpuReadbackRing::new(device, spec.width, spec.height, spec.input_pixel_format)?;
+        let mut ring =
+            GpuReadbackRing::new(device, spec.width, spec.height, spec.input_pixel_format)?;
+        if let Some(lut) = &cfg.lut {
+            ring.set_lut(device, queue, Some(lut));
+        }
         let session = FfmpegSession::spawn(&spec)?;
         let started_at = Instant::now();
         let total_frames = cfg.total_frames.max(1);
@@ -888,6 +894,7 @@ impl VideoExporter {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         hdr_texture: &wgpu::Texture,
+        overlay: Option<&OverlayPicture>,
     ) -> Result<()> {
         if self.is_cancelled() {
             if let Some(writer) = self.writer.take() {
@@ -897,6 +904,7 @@ impl VideoExporter {
             bail!("Export cancelled by user");
         }
 
+        self.ring.set_overlay(device, queue, overlay);
         let new_slot = self
             .ring
             .enqueue_convert(device, queue, hdr_texture, self.conv_params);

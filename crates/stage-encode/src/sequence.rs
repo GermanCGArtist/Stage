@@ -12,7 +12,8 @@ use anyhow::{Context, Result, bail, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder};
-use stage_types::{HdrMode, VideoCodec};
+use stage_types::lut::f32_to_half;
+use stage_types::{HdrMode, OverlayPicture, VideoCodec};
 
 use crate::exr::{Channel, Samples, write_exr};
 use crate::ffmpeg::build_preview_thumbnail;
@@ -72,7 +73,7 @@ pub struct SequenceExporter {
 impl SequenceExporter {
     /// Writes into `folder`, which is created. The files are called `name` and a number.
     pub fn begin(
-        device: &wgpu::Device,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
         config: &ExportJobConfig,
         folder: &Path,
         name: &str,
@@ -89,9 +90,12 @@ impl SequenceExporter {
             .with_context(|| format!("Cannot create the folder {}", folder.display()))?;
         let (width, height) = settings.dimensions();
         let exr = settings.codec == VideoCodec::ExrSequence;
-        let ring = (!exr)
+        let mut ring = (!exr)
             .then(|| GpuReadbackRing::new(device, width, height, PixelOutputFormat::Rgba64Le))
             .transpose()?;
+        if let (Some(ring), Some(lut)) = (&mut ring, &config.lut) {
+            ring.set_lut(device, queue, Some(lut));
+        }
         let target = Arc::new(Target {
             exr,
             folder: folder.to_owned(),
@@ -149,6 +153,7 @@ impl SequenceExporter {
         queue: &wgpu::Queue,
         color: &wgpu::Texture,
         passes: Option<FramePasses>,
+        overlay: Option<&OverlayPicture>,
     ) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
             bail!("Export cancelled by user");
@@ -158,10 +163,17 @@ impl SequenceExporter {
         }
         let color = match &mut self.ring {
             Some(ring) => {
+                ring.set_overlay(device, queue, overlay);
                 let bytes = ring.convert_and_read(device, queue, color, self.conversion)?;
                 bytemuck::pod_collect_to_vec(&bytes)
             }
-            None => read_texture(device, queue, color)?,
+            None => {
+                let mut pixels = read_texture(device, queue, color)?;
+                if let Some(overlay) = overlay {
+                    add_overlay(&mut pixels, self.target.width as usize, overlay);
+                }
+                pixels
+            }
         };
         let (mut depth, mut masks) = (None, None);
         if let Some(passes) = passes {
@@ -379,6 +391,33 @@ pub fn half_to_f32(bits: u16) -> f32 {
         31 if fraction == 0.0 => f32::INFINITY,
         31 => f32::NAN,
         _ => (1.0 + fraction / 1024.0) * 2.0_f32.powi(exponent - 15),
+    }
+}
+
+/// Puts text over linear light, where white is 1.
+fn add_overlay(pixels: &mut [u16], width: usize, overlay: &OverlayPicture) {
+    let linear = |srgb: f32| {
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let row = overlay.width as usize * 4;
+    for (y, line) in overlay.rgba.chunks_exact(row).enumerate() {
+        let start = (overlay.y as usize + y) * width + overlay.x as usize;
+        for (x, text) in line.as_chunks::<4>().0.iter().enumerate() {
+            if text[3] == 0 {
+                continue;
+            }
+            let alpha = f32::from(text[3]) / 255.0;
+            let pixel = &mut pixels[(start + x) * 4..][..3];
+            for (value, color) in pixel.iter_mut().zip(text) {
+                let color = linear((f32::from(*color) / 255.0 / alpha).min(1.0));
+                let mixed = half_to_f32(*value) * (1.0 - alpha) + color * alpha;
+                *value = f32_to_half(mixed);
+            }
+        }
     }
 }
 

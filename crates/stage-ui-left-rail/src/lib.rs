@@ -4,6 +4,10 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
     Vec2,
 };
+mod saved;
+mod titles;
+
+use stage_types::presets::UserPresets;
 use stage_types::{LookPresetKind, LookSettings, StageProject, format_bytes, format_replay_hms};
 
 use stage_ui::{self as theme, ButtonTone, Icon, Palette, icons::hint};
@@ -14,15 +18,17 @@ pub enum LeftTab {
     Cameras,
     Packs,
     Looks,
+    Titles,
 }
 
 impl LeftTab {
     /// Tab, name and icon, in shortcut order from 1.
-    pub const ALL: [(Self, &'static str, Icon); 4] = [
+    pub const ALL: [(Self, &'static str, Icon); 5] = [
         (Self::Clips, "Clips", Icon::Film),
         (Self::Cameras, "Cameras", Icon::Camera),
         (Self::Packs, "Packs", Icon::Package),
         (Self::Looks, "Looks", Icon::Sun),
+        (Self::Titles, "Titles", Icon::Text),
     ];
 }
 
@@ -36,6 +42,19 @@ pub enum LeftRailAction {
     SelectClip(usize),
     SelectCamera(usize),
     StatusNotice(String),
+    /// Asks for the font file of the title with this id.
+    ChooseTitleFont(String),
+    Presets(PresetAction),
+}
+
+/// What to do with the user's own looks and camera paths, by name.
+pub enum PresetAction {
+    SaveLook(String),
+    DeleteLook(String),
+    /// Keeps the path of the camera at this index.
+    SaveCamera(usize, String),
+    AddCamera(String),
+    DeleteCamera(String),
 }
 
 pub fn show_left_rail(
@@ -45,11 +64,11 @@ pub fn show_left_rail(
     active_tab: &mut LeftTab,
     selected_clip_idx: &mut usize,
     selected_camera_idx: &mut usize,
+    saved: &UserPresets,
 ) -> Vec<LeftRailAction> {
     let mut actions = Vec::new();
 
-    // 4-tab terminal strip
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for (index, (tab, label, _)) in LeftTab::ALL.into_iter().enumerate() {
             if theme::term_tab(ui, palette, label, *active_tab == tab)
@@ -71,13 +90,23 @@ pub fn show_left_rail(
             }
             LeftTab::Cameras => {
                 ui_cameras_tab(ui, palette, project, selected_camera_idx, &mut actions);
+                saved::ui_saved_cameras(
+                    ui,
+                    palette,
+                    project,
+                    *selected_camera_idx,
+                    saved,
+                    &mut actions,
+                );
             }
             LeftTab::Packs => {
                 ui_packs_tab(ui, palette, project, &mut actions);
             }
             LeftTab::Looks => {
                 ui_looks_tab(ui, palette, project, &mut actions);
+                saved::ui_saved_looks(ui, palette, project, saved, &mut actions);
             }
+            LeftTab::Titles => titles::ui_titles_tab(ui, palette, project, &mut actions),
         });
 
     actions
@@ -723,6 +752,7 @@ fn ui_looks_tab(
                 lights: project.look.lights,
                 renderer: project.look.renderer,
                 sky: project.look.sky,
+                lut: project.look.lut.clone(),
                 ..sample
             };
             actions.push(LeftRailAction::StatusNotice(format!(

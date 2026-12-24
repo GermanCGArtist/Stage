@@ -291,3 +291,37 @@ fn a_new_length_moves_everything_along_like_in_the_editor() {
     assert_eq!(last.time_secs, 2.0);
     assert!(project.camera_tracks[0].keyframes[1].time_secs < 1.0);
 }
+
+#[test]
+fn titles_can_be_added_changed_and_removed() {
+    let (mut project, mut history) = start();
+    let mut run = |project: &mut StageProject, command: Value| {
+        history.apply(project, &group(None, json!([command])), CLIENT)
+    };
+    let add =
+        json!({"type": "add_title", "values": {"text": "Day 1", "start_secs": 2.0, "y": 0.8}});
+    let applied = run(&mut project, add).unwrap();
+    let id = applied.results[0].title.clone().unwrap();
+    assert_eq!(project.titles[0].id, id);
+    assert_eq!(project.titles[0].end_secs, 6.0);
+
+    let change =
+        json!({"type": "update_title", "title": id, "values": {"text": "Day 2", "end_secs": 9.0}});
+    run(&mut project, change).unwrap();
+    assert_eq!(project.titles[0].text, "Day 2");
+    assert_eq!(project.titles[0].y, 0.8);
+    for bad in [
+        json!({"type": "update_title", "title": id, "values": {"end_secs": 1.0}}),
+        json!({"type": "update_title", "title": id, "values": {"id": "other"}}),
+        json!({"type": "update_title", "title": id, "values": {"font": "file"}}),
+        json!({"type": "update_title", "title": id, "values": {"colour": [0, 0, 0]}}),
+        json!({"type": "remove_title", "title": "nobody"}),
+    ] {
+        assert!(run(&mut project, bad.clone()).is_err(), "{bad}");
+    }
+    let remove = json!({"type": "remove_title", "title": id});
+    run(&mut project, remove).unwrap();
+    assert!(project.titles.is_empty());
+    assert!(history.undo(&mut project));
+    assert_eq!(project.titles[0].text, "Day 2");
+}

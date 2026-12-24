@@ -156,6 +156,21 @@ class Edit:
         """Takes rain, label and preset."""
         return self.add("set_sky_cue", time_secs=time_secs, time_of_day=time_of_day, **values)
 
+    def add_title(self, text: str, start_secs: float, **values: Any) -> "Edit":
+        """Shows text over the picture, for four seconds unless there is an end_secs.
+
+        Takes end_secs, x, y, size, color, font, font_file, fade_secs and shadow. x, y and size are
+        shares of the picture.
+        """
+        values = {"text": text, "start_secs": start_secs, **values}
+        return self.add("add_title", values=values)
+
+    def update_title(self, title: str, **values: Any) -> "Edit":
+        return self.add("update_title", title=title, values=values)
+
+    def remove_title(self, title: str) -> "Edit":
+        return self.add("remove_title", title=title)
+
     def update_settings(self, section: str, **values: Any) -> "Edit":
         """Changes values of export, look, world, preview or visibility."""
         return self.add("update_settings", section=section, values=values)

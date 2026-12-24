@@ -218,6 +218,7 @@ fn update_encoder_cache(
         contrast: project.look.contrast,
         vanilla: project.look.style == stage_types::VisualStyle::Vanilla,
         custom_ffmpeg_path: state.custom_ffmpeg_path.clone(),
+        lut: None,
     };
     state.cached_cmd_preview = match caps.map(|caps| build_ffmpeg_command(&job, caps)) {
         Some(Ok(spec)) => format!("{} {}", spec.program, spec.args.join(" ")),

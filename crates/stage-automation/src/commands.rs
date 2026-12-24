@@ -81,6 +81,18 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "Deletes a sky cue.",
     ),
     (
+        r##"{"type":"add_title","values":{"text":"Day 1","start_secs":2,"end_secs":6,"x":0.5,"y":0.85,"size":0.1,"color":[255,255,255],"font":"minecraft","fade_secs":0.5,"shadow":true}}"##,
+        "Shows text over the picture. x and y are the middle of the text and size is the height of a line, all as shares of the picture. font is minecraft, plain or file with a font_file.",
+    ),
+    (
+        r#"{"type":"update_title","title":"TITLE_ID","values":{"text":"Day 2","end_secs":8}}"#,
+        "Changes the named values of a title.",
+    ),
+    (
+        r#"{"type":"remove_title","title":"TITLE_ID"}"#,
+        "Deletes a title.",
+    ),
+    (
         r#"{"type":"update_clip","clip":"CLIP_ID","enabled":true,"trim_in_ticks":0,"trim_out_ticks":1200}"#,
         "Turns a replay clip on or off, or trims it. 20 ticks are a second.",
     ),

@@ -40,6 +40,24 @@ Hover the timeline to use **I** to capture a key, **G** to move the selected key
 
 Hover over the viewport and use WASD to move, Q/E to descend or rise, and right-drag to look. Middle-drag orbits, Shift + middle-drag pans, and the wheel zooms. Shift + backtick starts free navigation with Enter to keep the view and Escape to restore it. Numpad 0 switches between viewport navigation and the director camera.
 
+### Camera moves and following a player
+
+Select a camera and use **Add move** in the inspector for an orbit, dolly, crane, or slide. It starts at the playhead with the current view and replaces the keyframes in that time.
+
+**Follow a player** reads the recordings and lets the camera travel with that player. **Smoothing** evens out quick steps, and the camera can keep the player in the middle or turn along. Cameras do not avoid terrain, so check paths near walls and hills.
+
+### Skip idle time
+
+The speed button in the timeline has **Skip idle time**. It hurries through parts of the recordings in which little happens. The result is a normal time remap curve that you can edit.
+
+### Titles
+
+Open **Titles** in the left panel (**5**) and click **Add title**. Set the text, time, place, size, color, and fade, and choose the Minecraft font, a plain one, or your own font file. The timeline shows titles in a row of their own, where you can drag them.
+
+### Your own looks and camera paths
+
+Save the current look under **My looks** in **Looks**, and the path of the selected camera under **My camera paths** in **Cameras**. They are kept for all projects. A look leaves the renderer and the clock of the project alone. A camera path is added as a new camera that starts with the current view.
+
 ## Open a Minecraft world
 
 - For a project without recordings, choose **World → Open world as new project…** and select a Minecraft Java Edition save folder. You can animate cameras and export video using the regular timeline.
@@ -93,7 +111,9 @@ The queue is kept when Stage closes. Waiting exports come back paused. An export
 **Export** has two quality settings besides the codec and bitrate:
 
 - **Anti-aliasing** renders each frame several times and averages the results, which smooths edges and stops distant terrain from flickering. The default is 8 samples. The viewport uses a faster filter in raster.
-- **Motion blur** is a shutter angle for camera movement. 180° looks like film and 0° is off. Blocks and players are not blurred by their own movement.
+- **Motion blur** is a shutter angle for the movement of the camera, players, and mobs. 180° looks like film and 0° is off. Shadows of players and mobs are not blurred.
+
+Choose **PNG sequence** or **EXR sequence** to get a folder with one picture per frame. Both can include the **Depth** and **Masks of players and mobs** for compositing. EXR keeps linear light. Depth ignores water.
 
 ## Lighting and visibility
 
@@ -106,6 +126,12 @@ Open **Block lights** in **Look** to adjust torch, lantern, sea lantern, and oth
 **Shadow detail** in **World** sets the sharpness of sun shadows. Higher values need more GPU memory.
 
 Vibrant Visuals includes adjustable bloom, directional light streaks, lens flares, vignette, and chromatic fringing. Use **Visibility** to hide players, mobs, or items and vehicles. Both the look and visibility apply to the viewport and video exports.
+
+**Color table (LUT)** in **Look** applies a `.cube` file to the finished picture. HDR and EXR exports leave it out.
+
+**Names of players** and **Names of mobs** in **World** show names above their heads, also in exports. Names behind solid blocks are hidden.
+
+Item frames and dropped items use the models of the game. Filled maps appear as the map item, and a few items without a simple model, such as chests and beds, appear as small boxes.
 
 ## Update Stage
 

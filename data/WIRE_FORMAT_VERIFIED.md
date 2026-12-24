@@ -221,3 +221,9 @@ Streamed via `zipfile.ZipFile.open(...)` without loading the 2.15 GB archive (`7
 - **All `39,480` sections across `1,645` cached chunks**:
   - `pure_water_secs = 6` (sections containing only `minecraft:water` + air)
   - `zero_nonempty_with_fluid = 0`, `zero_nonempty_with_nonair = 0` (`non_empty_block_count` is always `> 0` whenever water or blocks exist).
+
+---
+
+## 9. Item Lists
+
+`mc_*_items.txt` holds the item names of a version in registry order, so the line number (from 0) is the item id in `minecraft:set_entity_data` item stacks. `scripts/extract_mc_data.py` writes them next to the block state tables.

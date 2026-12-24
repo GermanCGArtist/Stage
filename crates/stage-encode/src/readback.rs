@@ -5,7 +5,7 @@ use std::sync::mpsc;
 
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
-use stage_types::{HdrMode, TonemapperKind};
+use stage_types::{HdrMode, Lut, OverlayPicture, TonemapperKind};
 use wgpu::util::DeviceExt;
 
 const COLORSPACE_WGSL: &str = include_str!("colorspace.wgsl");
@@ -60,6 +60,7 @@ struct ColorspaceUniforms {
     sdr_white_nits: f32,
     contrast: f32,
     vanilla: u32,
+    overlay: [u32; 4],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +86,60 @@ impl Default for ConversionParams {
     }
 }
 
+fn overlay_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("stage_encode_overlay"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn lut_texture(device: &wgpu::Device, size: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("stage_encode_lut"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: size,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+/// Fills a corner of the texture.
+fn write_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, bytes: &[u8], size: [u32; 3]) {
+    let [width, height, depth_or_array_layers] = size;
+    let row = bytes.len() as u32 / height / depth_or_array_layers;
+    queue.write_texture(
+        texture.as_image_copy(),
+        bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(row),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers,
+        },
+    );
+}
+
 /// Double-buffered async `wgpu` GPU-to-CPU conversion and staging readback ring.
 pub struct GpuReadbackRing {
     width: u32,
@@ -100,6 +155,10 @@ pub struct GpuReadbackRing {
 
     bgl: wgpu::BindGroupLayout,
     cached_bg: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    overlay: wgpu::Texture,
+    overlay_area: [u32; 4],
+    lut: wgpu::Texture,
+    lut_sampler: wgpu::Sampler,
     pipeline_rgba8: wgpu::ComputePipeline,
     pipeline_nv12: wgpu::ComputePipeline,
     pipeline_yuv420p10: wgpu::ComputePipeline,
@@ -144,6 +203,7 @@ impl GpuReadbackRing {
                 sdr_white_nits: 203.0,
                 contrast: 1.0,
                 vanilla: 0,
+                overlay: [0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -198,6 +258,32 @@ impl GpuReadbackRing {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -237,6 +323,15 @@ impl GpuReadbackRing {
             next_slot: 0,
             bgl,
             cached_bg: None,
+            overlay: overlay_texture(device, 1, 1),
+            overlay_area: [0; 4],
+            lut: lut_texture(device, 1),
+            lut_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("stage_encode_lut_sampler"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
             pipeline_rgba8: make_cp("stage_cs_rgba8", "cs_hdr_to_rgba8"),
             pipeline_nv12: make_cp("stage_cs_nv12", "cs_hdr_to_nv12"),
             pipeline_yuv420p10: make_cp("stage_cs_yuv420p10", "cs_hdr_to_yuv420p10"),
@@ -251,6 +346,43 @@ impl GpuReadbackRing {
 
     pub fn frame_bytes(&self) -> usize {
         self.frame_bytes
+    }
+
+    /// Text over the frames that are enqueued from now on.
+    pub fn set_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        overlay: Option<&OverlayPicture>,
+    ) {
+        let Some(overlay) = overlay.filter(|overlay| overlay.width > 0 && overlay.height > 0)
+        else {
+            self.overlay_area = [0; 4];
+            return;
+        };
+        let (width, height) = (overlay.width, overlay.height);
+        self.overlay_area = [overlay.x, overlay.y, width, height];
+        if self.overlay.width() < width || self.overlay.height() < height {
+            // Text that moves changes its size often, so the texture only ever grows.
+            self.overlay = overlay_texture(
+                device,
+                width.max(self.overlay.width()),
+                height.max(self.overlay.height()),
+            );
+            self.cached_bg = None;
+        }
+        write_texture(queue, &self.overlay, &overlay.rgba, [width, height, 1]);
+    }
+
+    /// The color table for SDR frames that are enqueued from now on.
+    pub fn set_lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lut: Option<&Lut>) {
+        self.lut = lut_texture(device, lut.map_or(1, Lut::size) as u32);
+        self.cached_bg = None;
+        if let Some(lut) = lut {
+            let size = lut.size() as u32;
+            let texels = lut.texels();
+            write_texture(queue, &self.lut, bytemuck::cast_slice(&texels), [size; 3]);
+        }
     }
 
     /// Dispatches the colorspace compute pass on `hdr_texture` (`Rgba16Float`) and copies into
@@ -287,6 +419,7 @@ impl GpuReadbackRing {
             sdr_white_nits: params.sdr_white_nits,
             contrast: params.contrast,
             vanilla: u32::from(params.vanilla),
+            overlay: self.overlay_area,
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
 
@@ -296,6 +429,8 @@ impl GpuReadbackRing {
             bg
         } else {
             let view = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let overlay = self.overlay.create_view(&Default::default());
+            let lut = self.lut.create_view(&Default::default());
             let new_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("stage_encode_cs_bg"),
                 layout: &self.bgl,
@@ -311,6 +446,18 @@ impl GpuReadbackRing {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: self.gpu_out_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&overlay),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&lut),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&self.lut_sampler),
                     },
                 ],
             });
@@ -492,4 +639,94 @@ pub fn rgb_to_ycbcr_bt2020_10bit(rgb: [f32; 3]) -> (u16, u16, u16) {
     let cb10 = (512.0 + cb * 896.0).round().clamp(64.0, 960.0) as u16;
     let cr10 = (512.0 + cr * 896.0).round().clamp(64.0, 960.0) as u16;
     (y10, cb10, cr10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: u32 = 16;
+
+    /// Converts an evenly colored picture and returns its pixels as 8-bit RGBA.
+    fn convert(
+        gpu: &stage_render::HeadlessGpuContext,
+        overlay: Option<&OverlayPicture>,
+        lut: Option<&Lut>,
+    ) -> Vec<u8> {
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_input"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let gray = [0.2, 0.2, 0.2, 1.0].map(stage_types::lut::f32_to_half);
+        let pixels = vec![gray; (SIZE * SIZE) as usize];
+        write_texture(
+            queue,
+            &texture,
+            bytemuck::cast_slice(&pixels),
+            [SIZE, SIZE, 1],
+        );
+        let format = PixelOutputFormat::Rgba8Sdr;
+        let mut ring = GpuReadbackRing::new(device, SIZE, SIZE, format).unwrap();
+        ring.set_overlay(device, queue, overlay);
+        ring.set_lut(device, queue, lut);
+        ring.convert_and_read(device, queue, &texture, ConversionParams::default())
+            .unwrap()
+    }
+
+    #[test]
+    fn text_and_color_tables_change_the_exported_picture() {
+        let Ok(gpu) = stage_render::HeadlessGpuContext::new() else {
+            eprintln!("Skipped: no graphics adapter");
+            return;
+        };
+        let at = |pixels: &[u8], x: u32, y: u32| {
+            let start = ((y * SIZE + x) * 4) as usize;
+            [pixels[start], pixels[start + 1], pixels[start + 2]].map(i32::from)
+        };
+        let plain = convert(&gpu, None, None);
+        let gray = at(&plain, 5, 5)[0];
+        assert!((40..220).contains(&gray), "{gray}");
+
+        // Two pixels at 4, 6: solid red and half transparent green.
+        let overlay = OverlayPicture {
+            x: 4,
+            y: 6,
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 128, 0, 128],
+        };
+        let text = convert(&gpu, Some(&overlay), None);
+        assert_eq!(at(&text, 4, 6), [255, 0, 0]);
+        let half = at(&text, 5, 6);
+        assert!((half[0] - gray / 2).abs() <= 2, "{half:?} over {gray}");
+        assert!(
+            (half[1] - gray / 2 - 128).abs() <= 2,
+            "{half:?} over {gray}"
+        );
+        for (x, y) in [(3, 6), (6, 6), (4, 5), (4, 7)] {
+            assert_eq!(at(&text, x, y), at(&plain, x, y));
+        }
+
+        // A table that swaps dark and bright. It leaves text alone.
+        let mut table = String::from("LUT_3D_SIZE 2\n");
+        for index in 0..8 {
+            let [r, g, b] = [index & 1, index >> 1 & 1, index >> 2].map(|on| 1 - on);
+            table += &format!("{r} {g} {b}\n");
+        }
+        let lut = Lut::parse(&table).unwrap();
+        let swapped = convert(&gpu, Some(&overlay), Some(&lut));
+        assert!((at(&swapped, 0, 0)[0] - (255 - gray)).abs() <= 2);
+        assert_eq!(at(&swapped, 4, 6), [255, 0, 0]);
+    }
 }

@@ -305,6 +305,31 @@ mod tests {
     }
 
     #[test]
+    fn walls_block_the_sight_line() {
+        let mut store = WorldStore::new(true, 64);
+        let chunk = flat_chunk(0, 0, 3, 1);
+        let bottom = chunk.sections[0].section_y * 16;
+        store.insert_chunk(chunk);
+        let solid = |block: u32| block != 0;
+        // The highest full layer of the flat ground.
+        let top = (bottom..bottom + 16)
+            .rev()
+            .find(|y| solid(store.get_block(8, *y, 8)))
+            .unwrap() as f32;
+        let above = Vec3::new(2.5, top + 1.5, 2.5);
+        let along = Vec3::new(13.5, top + 1.5, 9.25);
+        let below = Vec3::new(13.5, top + 0.5, 9.25);
+        assert!(store.is_free(above, along, solid));
+        assert!(store.is_free(along, above, solid));
+        assert!(!store.is_free(above, below, solid));
+        // Straight down, and from the edge of a block.
+        assert!(!store.is_free(above, above - Vec3::Y, solid));
+        let corner = Vec3::new(4.0, top + 1.0, 4.0);
+        assert!(store.is_free(corner, corner + Vec3::new(6.0, 2.0, 0.0), solid));
+        assert!(store.is_free(above, above, solid));
+    }
+
+    #[test]
     fn lru_eviction_respects_ram_budget_and_protects_chunks_near_camera() {
         let mut store = WorldStore::new(true, 1);
         // Insert 10 chunks at cx = 0..10

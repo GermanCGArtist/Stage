@@ -201,9 +201,10 @@ fn run_wgpu_bench(
             contrast: look.contrast,
             vanilla: false,
             custom_ffmpeg_path: None,
+            lut: None,
         };
         let mut exporter = VideoExporter::begin(
-            &ctx.device,
+            (&ctx.device, &ctx.queue),
             &job,
             report,
             None,
@@ -230,7 +231,7 @@ fn run_wgpu_bench(
             render_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
 
             let t1 = Instant::now();
-            exporter.submit_hdr_frame(&ctx.device, &ctx.queue, hdr_tex)?;
+            exporter.submit_hdr_frame(&ctx.device, &ctx.queue, hdr_tex, None)?;
             readback_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
         }
         exporter.finish(&ctx.device)?;

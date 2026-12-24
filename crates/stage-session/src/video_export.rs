@@ -55,7 +55,7 @@ pub fn export_video(
     let total_frames = export_frame_count(project);
     let mut settings = project.export.clone();
     settings.output_path = output.display().to_string();
-    let config = ExportJobConfig {
+    let mut config = ExportJobConfig {
         settings,
         total_frames,
         peak_nits: project.look.peak_nits,
@@ -63,6 +63,7 @@ pub fn export_video(
         contrast: project.look.contrast,
         vanilla: project.look.style == VisualStyle::Vanilla,
         custom_ffmpeg_path: input.ffmpeg,
+        lut: None,
     };
     let images = project.export.codec.is_image_sequence();
     // Fails before the scene is loaded when no encoder fits.
@@ -78,14 +79,15 @@ pub fn export_video(
 
     let cancelled = || cancel.load(Ordering::Relaxed);
     let mut scene = OffscreenScene::new(project, input.assets, input.skins)?;
-    let device = &scene.gpu.device;
+    config.lut = scene.lut(project)?;
+    let gpu = (&scene.gpu.device, &scene.gpu.queue);
     let (progress, stop) = (Some(progress), Arc::clone(cancel));
     let mut exporter = match &encoders {
         Some(encoders) => Exporter::Video(Box::new(VideoExporter::begin(
-            device, &config, encoders, progress, stop,
+            gpu, &config, encoders, progress, stop,
         )?)),
         None => Exporter::Images(Box::new(SequenceExporter::begin(
-            device,
+            gpu,
             &config,
             output,
             &image_name(project, output),
@@ -112,13 +114,17 @@ pub fn export_video(
             break;
         };
         params.passes = passes;
+        let overlay = scene.overlay(project, time, &params, (width, height));
+        let overlay = overlay.as_deref();
         let (device, queue) = (&scene.gpu.device, &scene.gpu.queue);
         let texture = scene
             .renderer
             .render_offscreen_hdr(device, queue, width, height, &params)
             .clone();
         match &mut exporter {
-            Exporter::Video(exporter) => exporter.submit_hdr_frame(device, queue, &texture)?,
+            Exporter::Video(exporter) => {
+                exporter.submit_hdr_frame(device, queue, &texture, overlay)?
+            }
             Exporter::Images(exporter) => {
                 let extra = scene.renderer.frame_passes().filter(|_| passes);
                 let extra = extra.map(|passes| FramePasses {
@@ -126,7 +132,7 @@ pub fn export_video(
                     distance: passes.distance,
                     masks: passes.masks,
                 });
-                exporter.submit(device, queue, &texture, extra)?;
+                exporter.submit(device, queue, &texture, extra, overlay)?;
             }
         }
     }

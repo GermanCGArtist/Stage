@@ -229,6 +229,13 @@ impl WorldMeshManager {
         self.needs_full_scan = true;
     }
 
+    /// Whether no solid block lies between two places.
+    pub fn is_in_sight(&self, from: Vec3, to: Vec3) -> bool {
+        let registry = &self.registry;
+        self.store
+            .is_free(from, to, |block| registry.get(block).occludes_neighbor())
+    }
+
     /// Replaces the active block visual registry (e.g. after resource pack reload) and marks
     /// all loaded chunks dirty for background remeshing.
     pub fn set_registry(&mut self, registry: Arc<BlockRegistryVisuals>) {

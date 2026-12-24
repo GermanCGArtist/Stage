@@ -2,11 +2,12 @@
 
 use eframe::egui::{self, Margin, RichText, Vec2};
 use stage_types::{
-    ClockSource, CueLook, LookPresetKind, RenderMode, StageProject, TonemapperKind, VisualStyle,
-    WeatherKind,
+    ClockSource, CueLook, HdrMode, LookPresetKind, LutSettings, RenderMode, StageProject,
+    TonemapperKind, VideoCodec, VisualStyle, WeatherKind,
 };
 use stage_ui::{self as theme, ButtonTone, Palette};
 
+use crate::InspectorAction;
 use crate::widgets::{group_label, prop_slider, prop_slider_u32, section_header};
 
 pub(crate) fn ui_look_hdr_section(
@@ -14,6 +15,7 @@ pub(crate) fn ui_look_hdr_section(
     palette: &Palette,
     project: &mut StageProject,
     support: crate::RendererSupport,
+    actions: &mut Vec<InspectorAction>,
 ) -> bool {
     let mut changed = false;
     section_header(ui, "Look and light", palette.warn);
@@ -338,6 +340,8 @@ pub(crate) fn ui_look_hdr_section(
             );
         });
 
+        ui.separator();
+        changed |= ui_lut(ui, palette, project, actions);
         ui.add_space(4.0);
         ui.separator();
         changed |= ui_weather_env_section(ui, palette, project);
@@ -345,6 +349,69 @@ pub(crate) fn ui_look_hdr_section(
     if changed {
         ui.ctx().request_repaint();
     }
+    changed
+}
+
+fn ui_lut(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    actions: &mut Vec<InspectorAction>,
+) -> bool {
+    let mut changed = false;
+    let export = &project.export;
+    let left_out = match export.codec {
+        VideoCodec::ExrSequence => true,
+        codec => codec.supports_hdr10() && export.hdr_mode != HdrMode::SdrRec709,
+    };
+    let lut = &mut project.look.lut;
+    group_label(ui, palette, "Color table (LUT)");
+    let Some(file) = lut.file.clone() else {
+        if theme::term_button_compact(ui, palette, "Choose .cube file", ButtonTone::Secondary)
+            .on_hover_text("Changes the finished colors. HDR and EXR exports leave it out.")
+            .clicked()
+        {
+            actions.push(InspectorAction::ChooseLut);
+        }
+        return false;
+    };
+    let name = file.file_name().unwrap_or(file.as_os_str());
+    ui.add(
+        egui::Label::new(
+            RichText::new(name.to_string_lossy())
+                .monospace()
+                .size(10.5)
+                .color(palette.ink),
+        )
+        .truncate(),
+    )
+    .on_hover_text(file.display().to_string());
+    if !file.is_file() {
+        ui.label(
+            RichText::new("This file is missing. Exports fail without it.")
+                .size(11.0)
+                .color(palette.warn),
+        );
+    }
+    if left_out {
+        ui.label(
+            RichText::new(
+                "The chosen export format leaves the color table out. Use SDR to keep it.",
+            )
+            .size(11.0)
+            .color(palette.warn),
+        );
+    }
+    changed |= prop_slider(ui, palette, "Strength", &mut lut.strength, 0.0..=1.0, "");
+    ui.horizontal(|ui| {
+        if theme::term_button_compact(ui, palette, "Change", ButtonTone::Secondary).clicked() {
+            actions.push(InspectorAction::ChooseLut);
+        }
+        if theme::term_button_compact(ui, palette, "Remove", ButtonTone::Subtle).clicked() {
+            *lut = LutSettings::default();
+            changed = true;
+        }
+    });
     changed
 }
 

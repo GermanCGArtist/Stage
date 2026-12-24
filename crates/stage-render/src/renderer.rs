@@ -16,7 +16,7 @@ use anyhow::{Context as _, Result};
 use glam::{Mat4, Quat, Vec3};
 use hashbrown::HashMap;
 use parking_lot::Mutex;
-use stage_types::{CameraPose, RenderMode, TonemapperKind};
+use stage_types::{CameraPose, Lut, RenderMode, TonemapperKind};
 use wgpu::util::DeviceExt;
 
 use crate::arena::ChunkGpuArena;
@@ -599,13 +599,60 @@ fn draw_solid_chunks(
 }
 
 /// Draws one full-screen triangle. `blend` is the constant used by blending pipelines.
+/// Without a table, a single texel tells the shader to leave colors alone.
+fn lut_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    lut: Option<&Lut>,
+) -> wgpu::BindGroup {
+    let size = lut.map_or(1, Lut::size) as u32;
+    let texels = lut.map_or_else(|| vec![[0; 4]], Lut::texels);
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("stage_lut"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: size,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        bytemuck::cast_slice(&texels),
+    );
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("stage_lut_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(
+                    &texture.create_view(&Default::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
 fn fullscreen_pass(
     encoder: &mut wgpu::CommandEncoder,
     label: &str,
     view: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
     pipeline: &wgpu::RenderPipeline,
-    bind_group: &wgpu::BindGroup,
+    bind_groups: &[&wgpu::BindGroup],
     blend: f64,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -621,7 +668,9 @@ fn fullscreen_pass(
         ..Default::default()
     });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind_group, &[]);
+    for (index, bind_group) in bind_groups.iter().enumerate() {
+        pass.set_bind_group(index as u32, *bind_group, &[]);
+    }
     pass.set_blend_constant(wgpu::Color {
         r: blend,
         g: blend,
@@ -771,6 +820,10 @@ pub struct StageRenderer {
     resolve_pipeline: wgpu::RenderPipeline,
     hdr_composite_pipeline: wgpu::RenderPipeline,
     sdr_tonemap_pipeline: wgpu::RenderPipeline,
+    lut_bgl: wgpu::BindGroupLayout,
+    lut_bind_group: wgpu::BindGroup,
+    /// The color table in `lut_bind_group`.
+    lut: Option<Arc<Lut>>,
     fxaa_viewport_pipeline: wgpu::RenderPipeline,
     fxaa_offscreen_pipeline: wgpu::RenderPipeline,
 
@@ -1650,13 +1703,45 @@ impl StageRenderer {
             push_constant_ranges: &[],
         });
 
+        let lut_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("stage_lut_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let lut_bind_group = lut_bind_group(device, queue, &lut_bgl, &linear_sampler, None);
+        let lut_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("stage_tonemap_pl"),
+            bind_group_layouts: &[&post_bgl, &lut_bgl],
+            push_constant_ranges: &[],
+        });
+
         let make_blended_post = |label: &str,
                                  entry: &str,
                                  format: wgpu::TextureFormat,
                                  blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&post_layout),
+                layout: Some(if entry == "fs_tonemap_sdr" {
+                    &lut_layout
+                } else {
+                    &post_layout
+                }),
                 vertex: wgpu::VertexState {
                     module: &post_mod,
                     entry_point: Some("vs_fullscreen"),
@@ -1811,6 +1896,9 @@ impl StageRenderer {
             resolve_pipeline,
             hdr_composite_pipeline,
             sdr_tonemap_pipeline,
+            lut_bgl,
+            lut_bind_group,
+            lut: None,
             fxaa_viewport_pipeline,
             fxaa_offscreen_pipeline,
             entity_vb: None,
@@ -3072,6 +3160,7 @@ impl StageRenderer {
             //    texture immediately so the egui UI runs smoothly at 60–144 FPS.
             self.write_pt_post_uniforms(queue, w, h, frame, fxaa_convert_to_linear);
             self.encode_bloom(encoder, frame);
+            self.update_lut(device, queue, frame.lut.as_ref());
             self.encode_sdr_tonemap(encoder);
             return;
         }
@@ -3089,6 +3178,7 @@ impl StageRenderer {
             true,
         );
         self.encode_bloom(encoder, frame);
+        self.update_lut(device, queue, frame.lut.as_ref());
         self.encode_sdr_tonemap(encoder);
         self.last_render_ms = raster_t0.elapsed().as_secs_f32() * 1000.0;
     }
@@ -3268,7 +3358,7 @@ impl StageRenderer {
                     &accumulation.view,
                     load,
                     &self.accumulate_pipeline,
-                    &targets.bg_scene,
+                    &[&targets.bg_scene],
                     0.0,
                 );
                 if index + 1 == count {
@@ -3278,7 +3368,7 @@ impl StageRenderer {
                         &targets.hdr_scene_view,
                         wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         &self.resolve_pipeline,
-                        &accumulation.bind_group,
+                        &[&accumulation.bind_group],
                         0.0,
                     );
                 }
@@ -4132,7 +4222,7 @@ impl StageRenderer {
             &targets.bloom[0].view,
             clear,
             &self.bloom_bright_pipeline,
-            &targets.bg_scene,
+            &[&targets.bg_scene],
             0.0,
         );
         for pair in targets.bloom.windows(2) {
@@ -4142,7 +4232,7 @@ impl StageRenderer {
                 &pair[1].view,
                 clear,
                 &self.bloom_down_pipeline,
-                &pair[0].bind_group,
+                &[&pair[0].bind_group],
                 0.0,
             );
         }
@@ -4157,10 +4247,29 @@ impl StageRenderer {
                 &pair[0].view,
                 wgpu::LoadOp::Load,
                 &self.bloom_up_pipeline,
-                &pair[1].bind_group,
+                &[&pair[1].bind_group],
                 coarser / total,
             );
             coarser = total;
+        }
+    }
+
+    /// Keeps the color table of the frame on the graphics card.
+    fn update_lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lut: Option<&Arc<Lut>>) {
+        let same = match (&self.lut, lut) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.lut = lut.cloned();
+            self.lut_bind_group = lut_bind_group(
+                device,
+                queue,
+                &self.lut_bgl,
+                &self.linear_sampler,
+                lut.map(|lut| &**lut),
+            );
         }
     }
 
@@ -4173,7 +4282,7 @@ impl StageRenderer {
             &targets.sdr_tonemapped_view,
             wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             &self.sdr_tonemap_pipeline,
-            &targets.bg_composite,
+            &[&targets.bg_composite, &self.lut_bind_group],
             0.0,
         );
     }
@@ -4291,7 +4400,7 @@ impl StageRenderer {
                     &targets.hdr_composite_view,
                     wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     &self.hdr_composite_pipeline,
-                    &targets.bg_composite,
+                    &[&targets.bg_composite],
                     0.0,
                 );
                 queue.submit(Some(encoder.finish()));
@@ -4311,7 +4420,7 @@ impl StageRenderer {
             &targets.hdr_composite_view,
             wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             &self.hdr_composite_pipeline,
-            &targets.bg_composite,
+            &[&targets.bg_composite],
             0.0,
         );
 
@@ -4333,6 +4442,7 @@ impl StageRenderer {
             label: Some("stage_offscreen_sdr_enc"),
         });
         self.encode_bloom(&mut encoder, frame);
+        self.update_lut(device, queue, frame.lut.as_ref());
         self.encode_sdr_tonemap(&mut encoder);
         let targets = self.targets.as_ref().unwrap();
         fullscreen_pass(
@@ -4341,7 +4451,7 @@ impl StageRenderer {
             &targets.sdr_offscreen_view,
             wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             &self.fxaa_offscreen_pipeline,
-            &targets.bg_fxaa,
+            &[&targets.bg_fxaa],
             0.0,
         );
 

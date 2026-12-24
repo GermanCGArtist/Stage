@@ -22,7 +22,8 @@ use stage_replay::{
     AsyncReplayStream, EntityKind, EntitySnapshot, LocalPlayerPov, ReplayFrameDelta,
 };
 use stage_types::{
-    CameraPose, EvaluatedCamera, SceneVisibility, StageProject, output_time_to_replay_tick,
+    CameraPose, EvaluatedCamera, OverlayPicture, SceneVisibility, StageProject,
+    output_time_to_replay_tick,
 };
 use stage_world::{PreparedChunk, WorldMeshManager, WorldStore};
 use tracing::{info, warn};
@@ -30,6 +31,8 @@ use tracing::{info, warn};
 use crate::live_preview::LivePreview;
 use crate::live_world::LiveWorld;
 use crate::loader::{LoadedScene, SceneAssets, SceneLoad};
+use crate::lut_cache::LutCache;
+use crate::overlay::{Canvas, OverlayPainter};
 use crate::still::{CachedAssets, StillJob};
 use crate::video_export::ExportInput;
 use stage_types::RenderMode;
@@ -476,6 +479,8 @@ pub struct SessionEngine {
     uploaded_skin_revision: u64,
     last_requested_tick: Option<u64>,
     live_entities: Vec<EntitySnapshot>,
+    overlay: OverlayPainter,
+    lut: LutCache,
     /// For frames in which the world is busy.
     entity_light: HashMap<i32, [f32; 2]>,
     live_local_player: Option<LocalPlayerPov>,
@@ -525,6 +530,8 @@ impl SessionEngine {
             uploaded_skin_revision,
             last_requested_tick: None,
             live_entities: Vec::new(),
+            overlay: OverlayPainter::default(),
+            lut: LutCache::default(),
             entity_light: HashMap::new(),
             live_local_player: None,
             live_world_tod_hours: None,
@@ -1114,7 +1121,9 @@ impl SessionEngine {
 
         let far_plane =
             (project.preview.world.render_distance_chunks as f32 * 16.0 + 256.0).max(1024.0);
+        let lut = self.lut.get(project).and_then(Result::ok);
         RenderFrameParams {
+            lut,
             camera,
             orthographic_height,
             look: eff_look,
@@ -1127,6 +1136,27 @@ impl SessionEngine {
             near_plane: 0.25,
             far_plane,
             ..Default::default()
+        }
+    }
+
+    /// Titles and names over a viewport frame.
+    pub fn overlay(
+        &mut self,
+        project: &StageProject,
+        frame: &RenderFrameParams,
+        canvas: Canvas,
+    ) -> Option<Arc<OverlayPicture>> {
+        let time = project.timeline.playhead_secs;
+        let (overlay, skins) = (&mut self.overlay, &self.skin_bank);
+        let mut draw = |world: Option<&WorldMeshManager>| {
+            overlay.draw(project, time, frame, canvas, world, skins)
+        };
+        match &self.world {
+            Some(world) => match world.try_read(|world| draw(Some(world))) {
+                Some(picture) => picture,
+                None => draw(None),
+            },
+            None => draw(None),
         }
     }
 

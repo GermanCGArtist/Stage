@@ -70,6 +70,39 @@ pub(crate) fn ui_world_section(
         ui.add_space(4.0);
         theme::term_divider(ui, palette);
 
+        group_label(ui, palette, "Names");
+        let names = &mut project.visibility;
+        changed |= theme::term_toggle(
+            ui,
+            palette,
+            &mut names.player_names,
+            "Names of players",
+            palette.player,
+        )
+        .on_hover_text("Shows names above players, also in exports")
+        .changed();
+        changed |= theme::term_toggle(
+            ui,
+            palette,
+            &mut names.mob_names,
+            "Names of mobs",
+            palette.player,
+        )
+        .on_hover_text("Shows the names that mobs got from a name tag")
+        .changed();
+        if names.player_names || names.mob_names {
+            changed |= crate::widgets::prop_slider(
+                ui,
+                palette,
+                "Up to",
+                &mut names.name_distance,
+                4.0..=256.0,
+                " m",
+            );
+        }
+        ui.add_space(4.0);
+        theme::term_divider(ui, palette);
+
         group_label(ui, palette, "Terrain in the viewport");
         egui::Grid::new("world_distance_grid")
             .num_columns(2)

@@ -2,7 +2,10 @@
 
 mod camera_edit;
 mod follow;
+pub mod lut;
+mod overlay;
 pub mod paths;
+pub mod presets;
 mod preview;
 pub mod shape;
 mod sky;
@@ -10,6 +13,8 @@ mod timelapse;
 
 pub use follow::{CameraFollow, CameraMove, ClipPath, PathPoint, PlayerPath};
 use glam::{Mat4, Vec3};
+pub use lut::{Lut, LutSettings};
+pub use overlay::{OverlayPicture, Title, TitleFont};
 pub use preview::{PreviewMode, PreviewSettings, TraceQuality};
 use serde::{Deserialize, Serialize};
 pub use sky::{SkyPreset, SkySettings};
@@ -217,6 +222,8 @@ pub struct StageProject {
     pub resource_packs: Vec<ResourcePackEntry>,
     pub export: ExportSettings,
     pub telemetry: RenderTelemetry,
+    #[serde(default)]
+    pub titles: Vec<Title>,
 }
 
 impl StageProject {
@@ -421,6 +428,10 @@ impl StageProject {
         }
         for lk in &mut self.look_keyframes {
             lk.time_secs = (lk.time_secs * scale).clamp(0.0, clamped);
+        }
+        for title in &mut self.titles {
+            title.start_secs = (title.start_secs * scale).clamp(0.0, clamped);
+            title.end_secs = (title.end_secs * scale).clamp(title.start_secs, clamped);
         }
     }
 
@@ -986,6 +997,7 @@ impl StageProject {
         };
 
         Self {
+            titles: Vec::new(),
             name: "Citadel Mega-Build Timelapse".into(),
             mc_version: "1.21.4".into(),
             clips,
@@ -1405,6 +1417,12 @@ pub struct SceneVisibility {
     pub players: bool,
     pub mobs: bool,
     pub other_entities: bool,
+    /// Names above the heads of players.
+    pub player_names: bool,
+    /// Names of mobs that somebody gave one.
+    pub mob_names: bool,
+    /// Names further away than this many blocks are hidden.
+    pub name_distance: f32,
 }
 
 impl Default for SceneVisibility {
@@ -1413,6 +1431,9 @@ impl Default for SceneVisibility {
             players: true,
             mobs: true,
             other_entities: true,
+            player_names: false,
+            mob_names: false,
+            name_distance: 64.0,
         }
     }
 }
@@ -1511,6 +1532,8 @@ pub struct LookSettings {
     pub particles: ParticleSettings,
     #[serde(default)]
     pub sky: SkySettings,
+    #[serde(default)]
+    pub lut: LutSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1738,6 +1761,7 @@ impl LookSettings {
     pub fn from_preset(preset: LookPresetKind) -> Self {
         match preset {
             LookPresetKind::CinematicVibrant => Self {
+                lut: LutSettings::default(),
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
                 renderer: RenderMode::default(),
@@ -1771,6 +1795,7 @@ impl LookSettings {
                 sky: SkySettings::default(),
             },
             LookPresetKind::GoldenHourHdr => Self {
+                lut: LutSettings::default(),
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
                 renderer: RenderMode::default(),
@@ -1804,6 +1829,7 @@ impl LookSettings {
                 sky: SkySettings::default(),
             },
             LookPresetKind::NoonArchitect => Self {
+                lut: LutSettings::default(),
                 style: VisualStyle::Vibrant,
                 lights: SceneLightMix::default(),
                 renderer: RenderMode::default(),
@@ -1837,6 +1863,7 @@ impl LookSettings {
                 sky: SkySettings::default(),
             },
             LookPresetKind::MoodyOvercast => Self {
+                lut: LutSettings::default(),
                 renderer: RenderMode::default(),
                 path_tracer: PathTracerSettings::default(),
                 style: VisualStyle::Vibrant,
@@ -1870,6 +1897,7 @@ impl LookSettings {
                 sky: SkySettings::default(),
             },
             LookPresetKind::NeonNight | LookPresetKind::Custom => Self {
+                lut: LutSettings::default(),
                 renderer: RenderMode::default(),
                 path_tracer: PathTracerSettings::default(),
                 style: VisualStyle::Vibrant,

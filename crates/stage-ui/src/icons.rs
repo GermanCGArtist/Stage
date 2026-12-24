@@ -58,10 +58,11 @@ pub enum Icon {
     Export,
     Preview,
     Path,
+    Text,
 }
 
 impl Icon {
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 50] = [
         Self::Play,
         Self::Pause,
         Self::SkipStart,
@@ -111,6 +112,7 @@ impl Icon {
         Self::Export,
         Self::Preview,
         Self::Path,
+        Self::Text,
     ];
 }
 
@@ -453,6 +455,11 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Preview => {
             pen.rect((2.0, 3.0), (14.0, 13.0));
             pen.solid(&[(6.4, 5.4), (10.8, 8.0), (6.4, 10.6)]);
+        }
+        Icon::Text => {
+            pen.line(&[(3.0, 5.2), (3.0, 3.0), (13.0, 3.0), (13.0, 5.2)]);
+            pen.line(&[(8.0, 3.0), (8.0, 13.0)]);
+            pen.line(&[(6.0, 13.0), (10.0, 13.0)]);
         }
         Icon::Path => {
             pen.dot(3.3, 12.2, 1.5);

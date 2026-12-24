@@ -84,3 +84,11 @@ fn tonemap_to_srgb(hdr: vec3<f32>, id: u32, contrast: f32) -> vec3<f32> {
     mapped = apply_contrast(mapped, clamp(contrast, 0.25, 4.0));
     return clamp(linear_to_srgb(mapped), vec3<f32>(0.0), vec3<f32>(1.0));
 }
+
+/// Looks a finished sRGB color up in the user's table. A single texel stands for no table.
+fn apply_lut(color: vec3<f32>, table: texture_3d<f32>, table_sampler: sampler) -> vec3<f32> {
+    let size = f32(textureDimensions(table).x);
+    if (size < 2.0) { return color; }
+    let place = (color * (size - 1.0) + 0.5) / size;
+    return clamp(textureSampleLevel(table, table_sampler, place, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}

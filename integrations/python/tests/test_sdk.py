@@ -40,6 +40,19 @@ class HeadlessTest(unittest.TestCase):
     def open(self) -> stage_sdk.Stage:
         return stage_sdk.open_project(self.file, program=PROGRAM)
 
+    def test_titles(self) -> None:
+        with self.open() as stage:
+            with stage.edit("title") as edit:
+                edit.add_title("Day 1", 2, y=0.8)
+            title = edit.result["results"][0]["title"]
+            with stage.edit("other text") as edit:
+                edit.update_title(title, text="Day 2")
+            shown = stage.info()["titles"]
+            self.assertEqual([(t["text"], t["end_secs"]) for t in shown], [("Day 2", 6.0)])
+            with stage.edit("no title") as edit:
+                edit.remove_title(title)
+            self.assertEqual(stage.info()["titles"], [])
+
     def test_an_edit_is_one_undo_step_and_is_saved_on_request(self) -> None:
         with self.open() as stage:
             count = len(stage.info()["cameras"])

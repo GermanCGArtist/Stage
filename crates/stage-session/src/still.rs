@@ -89,8 +89,12 @@ pub fn render_still(
         RenderMode::RayTracing if !scene.renderer.supports_ray_tracing() => RenderMode::Raster,
         renderer => renderer,
     };
+    let overlay = scene.overlay(project, time, &frame, (width, height));
+    let lut = scene.lut(project)?;
     let (device, queue) = (&scene.gpu.device, &scene.gpu.queue);
     let mut ring = GpuReadbackRing::new(device, width, height, PixelOutputFormat::Rgba8Sdr)?;
+    ring.set_overlay(device, queue, overlay.as_deref());
+    ring.set_lut(device, queue, lut.as_deref());
     let texture = scene
         .renderer
         .render_offscreen_hdr(device, queue, width, height, &frame);

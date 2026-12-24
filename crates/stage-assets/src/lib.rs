@@ -7,6 +7,7 @@ mod items;
 pub mod models;
 pub mod packs;
 pub mod skins;
+mod text;
 
 pub use atlas::{
     AtlasBuilder, AtlasTileMeta, TILE_MISSING, TILE_WHITE, TextureAtlas, TileAlphaClass,
@@ -32,6 +33,7 @@ pub use skins::{
     default_skin_cache_roots, load_player_skins, load_player_skins_from_packs, normalize_skin_hash,
     normalize_skin_image, procedural_default_skin, upgrade_legacy_64x32,
 };
+pub use text::{TextBlock, TextPainter};
 
 /// Discovers the best matching vanilla Minecraft JAR on disk, layers `extra_pack_paths`
 /// (in order from lowest to highest priority, so the last path overrides earlier ones),

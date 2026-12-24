@@ -54,7 +54,7 @@ pub(crate) fn item_shape(packs: &AssetPackStack, name: &str) -> Option<(Textured
         return Some(flat);
     }
     if definition.special || model.elements.is_empty() {
-        return Some(plain_box(packs, &model)?);
+        return plain_box(packs, &model);
     }
     block_shape(packs, &model, &tint)
 }

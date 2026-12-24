@@ -447,7 +447,16 @@ mod tests {
         }
         for (tab, name, _) in LeftTab::ALL {
             show(name, &mut |ui, project| {
-                show_left_rail(ui, &palette, project, &mut tab.clone(), &mut 0, &mut 0);
+                let saved = stage_types::presets::UserPresets::default();
+                show_left_rail(
+                    ui,
+                    &palette,
+                    project,
+                    &mut tab.clone(),
+                    &mut 0,
+                    &mut 0,
+                    &saved,
+                );
             });
         }
         show("Timeline", &mut |ui, project| {

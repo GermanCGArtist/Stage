@@ -8,7 +8,7 @@ use stage_assets::PlayerSkinBank;
 use stage_session::render_queue::{JobState, RenderQueue};
 use stage_session::still::render_still;
 use stage_session::video_export::ExportInput;
-use stage_types::{HdrMode, RenderMode, ResolutionPreset, StageProject, VideoCodec};
+use stage_types::{HdrMode, RenderMode, ResolutionPreset, StageProject, Title, VideoCodec};
 
 const SIZE: (u32, u32) = (640, 360);
 const FRAME: usize = 12;
@@ -25,6 +25,16 @@ fn project(renderer: RenderMode, output: &std::path::Path) -> StageProject {
     export.hdr_mode = HdrMode::SdrRec709;
     export.crf_or_cq = 12;
     export.samples = 4;
+    project.titles.push(Title {
+        id: "title_1".into(),
+        text: "Stage".into(),
+        end_secs: 2.0,
+        y: 0.88,
+        size: 0.15,
+        color: [0, 255, 0],
+        fade_secs: 0.0,
+        ..Title::default()
+    });
     project.look.renderer = renderer;
     project.look.path_tracer.max_samples = 64;
     project
@@ -200,6 +210,18 @@ fn image_sequences_hold_the_picture_depth_and_masks() {
     };
     let light = picture("exr/exr_00003.exr");
     let shown = decode(ffmpeg, &dir.path().join("png/png_00003.png"), "gbrp");
+    // Both have the title at the same place. The planes are green, blue and red.
+    let plane = (SIZE.0 * SIZE.1) as usize;
+    let mut letters = 0;
+    for pixel in 0..plane {
+        let [g, b, r] = [0, 1, 2].map(|channel| pixel + channel * plane);
+        if [shown[g], shown[b], shown[r]] == [255, 0, 0] {
+            letters += 1;
+            let green = (light[g] - 1.0).abs() < 0.01;
+            assert!(green && light[b] == 0.0 && light[r] == 0.0);
+        }
+    }
+    assert!((500..20_000).contains(&letters), "{letters} pixels of text");
     let pairs: Vec<(f64, f64)> = light
         .iter()
         .zip(&shown)

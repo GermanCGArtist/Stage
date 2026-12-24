@@ -6,6 +6,7 @@ mod autosave;
 mod benchmark;
 mod cli;
 mod editing;
+mod files;
 mod final_preview;
 mod layout;
 mod loading;
@@ -28,6 +29,7 @@ use layout::{PanelId, Workspace};
 use loading::{Loading, SceneInputs};
 use preferences::PreferenceStore;
 use queue::QueueView;
+use stage_types::presets::UserPresets;
 use toolbar::side_strip;
 
 use eframe::egui::{self, Margin, Stroke, Vec2};
@@ -66,6 +68,7 @@ struct StageApp {
 
     workspace: Workspace,
     preferences: PreferenceStore,
+    presets: UserPresets,
     /// Scripted runs read preferences but never change them.
     keep_preferences: bool,
     show_preferences: bool,
@@ -183,6 +186,7 @@ impl StageApp {
             workspace: Workspace::new(preferences.saved().layout),
             keep_preferences: cli.screenshot_path.is_none() && cli.benchmark.is_none(),
             preferences,
+            presets: Self::load_presets(),
             show_preferences: cli.open_preferences,
             left_tab: cli.left_tab.unwrap_or(LeftTab::Clips),
             inspector_tab: cli.inspector_tab.unwrap_or(InspectorTab::Camera),
@@ -867,6 +871,7 @@ impl StageApp {
                 (egui::Key::Num2, LeftTab::Cameras),
                 (egui::Key::Num3, LeftTab::Packs),
                 (egui::Key::Num4, LeftTab::Looks),
+                (egui::Key::Num5, LeftTab::Titles),
             ]
             .into_iter()
             .find_map(|(key, tab)| i.key_pressed(key).then_some(tab))
@@ -1187,6 +1192,7 @@ impl eframe::App for StageApp {
                         &mut self.left_tab,
                         &mut self.selected_clip_idx,
                         &mut self.selected_camera_idx,
+                        &self.presets,
                     );
                     let panel = ui.max_rect().expand(8.0);
                     self.workspace
@@ -1211,6 +1217,8 @@ impl eframe::App for StageApp {
                                 self.timeline.selection = Some(TimelineSelection::Camera(i));
                                 self.timeline.reveal_camera = Some(i);
                             }
+                            LeftRailAction::ChooseTitleFont(id) => self.choose_title_font(&id),
+                            LeftRailAction::Presets(action) => self.preset_action(action),
                             LeftRailAction::StatusNotice(msg) => self.status_notice = Some(msg),
                         }
                     }
@@ -1265,6 +1273,7 @@ impl eframe::App for StageApp {
                             InspectorAction::FrameWorld => self.frame_loaded_world(),
                             InspectorAction::OpenWorld => self.browse_world_folder(false),
                             InspectorAction::AttachWorld => self.browse_world_folder(true),
+                            InspectorAction::ChooseLut => self.choose_lut(),
                             InspectorAction::RemoveWorld => self.remove_saved_world(),
                             InspectorAction::ReadRecordings => {
                                 self.recordings.read(&self.project.clips);

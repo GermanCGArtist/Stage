@@ -759,6 +759,43 @@ impl WorldStore {
             .unwrap_or(0)
     }
 
+    /// Whether nothing for which `blocks` holds lies on the straight line between two places. The
+    /// block that the line starts in does not count.
+    pub fn is_free(&self, from: Vec3, to: Vec3, blocks: impl Fn(u32) -> bool) -> bool {
+        let way = to - from;
+        let mut cell = from.floor().as_ivec3();
+        let end = to.floor().as_ivec3();
+        let step = way.signum().as_ivec3();
+        // How much of the way it takes to the next border, and from one border to the next.
+        let each = way.abs().max(Vec3::splat(1e-6)).recip();
+        let ahead = (cell.as_vec3() + step.max(glam::IVec3::ZERO).as_vec3() - from).abs();
+        let mut next = ahead * each;
+        for axis in 0..3 {
+            if cell[axis] == end[axis] {
+                next[axis] = f32::INFINITY;
+            }
+        }
+        for _ in 0..(end - cell).abs().element_sum() {
+            let axis = if next.x <= next.y && next.x <= next.z {
+                0
+            } else if next.y <= next.z {
+                1
+            } else {
+                2
+            };
+            cell[axis] += step[axis];
+            next[axis] = if cell[axis] == end[axis] {
+                f32::INFINITY
+            } else {
+                next[axis] + each[axis]
+            };
+            if blocks(self.get_block(cell.x, cell.y, cell.z)) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Block light and sky light at a place, from 0 to 1. Blends the blocks around it,
     /// without the dark inside of solid ones. `None` where no chunk is loaded.
     pub fn light_at(&self, place: Vec3) -> Option<[f32; 2]> {

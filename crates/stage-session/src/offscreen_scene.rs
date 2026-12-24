@@ -13,11 +13,13 @@ use stage_render::{
 use stage_replay::{EntitySnapshot, VirtualTimelinePlayer};
 use stage_types::{
     CameraPose, CameraTrack, ClipSourceKind, EvaluatedCamera, ExportSettings, LensEffects,
-    LookPresetKind, LookSettings, RenderMode, SceneVisibility, SkyPreset, StageProject,
-    TonemapperKind, VisualStyle, output_time_to_replay_tick,
+    LookPresetKind, LookSettings, Lut, OverlayPicture, RenderMode, SceneVisibility, SkyPreset,
+    StageProject, TonemapperKind, VisualStyle, output_time_to_replay_tick,
 };
 use stage_world::{SavedWorld, WorldMeshManager};
 
+use crate::lut_cache::LutCache;
+use crate::overlay::{Canvas, OverlayPainter};
 use crate::replay_feed::ReplayFeed;
 use crate::session::{
     LIMB_SPEED, atlas_to_upload, convert_chunk_upload, convert_entities, demo_entities,
@@ -345,6 +347,7 @@ impl FrameAdjustments {
             players: project.players && self.visibility[0],
             mobs: project.mobs && self.visibility[1],
             other_entities: project.other_entities && self.visibility[2],
+            ..project
         }
     }
 }
@@ -393,6 +396,8 @@ pub struct OffscreenScene {
     replay: Option<ReplayScene>,
     skins: PlayerSkinBank,
     uploaded_skin_revision: u64,
+    overlay: OverlayPainter,
+    lut: LutCache,
 }
 
 impl OffscreenScene {
@@ -499,7 +504,31 @@ impl OffscreenScene {
             replay,
             skins,
             uploaded_skin_revision,
+            overlay: OverlayPainter::default(),
+            lut: LutCache::default(),
         })
+    }
+
+    /// Titles and names over a prepared frame that is `size` pixels large.
+    pub fn overlay(
+        &mut self,
+        project: &StageProject,
+        time: f64,
+        frame: &RenderFrameParams,
+        (width, height): (u32, u32),
+    ) -> Option<Arc<OverlayPicture>> {
+        let world = self.replay.as_ref().map(|replay| &replay.world);
+        let canvas = Canvas::whole(width, height);
+        self.overlay
+            .draw(project, time, frame, canvas, world, &self.skins)
+    }
+
+    /// The color table of the project.
+    pub fn lut(&mut self, project: &StageProject) -> Result<Option<Arc<Lut>>> {
+        self.lut
+            .get(project)
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("The color table cannot be used. {error}"))
     }
 
     /// Collects terrain that an export has seen by the time it reaches `time`.
@@ -652,6 +681,7 @@ impl OffscreenScene {
             samples: sampling.samples.max(shutter.len() as u32),
             shutter,
             passes: false,
+            lut: None,
         }))
     }
 }

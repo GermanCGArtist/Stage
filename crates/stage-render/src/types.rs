@@ -5,7 +5,9 @@ use glam::{Mat4, Vec3, Vec4};
 use std::sync::Arc;
 
 use stage_types::shape::TexturedShape;
-use stage_types::{CameraPose, EvaluatedCamera, LookSettings, StageProject, evaluate_camera_track};
+use stage_types::{
+    CameraPose, EvaluatedCamera, LookSettings, Lut, StageProject, evaluate_camera_track,
+};
 
 /// Normal face IDs encoded in `TerrainVertex::normal_ao_light` bits `0..3`.
 pub const NORMAL_POS_Y: u32 = 0;
@@ -540,6 +542,8 @@ pub struct RenderFrameParams {
     pub shutter: Vec<ShutterMoment>,
     /// Also draws what [`crate::StageRenderer::frame_passes`] returns.
     pub passes: bool,
+    /// Color table of the viewport and of SDR pictures.
+    pub lut: Option<Arc<Lut>>,
 }
 
 /// What the camera sees at one moment while the shutter is open.
@@ -574,6 +578,7 @@ impl Default for RenderFrameParams {
             samples: 1,
             shutter: Vec::new(),
             passes: false,
+            lut: None,
         }
     }
 }

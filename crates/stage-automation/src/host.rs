@@ -479,6 +479,7 @@ fn project_info(host: &mut dyn Host) -> Value {
         "cameras": cameras,
         "cuts": project.camera_cuts,
         "sky_cues": project.look_keyframes,
+        "titles": project.titles,
         "clips": {
             "total": project.clips.len(),
             "enabled": project.clips.iter().filter(|clip| clip.enabled).count(),

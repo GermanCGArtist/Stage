@@ -143,6 +143,11 @@ impl PlayerSkinBank {
         id
     }
 
+    /// The game files that pictures come from.
+    pub fn packs(&self) -> Option<&Arc<AssetPackStack>> {
+        self.packs.as_ref()
+    }
+
     /// Model of an item by its name without `minecraft:`. Its pictures join the bank.
     pub fn item_shape(&mut self, name: &str) -> Option<Arc<TexturedShape>> {
         self.read_shape(name, crate::items::item_shape)

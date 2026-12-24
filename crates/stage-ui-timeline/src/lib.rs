@@ -73,6 +73,8 @@ pub struct TimelineUiState {
     dragging_remap_idx: Option<usize>,
     dragging_keyframe: Option<(usize, String)>,
     dragging_cut: Option<usize>,
+    /// A title and how far behind its start it was grabbed, in seconds.
+    dragging_title: Option<(usize, f64)>,
     pub selection: Option<TimelineSelection>,
     grab: Option<Grab>,
     pub reveal_camera: Option<usize>,
@@ -88,6 +90,7 @@ impl Default for TimelineUiState {
             dragging_remap_idx: None,
             dragging_keyframe: None,
             dragging_cut: None,
+            dragging_title: None,
             selection: None,
             grab: None,
             reveal_camera: None,
@@ -1002,7 +1005,11 @@ fn show_tracks(
         state,
         (header_w, lane_w),
         // Leaves room for the sky row, and lets the whole stack scroll when even that is short.
-        visible_height - (ui.cursor().top() - top) - 25.0 - 34.0,
+        visible_height
+            - (ui.cursor().top() - top)
+            - 25.0
+            - 34.0
+            - if project.titles.is_empty() { 0.0 } else { 26.0 },
         time_to_x,
         x_to_time,
         selected_camera_idx,
@@ -1117,12 +1124,27 @@ fn show_tracks(
         }
     }
 
+    let bottom = if project.titles.is_empty() {
+        t4_lane.bottom()
+    } else {
+        draw_titles(
+            ui,
+            palette,
+            project,
+            state,
+            (header_w, lane_w),
+            time_to_x,
+            x_to_time,
+            actions,
+        )
+    };
+
     // Global playhead across the visible lanes.
     if (start_secs..=end_secs).contains(&project.timeline.playhead_secs) {
         let p = ui.painter();
         let px = time_to_x(ruler_lane, project.timeline.playhead_secs);
         let top_y = ruler_lane.top();
-        let bot_y = t4_lane.bottom();
+        let bot_y = bottom;
 
         // Sharp triangular/rectangular playhead cap
         let head_poly = vec![
@@ -1162,10 +1184,7 @@ fn show_tracks(
         let x = time_to_x(ruler_lane, time);
         if ruler_lane.x_range().contains(x) {
             ui.painter().line_segment(
-                [
-                    Pos2::new(x, ruler_lane.top()),
-                    Pos2::new(x, t4_lane.bottom()),
-                ],
+                [Pos2::new(x, ruler_lane.top()), Pos2::new(x, bottom)],
                 Stroke::new(1.5_f32, palette.warn),
             );
         }
@@ -1192,6 +1211,88 @@ fn show_tracks(
             state.grab = None;
         }
     }
+}
+
+/// Blocks that a drag moves in time. Returns where the row ends.
+#[allow(clippy::too_many_arguments)]
+fn draw_titles(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    project: &mut StageProject,
+    state: &mut TimelineUiState,
+    (header_w, lane_w): (f32, f32),
+    time_to_x: impl Fn(Rect, f64) -> f32,
+    x_to_time: impl Fn(Rect, f32) -> f64,
+    actions: &mut Vec<TimelineAction>,
+) -> f32 {
+    let size = Vec2::new(header_w + 4.0 + lane_w, 22.0);
+    let (full, _) = ui.allocate_exact_size(size, Sense::hover());
+    let header = Rect::from_min_size(full.min, Vec2::new(header_w, size.y));
+    let lane = Rect::from_min_max(Pos2::new(full.right() - lane_w, full.top()), full.max);
+    paint_track_header_box(ui, palette, header, "Titles", palette.player);
+    let response = ui.interact(lane, ui.id().with("stage_titles"), Sense::click_and_drag());
+    let grabbed = response.drag_started_by(egui::PointerButton::Primary);
+    if state.grab.is_none()
+        && (response.clicked() || grabbed)
+        && let Some(pos) = ui
+            .input(|input| input.pointer.press_origin())
+            .or_else(|| response.interact_pointer_pos())
+    {
+        let time = x_to_time(lane, pos.x);
+        // The last one is drawn on top.
+        let hit = project
+            .titles
+            .iter()
+            .rposition(|title| (title.start_secs..title.end_secs).contains(&time));
+        if let Some(index) = hit {
+            let start = project.titles[index].start_secs;
+            state.dragging_title = grabbed.then_some((index, time - start));
+            if !grabbed {
+                project.timeline.playhead_secs = project.timeline.snap_time(time);
+                actions.push(TimelineAction::Scrub);
+            }
+        }
+    }
+    if response.dragged()
+        && let Some((index, behind)) = state.dragging_title
+        && let Some(pos) = response.interact_pointer_pos()
+        && let Some(title) = project.titles.get(index)
+    {
+        let length = title.end_secs - title.start_secs;
+        let latest = (project.timeline.target_duration_secs - length).max(0.0);
+        let start = project.timeline.snap_time(x_to_time(lane, pos.x) - behind);
+        let title = &mut project.titles[index];
+        title.start_secs = start.min(latest);
+        title.end_secs = title.start_secs + length;
+    }
+    if response.drag_stopped() {
+        state.dragging_title = None;
+    }
+
+    let p = ui.painter_at(lane);
+    p.rect_filled(lane, CornerRadius::ZERO, palette.bg);
+    let outline = Stroke::new(1.0_f32, palette.border);
+    p.rect_stroke(lane, CornerRadius::ZERO, outline, StrokeKind::Inside);
+    for title in &project.titles {
+        let block = Rect::from_min_max(
+            Pos2::new(time_to_x(lane, title.start_secs), lane.top() + 3.0),
+            Pos2::new(time_to_x(lane, title.end_secs), lane.bottom() - 3.0),
+        );
+        if !block.intersects(lane) {
+            continue;
+        }
+        // Hides the text of titles below it.
+        p.rect_filled(block, CornerRadius::ZERO, palette.bg);
+        p.rect_filled(block, CornerRadius::ZERO, with_alpha(palette.player, 46));
+        let edge = Stroke::new(1.0_f32, palette.player);
+        p.rect_stroke(block, CornerRadius::ZERO, edge, StrokeKind::Inside);
+        let text = title.text.lines().next().unwrap_or_default().to_owned();
+        let text = p.layout_no_wrap(text, FontId::monospace(9.5), palette.ink);
+        let inside = block.shrink2(Vec2::new(4.0, 0.0)).intersect(lane);
+        let place = Pos2::new(inside.left(), block.center().y - text.size().y * 0.5);
+        p.with_clip_rect(inside).galley(place, text, palette.ink);
+    }
+    lane.bottom()
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -99,6 +99,7 @@ fn same(a: &StageProject, b: &StageProject) -> bool {
         camera_tracks,
         camera_cuts,
         look_keyframes,
+        titles,
         look,
         preview,
         visibility,
@@ -117,6 +118,7 @@ fn same(a: &StageProject, b: &StageProject) -> bool {
         && *camera_tracks == b.camera_tracks
         && *camera_cuts == b.camera_cuts
         && *look_keyframes == b.look_keyframes
+        && *titles == b.titles
         && *look == b.look
         && *preview == b.preview
         && *visibility == b.visibility
@@ -157,6 +159,7 @@ fn describe(paths: &BTreeSet<String>) -> &'static str {
         "clips" | "saved_world" => "clip change",
         "timeline" => "timeline change",
         "look_keyframes" => "sky change",
+        "titles" => "title change",
         "look" => "look change",
         "world" => "world change",
         "preview" => "preview change",
