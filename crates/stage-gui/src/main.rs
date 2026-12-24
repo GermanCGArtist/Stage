@@ -1347,7 +1347,12 @@ impl eframe::App for StageApp {
                             );
                             theme::term_badge_bordered(
                                 ui,
-                                concat!("v", env!("CARGO_PKG_VERSION")),
+                                concat!(
+                                    "v",
+                                    env!("CARGO_PKG_VERSION"),
+                                    " ",
+                                    env!("STAGE_REVISION")
+                                ),
                                 palette.ink_muted,
                                 palette.bg,
                                 palette.border,
@@ -1979,7 +1984,19 @@ fn main() -> eframe::Result<()> {
         .nth(1)
         .is_some_and(|arg| arg == "--version")
     {
-        println!("Stage {}", env!("CARGO_PKG_VERSION"));
+        // Release packaging checks the short form verbatim.
+        if std::env::args_os()
+            .nth(2)
+            .is_some_and(|arg| arg == "--verbose")
+        {
+            println!(
+                "Stage {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("STAGE_REVISION")
+            );
+        } else {
+            println!("Stage {}", env!("CARGO_PKG_VERSION"));
+        }
         return Ok(());
     }
 

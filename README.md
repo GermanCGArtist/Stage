@@ -50,6 +50,16 @@ cargo test --locked --release -p stage-session --lib saved_world_throughput -- -
 
 The benchmark runs CPU, hybrid, hybrid, CPU with a simulated 16 ms consumer. Compare the loaded chunk and geometry counts along with the elapsed times. Timings include region reads, decoding, scheduling, and meshing. They exclude asset loading, viewport uploads, acceleration structure builds, and drawing.
 
+For an end-to-end OptiX measurement, use the native viewport benchmark on Windows.
+
+```powershell
+cargo run --locked --release -p stage-gui --features optix-cuda -- --world "$env:STAGE_BENCH_WORLD" --benchmark-viewport target/viewport.json
+```
+
+Stage opens a real window at radius 64 with the default 32-chunk full-detail ring. Timing starts when the save opens, after graphics initialization. The report records the first path-traced preview, when streaming drains, and when the viewport displays the final scene revision. The window closes after a framebuffer readback. Only timings and counters are saved. Compare runs with `success=true`, matching chunk counts and matching viewport sizes. The final frame is the first sample of the loaded scene, before progressive refinement. Worker and UI timings overlap.
+
+The viewport keeps terrain geometry on the active rendering backend. Switching between path tracing and raster or hybrid ray tracing rebuilds meshes from resident columns in the background. The version badge and `stage --version --verbose` include a Git revision when built from a checkout.
+
 ## Export quality
 
 **Export Video** has two quality settings besides the codec and bitrate:
