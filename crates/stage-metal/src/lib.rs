@@ -32,6 +32,8 @@ mod backend {
     pub struct MetalPathTracer {
         ptr: *mut ffi::StageMetalPtContext,
         backend_name: String,
+        /// Upload buffers for the opaque, cutout and translucent layers.
+        faces: [stage_render::pt_faces::PtFaceMesh; 3],
     }
 
     unsafe impl Send for MetalPathTracer {}
@@ -63,7 +65,11 @@ mod backend {
             } else {
                 format!("Metal Path Tracer ({device_name})")
             };
-            Ok(Self { ptr, backend_name })
+            Ok(Self {
+                ptr,
+                backend_name,
+                faces: Default::default(),
+            })
         }
 
         pub fn has_metalfx_denoiser(&self) -> bool {
@@ -126,24 +132,18 @@ mod backend {
         }
 
         fn upsert_chunk(&mut self, upload: &stage_render::ChunkMeshUpload) -> Result<()> {
+            let layers = [&upload.opaque, &upload.cutout, &upload.translucent];
+            for (faces, mesh) in self.faces.iter_mut().zip(layers) {
+                faces.fill(mesh)?;
+            }
+            let views = self.faces.each_ref().map(|m| m.view());
             let mut err = [0u8; 512];
             let rc = unsafe {
                 ffi::metal_pt_upsert_chunk(
                     self.ptr,
                     upload.cx,
                     upload.cz,
-                    upload.opaque.vertices.as_ptr().cast(),
-                    upload.opaque.vertices.len() as u32,
-                    upload.opaque.indices.as_ptr(),
-                    upload.opaque.indices.len() as u32,
-                    upload.cutout.vertices.as_ptr().cast(),
-                    upload.cutout.vertices.len() as u32,
-                    upload.cutout.indices.as_ptr(),
-                    upload.cutout.indices.len() as u32,
-                    upload.translucent.vertices.as_ptr().cast(),
-                    upload.translucent.vertices.len() as u32,
-                    upload.translucent.indices.as_ptr(),
-                    upload.translucent.indices.len() as u32,
+                    views.as_ptr(),
                     err.as_mut_ptr(),
                     err.len(),
                 )

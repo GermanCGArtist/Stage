@@ -2,6 +2,7 @@
 // Sampling, materials, sky and the bounce loop are in stage-render/native/pt/pt_core.h.
 #include <optix.h>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <math.h>
 #include "path_tracer.h"
 
@@ -68,6 +69,7 @@ __device__ __forceinline__ float3 reflect3(float3 i, float3 n) {
 #define PT_FETCH_SPECULAR(px) pt_fetch_texel(p.atlas_specular_tex, px)
 #define PT_FLOAT_AS_INT(x) __float_as_int(x)
 #define PT_INT_AS_FLOAT(x) __int_as_float(x)
+#define PT_HALF(x) __half2float(__ushort_as_half(x))
 #define f2 make_float2
 #define f4 make_float4
 
@@ -147,11 +149,13 @@ extern "C" __global__ void __raygen__pathtrace() {
 
 extern "C" __global__ void __closesthit__terrain() {
     const PtHitGroupData* data = reinterpret_cast<const PtHitGroupData*>(optixGetSbtDataPointer());
-    const uint32_t* tri = data->indices + optixGetPrimitiveIndex() * 3u;
+    const uint32_t prim = optixGetPrimitiveIndex();
+    const PtFace& face = data->faces[prim >> 1];
     RadiancePayload* pay = reinterpret_cast<RadiancePayload*>(
         unpack_ptr(optixGetPayload_0(), optixGetPayload_1()));
     pt_shade_terrain(
-        pt_params, data->vertices[tri[0]], data->vertices[tri[1]], data->vertices[tri[2]],
+        pt_params,
+        pt_face_vertex(face, prim, 0u), pt_face_vertex(face, prim, 1u), pt_face_vertex(face, prim, 2u),
         optixGetTriangleBarycentrics(), optixGetRayTmax(), *pay);
 }
 
@@ -167,8 +171,12 @@ extern "C" __global__ void __closesthit__entity() {
 
 extern "C" __global__ void __anyhit__cutout() {
     const PtHitGroupData* data = reinterpret_cast<const PtHitGroupData*>(optixGetSbtDataPointer());
-    const uint32_t* tri = data->indices + optixGetPrimitiveIndex() * 3u;
-    if (pt_terrain_hole(pt_params, data->vertices[tri[0]], data->vertices[tri[1]], data->vertices[tri[2]], optixGetTriangleBarycentrics())) {
+    const uint32_t prim = optixGetPrimitiveIndex();
+    const PtFace& face = data->faces[prim >> 1];
+    if (pt_terrain_hole(
+            pt_params,
+            pt_face_vertex(face, prim, 0u), pt_face_vertex(face, prim, 1u), pt_face_vertex(face, prim, 2u),
+            optixGetTriangleBarycentrics())) {
         optixIgnoreIntersection();
     }
 }
@@ -183,8 +191,9 @@ extern "C" __global__ void __anyhit__entity_cutout() {
 
 extern "C" __global__ void __anyhit__shadow_translucent() {
     const PtHitGroupData* data = reinterpret_cast<const PtHitGroupData*>(optixGetSbtDataPointer());
-    const uint32_t* tri = data->indices + optixGetPrimitiveIndex() * 3u;
-    const float3 tint = pt_translucent_tint(data->vertices[tri[0]]);
+    const uint32_t prim = optixGetPrimitiveIndex();
+    const PtFace& face = data->faces[prim >> 1];
+    const float3 tint = pt_translucent_tint(pt_face_vertex(face, prim, 0u));
     optixSetPayload_0(__float_as_uint(__uint_as_float(optixGetPayload_0()) * tint.x));
     optixSetPayload_1(__float_as_uint(__uint_as_float(optixGetPayload_1()) * tint.y));
     optixSetPayload_2(__float_as_uint(__uint_as_float(optixGetPayload_2()) * tint.z));

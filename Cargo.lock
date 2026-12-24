@@ -3561,6 +3561,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "glam",
+ "half",
  "hashbrown 0.15.5",
  "image",
  "parking_lot",

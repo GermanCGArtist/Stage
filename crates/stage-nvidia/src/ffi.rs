@@ -214,23 +214,11 @@ unsafe extern "C" {
 
     pub fn nv_pt_clear_entities(ctx: *mut StageNvPtContext);
 
-    #[allow(clippy::too_many_arguments)]
     pub fn nv_pt_upsert_chunk(
         ctx: *mut StageNvPtContext,
         cx: i32,
         cz: i32,
-        opaque_verts: *const c_void,
-        opaque_vcount: u32,
-        opaque_inds: *const u32,
-        opaque_icount: u32,
-        cutout_verts: *const c_void,
-        cutout_vcount: u32,
-        cutout_inds: *const u32,
-        cutout_icount: u32,
-        trans_verts: *const c_void,
-        trans_vcount: u32,
-        trans_inds: *const u32,
-        trans_icount: u32,
+        layers: *const stage_render::pt_faces::PtFaceMeshView,
         err_buf: *mut u8,
         err_cap: usize,
     ) -> i32;

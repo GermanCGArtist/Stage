@@ -23,8 +23,8 @@ PT_STRUCT_ASSERT(sizeof(PtEmissiveTri) == 80, "PtEmissiveTri must be 80 bytes");
 
 // Per-instance geometry table entry indexed by Metal's instance_id inside inline ray queries.
 struct PtInstanceData {
-    uint64_t vertices_addr; // const device PtTerrainVertex* or const device PtEntityVertex*
-    uint64_t indices_addr;  // const device uint32_t*
+    uint64_t geometry_addr; // const device PtFace* or const device PtEntityVertex*
+    uint64_t indices_addr;  // const device uint32_t*, entities only
     uint32_t layer;         // 0=opaque, 1=cutout, 2=translucent, 3=entity
     uint32_t pad;
 };

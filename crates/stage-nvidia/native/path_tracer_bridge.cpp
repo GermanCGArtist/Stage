@@ -107,24 +107,18 @@ struct ChunkLayerGas {
         dst = 0;
     }
 
-    CUdeviceptr d_verts = 0;
-    CUdeviceptr d_inds = 0;
+    CUdeviceptr d_faces = 0;
     CUdeviceptr d_gas = 0;
     OptixTraversableHandle handle = 0;
-    uint32_t vertex_count = 0;
-    uint32_t index_count = 0;
 
     void free_all() {
         if (batch_slot) {
             *batch_slot = nullptr;
             batch_slot = nullptr;
         }
-        release(d_verts);
-        d_inds = 0; // Interior pointer in d_verts.
+        release(d_faces);
         release(d_gas);
         handle = 0;
-        vertex_count = 0;
-        index_count = 0;
     }
 };
 
@@ -177,6 +171,9 @@ struct StageNvPtContext {
     // the compacted-size word across all layers and chunk replacements.
     CUdeviceptr d_chunk_tmp = 0;
     size_t chunk_tmp_cap = 0;
+    // BVH build inputs: corner positions, then indices.
+    CUdeviceptr d_chunk_in = 0;
+    size_t chunk_in_cap = 0;
     CUdeviceptr d_chunk_size = 0;
     struct BuildSlot {
         unsigned char* host = nullptr;
@@ -359,27 +356,29 @@ static int32_t finish_builds(StageNvPtContext* ctx, char* err_buf, size_t err_ca
 
 static int32_t build_layer_gas(
     StageNvPtContext* ctx,
-    const void* verts,
-    uint32_t vcount,
-    const uint32_t* inds,
-    uint32_t icount,
-    uint32_t layer,
+    const PtFaceMeshView& mesh,
     ChunkLayerGas& out,
     char* err_buf,
     size_t err_cap)
 {
     out.free_all();
-    if (vcount == 0 || icount < 3) return 0;
+    if (mesh.face_count == 0) return 0;
 
-    const size_t vbytes = (size_t)vcount * sizeof(PtTerrainVertex);
-    const size_t ibytes = (size_t)icount * sizeof(uint32_t);
+    const size_t fbytes = (size_t)mesh.face_count * sizeof(PtFace);
+    const size_t pbytes = (size_t)mesh.face_count * 4 * sizeof(mesh.positions[0]);
+    const size_t ibytes = (size_t)mesh.face_count * 6 * sizeof(uint32_t);
     out.allocation_stream = ctx->use_pool ? ctx->stream : nullptr;
-    CHECK_CUDA(out.allocate(out.d_verts, vbytes + ibytes));
-    out.d_inds = out.d_verts + vbytes;
+    CHECK_CUDA(out.allocate(out.d_faces, fbytes));
+    // The BVH stores its own triangles, so its inputs share one scratch buffer.
+    // Copies and builds run in order on the stream and never overlap.
+    if (ensure_cap(ctx->d_chunk_in, ctx->chunk_in_cap, pbytes + ibytes, err_buf, err_cap) != 0)
+        return -1;
+    const CUdeviceptr d_positions = ctx->d_chunk_in;
+    const CUdeviceptr d_indices = ctx->d_chunk_in + pbytes;
     if (ctx->build_count == GAS_BATCH && finish_builds(ctx, err_buf, err_cap) != 0)
         return -1;
     auto& slot = ctx->builds[ctx->build_count];
-    const size_t bytes = vbytes + ibytes;
+    const size_t bytes = fbytes + pbytes + ibytes;
     // The Rust upload can be dropped on return. Keep at most 64 MiB of
     // pinned inputs across the ring; exceptional layers use a fenced copy.
     if (bytes <= 4 * 1024 * 1024 && bytes > slot.capacity) {
@@ -390,25 +389,29 @@ static int32_t build_layer_gas(
         if (cudaMallocHost((void**)&slot.host, capacity) == cudaSuccess)
             slot.capacity = capacity;
     }
-    if (bytes <= slot.capacity) {
-        std::memcpy(slot.host, verts, vbytes);
-        std::memcpy(slot.host + vbytes, inds, ibytes);
-        CHECK_CUDA(cudaMemcpyAsync((void*)out.d_verts, slot.host, bytes, cudaMemcpyHostToDevice, ctx->stream));
-    } else {
-        CHECK_CUDA(cudaMemcpyAsync((void*)out.d_verts, verts, vbytes, cudaMemcpyHostToDevice, ctx->stream));
-        CHECK_CUDA(cudaMemcpyAsync((void*)out.d_inds, inds, ibytes, cudaMemcpyHostToDevice, ctx->stream));
-        CHECK_CUDA(cudaStreamSynchronize(ctx->stream));
+    const void* faces = mesh.faces;
+    const void* positions = mesh.positions;
+    const void* indices = mesh.indices;
+    const bool pinned = bytes <= slot.capacity;
+    if (pinned) {
+        faces = std::memcpy(slot.host, mesh.faces, fbytes);
+        positions = std::memcpy(slot.host + fbytes, mesh.positions, pbytes);
+        indices = std::memcpy(slot.host + fbytes + pbytes, mesh.indices, ibytes);
     }
+    CHECK_CUDA(cudaMemcpyAsync((void*)out.d_faces, faces, fbytes, cudaMemcpyHostToDevice, ctx->stream));
+    CHECK_CUDA(cudaMemcpyAsync((void*)d_positions, positions, pbytes, cudaMemcpyHostToDevice, ctx->stream));
+    CHECK_CUDA(cudaMemcpyAsync((void*)d_indices, indices, ibytes, cudaMemcpyHostToDevice, ctx->stream));
+    if (!pinned) CHECK_CUDA(cudaStreamSynchronize(ctx->stream));
 
     uint32_t flags[1] = { OPTIX_GEOMETRY_FLAG_NONE };
     OptixBuildInput input{};
     input.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
-    input.triangleArray.vertexBuffers = &out.d_verts;
-    input.triangleArray.numVertices = vcount;
+    input.triangleArray.vertexBuffers = &d_positions;
+    input.triangleArray.numVertices = mesh.face_count * 4;
     input.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
-    input.triangleArray.vertexStrideInBytes = sizeof(PtTerrainVertex);
-    input.triangleArray.indexBuffer = out.d_inds;
-    input.triangleArray.numIndexTriplets = icount / 3;
+    input.triangleArray.vertexStrideInBytes = sizeof(mesh.positions[0]);
+    input.triangleArray.indexBuffer = d_indices;
+    input.triangleArray.numIndexTriplets = mesh.face_count * 2;
     input.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
     input.triangleArray.indexStrideInBytes = 3 * sizeof(uint32_t);
     input.triangleArray.flags = flags;
@@ -437,8 +440,6 @@ static int32_t build_layer_gas(
     slot.layer = &out;
     out.batch_slot = &slot.layer;
     ++ctx->build_count;
-    out.vertex_count = vcount;
-    out.index_count = icount;
     return 0;
 }
 
@@ -836,6 +837,7 @@ extern "C" void nv_pt_destroy(StageNvPtContext* ctx) {
     if (ctx->d_ias) { cudaFree((void*)ctx->d_ias); ctx->d_ias = 0; ctx->ias_cap = 0; }
     if (ctx->d_ias_inst) { cudaFree((void*)ctx->d_ias_inst); ctx->d_ias_inst = 0; ctx->ias_inst_cap = 0; }
     if (ctx->d_chunk_tmp) cudaFree((void*)ctx->d_chunk_tmp);
+    if (ctx->d_chunk_in) cudaFree((void*)ctx->d_chunk_in);
     if (ctx->d_chunk_size) cudaFree((void*)ctx->d_chunk_size);
     for (auto& slot : ctx->builds) if (slot.host) cudaFreeHost(slot.host);
     if (ctx->d_ias_tmp) { cudaFree((void*)ctx->d_ias_tmp); ctx->d_ias_tmp = 0; ctx->ias_tmp_cap = 0; }
@@ -1013,9 +1015,7 @@ extern "C" int32_t nv_pt_upsert_chunk(
     StageNvPtContext* ctx,
     int32_t cx,
     int32_t cz,
-    const void* opaque_verts, uint32_t opaque_vcount, const uint32_t* opaque_inds, uint32_t opaque_icount,
-    const void* cutout_verts, uint32_t cutout_vcount, const uint32_t* cutout_inds, uint32_t cutout_icount,
-    const void* trans_verts,  uint32_t trans_vcount,  const uint32_t* trans_inds,  uint32_t trans_icount,
+    const PtFaceMeshView* layers, // opaque, cutout, translucent
     char* err_buf,
     size_t err_cap)
 {
@@ -1025,27 +1025,26 @@ extern "C" int32_t nv_pt_upsert_chunk(
 
     // A failed replacement must never leave the cached IAS referring to
     // freed geometry, or retain partially allocated vertex/index buffers.
-    if (build_layer_gas(ctx, opaque_verts, opaque_vcount, opaque_inds, opaque_icount, 0, entry.layers[0], err_buf, err_cap) != 0 ||
-        build_layer_gas(ctx, cutout_verts, cutout_vcount, cutout_inds, cutout_icount, 1, entry.layers[1], err_buf, err_cap) != 0 ||
-        build_layer_gas(ctx, trans_verts, trans_vcount, trans_inds, trans_icount, 2, entry.layers[2], err_buf, err_cap) != 0) {
+    if (build_layer_gas(ctx, layers[0], entry.layers[0], err_buf, err_cap) != 0 ||
+        build_layer_gas(ctx, layers[1], entry.layers[1], err_buf, err_cap) != 0 ||
+        build_layer_gas(ctx, layers[2], entry.layers[2], err_buf, err_cap) != 0) {
         cudaStreamSynchronize(ctx->stream); // Retire any outstanding host copies on error.
         nv_pt_remove_chunk(ctx, cx, cz);
         return -1;
     }
 
     // Extract emissive triangles from BOTH opaque and cutout layers (torches, lanterns, campfires, candles, glow lichen).
-    auto extract_layer_emissives = [&](const void* verts, const uint32_t* inds, uint32_t icount) {
-        if (!verts || !inds || icount < 3) return;
-        const auto* v = reinterpret_cast<const PtTerrainVertex*>(verts);
-        for (uint32_t i = 0; i + 2 < icount; i += 3) {
-            const PtTerrainVertex& a = v[inds[i]];
-            const PtTerrainVertex& b = v[inds[i + 1]];
-            const PtTerrainVertex& c = v[inds[i + 2]];
-            uint32_t em_u = (a.tint_emissive >> 24) & 255u;
+    auto extract_layer_emissives = [&](const PtFaceMeshView& mesh) {
+        for (uint32_t i = 0; i < mesh.face_count * 6; i += 3) {
+            const uint32_t tint = mesh.faces[i / 6].tint_emissive;
+            uint32_t em_u = tint >> 24;
             if (em_u < 16u) continue;
+            const float* a = mesh.positions[mesh.indices[i]];
+            const float* b = mesh.positions[mesh.indices[i + 1]];
+            const float* c = mesh.positions[mesh.indices[i + 2]];
             float em = float(em_u) / 255.0f;
-            float ax = b.pos[0] - a.pos[0], ay = b.pos[1] - a.pos[1], az = b.pos[2] - a.pos[2];
-            float bx = c.pos[0] - a.pos[0], by = c.pos[1] - a.pos[1], bz = c.pos[2] - a.pos[2];
+            float ax = b[0] - a[0], ay = b[1] - a[1], az = b[2] - a[2];
+            float bx = c[0] - a[0], by = c[1] - a[1], bz = c[2] - a[2];
             float nx = ay * bz - az * by;
             float ny = az * bx - ax * bz;
             float nz = ax * by - ay * bx;
@@ -1053,12 +1052,12 @@ extern "C" int32_t nv_pt_upsert_chunk(
             if (area2 < 1e-6f) continue;
 
             PtEmissiveTri tri{};
-            std::memcpy(tri.v0, a.pos, 12);
-            std::memcpy(tri.v1, b.pos, 12);
-            std::memcpy(tri.v2, c.pos, 12);
-            float r = srgb_to_lin(float(a.tint_emissive & 255u) / 255.0f);
-            float g = srgb_to_lin(float((a.tint_emissive >> 8) & 255u) / 255.0f);
-            float bl = srgb_to_lin(float((a.tint_emissive >> 16) & 255u) / 255.0f);
+            std::memcpy(tri.v0, a, 12);
+            std::memcpy(tri.v1, b, 12);
+            std::memcpy(tri.v2, c, 12);
+            float r = srgb_to_lin(float(tint & 255u) / 255.0f);
+            float g = srgb_to_lin(float((tint >> 8) & 255u) / 255.0f);
+            float bl = srgb_to_lin(float((tint >> 16) & 255u) / 255.0f);
             tri.emission[0] = r * em * 8.0f;
             tri.emission[1] = g * em * 8.0f;
             tri.emission[2] = bl * em * 8.0f;
@@ -1071,8 +1070,8 @@ extern "C" int32_t nv_pt_upsert_chunk(
             entry.emissives.push_back(tri);
         }
     };
-    extract_layer_emissives(opaque_verts, opaque_inds, opaque_icount);
-    extract_layer_emissives(cutout_verts, cutout_inds, cutout_icount);
+    extract_layer_emissives(layers[0]);
+    extract_layer_emissives(layers[1]);
 
     ctx->chunks_dirty = true;
     ctx->ias_dirty = true;
@@ -1158,8 +1157,8 @@ extern "C" int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t 
                 optixSbtRecordPackHeader(pg_rad, &r_rad);
                 optixSbtRecordPackHeader(pg_sh, &r_sh);
                 PtHitGroupData data{};
-                data.vertices = reinterpret_cast<const PtTerrainVertex*>(g.d_verts);
-                data.indices = reinterpret_cast<const uint32_t*>(g.d_inds);
+                data.faces = reinterpret_cast<const PtFace*>(g.d_faces);
+                data.indices = nullptr;
                 data.entity_verts = nullptr;
                 data.layer = layer;
                 r_rad.data = data;
@@ -1230,7 +1229,7 @@ extern "C" int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t 
             optixSbtRecordPackHeader(ctx->pg_hg_entity_rad, &ent_recs[0]);
             optixSbtRecordPackHeader(ctx->pg_hg_entity_sh, &ent_recs[1]);
             PtHitGroupData data{};
-            data.vertices = nullptr;
+            data.faces = nullptr;
             data.indices = reinterpret_cast<const uint32_t*>(ctx->d_ent_inds);
             data.entity_verts = reinterpret_cast<const PtEntityVertex*>(ctx->d_ent_verts);
             data.layer = 3;

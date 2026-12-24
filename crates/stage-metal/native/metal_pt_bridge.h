@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct PtFaceMeshView; // pt/pt_types.h
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -125,9 +127,7 @@ int32_t metal_pt_upsert_chunk(
     StageMetalPtContext* ctx,
     int32_t cx,
     int32_t cz,
-    const void* opaque_verts, uint32_t opaque_vcount, const uint32_t* opaque_inds, uint32_t opaque_icount,
-    const void* cutout_verts, uint32_t cutout_vcount, const uint32_t* cutout_inds, uint32_t cutout_icount,
-    const void* trans_verts,  uint32_t trans_vcount,  const uint32_t* trans_inds,  uint32_t trans_icount,
+    const PtFaceMeshView* layers, // opaque, cutout, translucent
     char* err_buf,
     size_t err_cap);
 

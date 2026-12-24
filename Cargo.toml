@@ -44,6 +44,7 @@ bytemuck = { version = "1.21", features = ["derive", "extern_crate_alloc"] }
 zip = "2.2"
 flate2 = "1.0"
 rayon = "1.10"
+half = "2.7"
 hashbrown = "0.15"
 parking_lot = "0.12"
 rfd = "0.15"

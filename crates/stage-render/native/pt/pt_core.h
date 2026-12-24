@@ -627,6 +627,30 @@ PT_FN void trace_radiance_ray(
 PT_FN float3 trace_shadow_transmittance(PT_SCENE_PARAMS, float3 origin, float3 dir, float tmax);
 
 // ---------------------------------------------------------------------------
+// Terrain faces
+// ---------------------------------------------------------------------------
+// Corner of triangle `prim`, where triangles 2i and 2i + 1 belong to face i.
+PT_FN PtTerrainVertex pt_face_vertex(PT_LOCAL_REF(PtFace) face, uint32_t prim, uint32_t vertex) {
+    // Corners 0, 1, 2 for the first triangle and 0, 2, 3 for the second.
+    const uint32_t corner = (vertex == 0u) ? 0u : vertex + (prim & 1u);
+    const float a = (corner == 1u || corner == 2u) ? 1.0f : 0.0f;
+    const float b = (corner >= 2u) ? 1.0f : 0.0f;
+    PtTerrainVertex v;
+    for (int i = 0; i < 3; ++i) {
+        v.pos[i] = face.origin[i] + (PT_HALF(face.edge_a[i]) * a + PT_HALF(face.edge_b[i]) * b);
+    }
+    for (int i = 0; i < 2; ++i) {
+        v.uv_tile[i] = PT_HALF(face.uv[i]) + (PT_HALF(face.uv_a[i]) * a + PT_HALF(face.uv_b[i]) * b);
+    }
+    v.uv_tile[2] = float(face.material & 0xffffu);
+    v.normal_ao_light = (face.material & 0xff000000u)
+        | ((face.material >> 16) & 15u)
+        | (((face.material >> 20) & 15u) << 16);
+    v.tint_emissive = face.tint_emissive;
+    return v;
+}
+
+// ---------------------------------------------------------------------------
 // Hit shading
 // ---------------------------------------------------------------------------
 PT_FN void pt_shade_terrain(

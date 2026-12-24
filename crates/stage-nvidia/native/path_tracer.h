@@ -15,8 +15,8 @@ struct PtEmissiveTri {
 };
 
 struct PtHitGroupData {
-    const PtTerrainVertex* vertices;
-    const uint32_t* indices;
+    const PtFace* faces;     // terrain layers
+    const uint32_t* indices; // entities
     const PtEntityVertex* entity_verts;
     uint32_t layer; // 0 = opaque, 1 = cutout, 2 = translucent, 3 = entity
     uint32_t pad;

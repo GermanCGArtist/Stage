@@ -10,7 +10,7 @@ using namespace metal;
 #include <stdint.h>
 #endif
 
-// Matches stage_render::types::TerrainVertex.
+// A decoded corner of a PtFace. Matches stage_render::types::TerrainVertex.
 struct PtTerrainVertex {
     float pos[3];
     uint32_t normal_ao_light;
@@ -18,6 +18,31 @@ struct PtTerrainVertex {
     uint32_t tint_emissive;
 };
 static_assert(sizeof(PtTerrainVertex) == 32, "PtTerrainVertex must be 32 bytes");
+
+// One terrain quad. Matches stage_render::pt_faces::PtFace, which documents it.
+// The uint16_t fields hold half floats.
+struct PtFace {
+    float origin[3];
+    uint16_t edge_a[3];
+    uint16_t edge_b[3];
+    uint16_t uv[2];
+    uint16_t uv_a[2];
+    uint16_t uv_b[2];
+    uint32_t tint_emissive;
+    uint32_t material;
+};
+static_assert(sizeof(PtFace) == 44, "PtFace must be 44 bytes");
+
+#ifndef __METAL_VERSION__
+// One layer of a chunk upload. Matches stage_render::pt_faces::PtFaceMeshView.
+struct PtFaceMeshView {
+    const PtFace* faces;
+    const float (*positions)[3]; // 4 per face, only needed to build the BVH
+    const uint32_t* indices;     // 6 per face, only needed to build the BVH
+    uint32_t face_count;
+    uint32_t pad;
+};
+#endif
 
 // Matches stage_render::entities::EntityVertex.
 struct PtEntityVertex {

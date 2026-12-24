@@ -9,6 +9,7 @@ pub mod entities;
 pub mod gpu_mesher;
 pub mod particles;
 pub mod path_tracing;
+pub mod pt_faces;
 pub mod pt_worker;
 pub mod ray_tracing;
 pub mod renderer;

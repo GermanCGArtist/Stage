@@ -37,6 +37,7 @@ using namespace metal::raytracing;
 #define PT_FETCH_SPECULAR(px) pt_fetch_texel(atlas_specular_tex, px, p)
 #define PT_FLOAT_AS_INT(x) as_type<int>(x)
 #define PT_INT_AS_FLOAT(x) as_type<float>(x)
+#define PT_HALF(x) float(as_type<half>(ushort(x)))
 
 // Metal spells the C math names without a suffix.
 #define sinf(x) sin(x)
@@ -68,13 +69,13 @@ inline float4 pt_fetch_texel(texture2d<float, access::read> tex, float2 px, cons
 #include "pt/pt_core.h"
 
 inline PtTerrainVertex load_terrain_vertex(PtInstanceData data, uint32_t prim, uint32_t corner) {
-    const device uint32_t* indices = reinterpret_cast<const device uint32_t*>(data.indices_addr);
-    return reinterpret_cast<const device PtTerrainVertex*>(data.vertices_addr)[indices[prim * 3u + corner]];
+    const PtFace face = reinterpret_cast<const device PtFace*>(data.geometry_addr)[prim >> 1];
+    return pt_face_vertex(face, prim, corner);
 }
 
 inline PtEntityVertex load_entity_vertex(PtInstanceData data, uint32_t prim, uint32_t corner) {
     const device uint32_t* indices = reinterpret_cast<const device uint32_t*>(data.indices_addr);
-    return reinterpret_cast<const device PtEntityVertex*>(data.vertices_addr)[indices[prim * 3u + corner]];
+    return reinterpret_cast<const device PtEntityVertex*>(data.geometry_addr)[indices[prim * 3u + corner]];
 }
 
 // Alpha test for a candidate hit. Only cutout terrain and entities have holes.

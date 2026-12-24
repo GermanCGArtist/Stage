@@ -59,19 +59,13 @@ inline MTLSize make_tg_2d(id<MTLComputePipelineState> pso) {
 }
 
 struct ChunkLayerBlas {
-    id<MTLBuffer> verts = nil;
-    id<MTLBuffer> inds = nil;
+    id<MTLBuffer> faces = nil;
     id<MTLAccelerationStructure> blas = nil;
-    uint32_t vcount = 0;
-    uint32_t icount = 0;
     bool built = false;
 
     void reset() {
-        verts = nil;
-        inds = nil;
+        faces = nil;
         blas = nil;
-        vcount = 0;
-        icount = 0;
         built = false;
     }
 };
@@ -310,8 +304,7 @@ struct StageMetalPtContext {
             for (int i = 0; i < 3; ++i) {
                 auto& l = kv.second.layers[i];
                 if (!l.built) continue;
-                if (l.verts) resident_resources.push_back(l.verts);
-                if (l.inds) resident_resources.push_back(l.inds);
+                if (l.faces) resident_resources.push_back(l.faces);
                 if (l.blas) resident_resources.push_back(l.blas);
             }
         }
@@ -338,41 +331,39 @@ namespace {
 
 int32_t build_layer_blas(
     StageMetalPtContext* ctx,
-    const void* verts, uint32_t vcount, size_t vstride,
-    const uint32_t* inds, uint32_t icount,
+    const PtFaceMeshView& mesh,
     bool is_opaque,
     ChunkLayerBlas& out,
     char* err_buf,
     size_t err_cap)
 {
     out.reset();
-    if (!verts || !inds || vcount == 0 || icount < 3) {
-        return 0;
-    }
-    const uint32_t tri_count = icount / 3u;
-    const size_t vbytes = size_t(vcount) * vstride;
-    const size_t ibytes = size_t(icount) * sizeof(uint32_t);
+    if (mesh.face_count == 0) return 0;
 
     // MTLResourceStorageModeShared -> zero-copy unified memory on Apple Silicon.
-    id<MTLBuffer> vb = [ctx->device newBufferWithBytes:verts
-                                                length:vbytes
+    id<MTLBuffer> faces = [ctx->device newBufferWithBytes:mesh.faces
+                                                   length:mesh.face_count * sizeof(PtFace)
+                                                  options:MTLResourceStorageModeShared];
+    // Only the pending build keeps these two alive.
+    id<MTLBuffer> vb = [ctx->device newBufferWithBytes:mesh.positions
+                                                length:mesh.face_count * 4 * sizeof(mesh.positions[0])
                                                options:MTLResourceStorageModeShared];
-    id<MTLBuffer> ib = [ctx->device newBufferWithBytes:inds
-                                                length:ibytes
+    id<MTLBuffer> ib = [ctx->device newBufferWithBytes:mesh.indices
+                                                length:mesh.face_count * 6 * sizeof(uint32_t)
                                                options:MTLResourceStorageModeShared];
-    if (!vb || !ib) {
-        write_err(err_buf, err_cap, "failed to allocate shared vertex/index buffer");
+    if (!faces || !vb || !ib) {
+        write_err(err_buf, err_cap, "failed to allocate shared chunk buffers");
         return -1;
     }
 
     MTLAccelerationStructureTriangleGeometryDescriptor* geo =
         [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
     geo.vertexBuffer = vb;
-    geo.vertexStride = vstride;
+    geo.vertexStride = sizeof(mesh.positions[0]);
     geo.vertexFormat = MTLAttributeFormatFloat3;
     geo.indexBuffer = ib;
     geo.indexType = MTLIndexTypeUInt32;
-    geo.triangleCount = tri_count;
+    geo.triangleCount = mesh.face_count * 2;
     geo.opaque = is_opaque ? YES : NO;
     geo.allowDuplicateIntersectionFunctionInvocation = NO;
 
@@ -398,11 +389,8 @@ int32_t build_layer_blas(
         if (ctx->flush_pending_builds(err_buf, err_cap) != 0) return -1;
     }
 
-    out.verts = vb;
-    out.inds = ib;
+    out.faces = faces;
     out.blas = blas;
-    out.vcount = vcount;
-    out.icount = icount;
     out.built = true;
     return 0;
 }
@@ -795,9 +783,7 @@ extern "C" int32_t metal_pt_upsert_chunk(
     StageMetalPtContext* ctx,
     int32_t cx,
     int32_t cz,
-    const void* opaque_verts, uint32_t opaque_vcount, const uint32_t* opaque_inds, uint32_t opaque_icount,
-    const void* cutout_verts, uint32_t cutout_vcount, const uint32_t* cutout_inds, uint32_t cutout_icount,
-    const void* trans_verts,  uint32_t trans_vcount,  const uint32_t* trans_inds,  uint32_t trans_icount,
+    const PtFaceMeshView* layers, // opaque, cutout, translucent
     char* err_buf,
     size_t err_cap)
 {
@@ -810,25 +796,24 @@ extern "C" int32_t metal_pt_upsert_chunk(
         auto& entry = ctx->chunks[{cx, cz}];
         entry.reset();
 
-        if (build_layer_blas(ctx, opaque_verts, opaque_vcount, sizeof(PtTerrainVertex), opaque_inds, opaque_icount, true,  entry.layers[0], err_buf, err_cap) != 0 ||
-            build_layer_blas(ctx, cutout_verts, cutout_vcount, sizeof(PtTerrainVertex), cutout_inds, cutout_icount, false, entry.layers[1], err_buf, err_cap) != 0 ||
-            build_layer_blas(ctx, trans_verts,  trans_vcount,  sizeof(PtTerrainVertex), trans_inds,  trans_icount,  false, entry.layers[2], err_buf, err_cap) != 0) {
+        if (build_layer_blas(ctx, layers[0], true,  entry.layers[0], err_buf, err_cap) != 0 ||
+            build_layer_blas(ctx, layers[1], false, entry.layers[1], err_buf, err_cap) != 0 ||
+            build_layer_blas(ctx, layers[2], false, entry.layers[2], err_buf, err_cap) != 0) {
             metal_pt_remove_chunk(ctx, cx, cz);
             return -1;
         }
 
-        auto extract_layer_emissives = [&](const void* verts, const uint32_t* inds, uint32_t icount) {
-            if (!verts || !inds || icount < 3) return;
-            const auto* v = reinterpret_cast<const PtTerrainVertex*>(verts);
-            for (uint32_t i = 0; i + 2 < icount; i += 3) {
-                const PtTerrainVertex& a = v[inds[i]];
-                const PtTerrainVertex& b = v[inds[i + 1]];
-                const PtTerrainVertex& c = v[inds[i + 2]];
-                uint32_t em_u = (a.tint_emissive >> 24) & 255u;
+        auto extract_layer_emissives = [&](const PtFaceMeshView& mesh) {
+            for (uint32_t i = 0; i < mesh.face_count * 6; i += 3) {
+                const uint32_t tint = mesh.faces[i / 6].tint_emissive;
+                uint32_t em_u = tint >> 24;
                 if (em_u < 16u) continue;
+                const float* a = mesh.positions[mesh.indices[i]];
+                const float* b = mesh.positions[mesh.indices[i + 1]];
+                const float* c = mesh.positions[mesh.indices[i + 2]];
                 float em = float(em_u) / 255.0f;
-                float ax = b.pos[0] - a.pos[0], ay = b.pos[1] - a.pos[1], az = b.pos[2] - a.pos[2];
-                float bx = c.pos[0] - a.pos[0], by = c.pos[1] - a.pos[1], bz = c.pos[2] - a.pos[2];
+                float ax = b[0] - a[0], ay = b[1] - a[1], az = b[2] - a[2];
+                float bx = c[0] - a[0], by = c[1] - a[1], bz = c[2] - a[2];
                 float nx = ay * bz - az * by;
                 float ny = az * bx - ax * bz;
                 float nz = ax * by - ay * bx;
@@ -836,12 +821,12 @@ extern "C" int32_t metal_pt_upsert_chunk(
                 if (area2 < 1e-6f) continue;
 
                 PtEmissiveTri tri{};
-                std::memcpy(tri.v0, a.pos, 12);
-                std::memcpy(tri.v1, b.pos, 12);
-                std::memcpy(tri.v2, c.pos, 12);
-                float r = srgb_to_lin(float(a.tint_emissive & 255u) / 255.0f);
-                float g = srgb_to_lin(float((a.tint_emissive >> 8) & 255u) / 255.0f);
-                float bl = srgb_to_lin(float((a.tint_emissive >> 16) & 255u) / 255.0f);
+                std::memcpy(tri.v0, a, 12);
+                std::memcpy(tri.v1, b, 12);
+                std::memcpy(tri.v2, c, 12);
+                float r = srgb_to_lin(float(tint & 255u) / 255.0f);
+                float g = srgb_to_lin(float((tint >> 8) & 255u) / 255.0f);
+                float bl = srgb_to_lin(float((tint >> 16) & 255u) / 255.0f);
                 tri.emission[0] = r * em * 8.0f;
                 tri.emission[1] = g * em * 8.0f;
                 tri.emission[2] = bl * em * 8.0f;
@@ -854,8 +839,8 @@ extern "C" int32_t metal_pt_upsert_chunk(
                 entry.emissives.push_back(tri);
             }
         };
-        extract_layer_emissives(opaque_verts, opaque_inds, opaque_icount);
-        extract_layer_emissives(cutout_verts, cutout_inds, cutout_icount);
+        extract_layer_emissives(layers[0]);
+        extract_layer_emissives(layers[1]);
 
         ctx->chunks_dirty = true;
         ctx->ias_dirty = true;
@@ -941,8 +926,8 @@ extern "C" int32_t metal_pt_build_ias(
                     ctx->static_instance_descs.push_back(inst);
 
                     PtInstanceData data{};
-                    data.vertices_addr = [l.verts gpuAddress];
-                    data.indices_addr = [l.inds gpuAddress];
+                    data.geometry_addr = [l.faces gpuAddress];
+                    data.indices_addr = 0;
                     data.layer = layer;
                     data.pad = 0;
                     ctx->static_instance_data.push_back(data);
@@ -976,7 +961,7 @@ extern "C" int32_t metal_pt_build_ias(
                 all_descs.push_back(ent_inst);
 
                 PtInstanceData data{};
-                data.vertices_addr = [ctx->ent_verts gpuAddress];
+                data.geometry_addr = [ctx->ent_verts gpuAddress];
                 data.indices_addr = [ctx->ent_inds gpuAddress];
                 data.layer = 3;
                 data.pad = 0;
