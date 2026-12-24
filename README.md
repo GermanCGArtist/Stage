@@ -35,6 +35,31 @@ Hover over the viewport and use WASD to move, Q/E to descend or rise, and right-
 
 Choose the save root for the Overworld, or its `DIM-1` or `DIM1` folder for the Nether or End. Stage reads existing Java Anvil chunks with block palettes and gzip, zlib, or uncompressed data. The available terrain comes from the save. The **World** distance and memory settings control how much is shown at once.
 
+### World loading and GPU meshing
+
+The viewport streams terrain on a background scheduler. It prioritizes nearby chunks and pauses when too much geometry is waiting for upload. Low CPU usage can be normal when the GPU or the OptiX acceleration builder is busy. The chunk progress bar tracks decoded terrain. Mesh generation and uploads can continue after that count reaches its target.
+
+On compute-capable devices Stage batches full-detail cube faces and ambient occlusion on the GPU. CPU workers merge faces, process custom models and lighting, and generate distant LODs. They also take over when the compute queue fills. Set `STAGE_CPU_MESHING=1` before launch to compare CPU-only meshing. Unset the variable to restore automatic GPU selection. Offline export uses the synchronous CPU mesher.
+
+To measure loading at radius 64 with a local Java save, run the following in PowerShell with `STAGE_CPU_MESHING` unset.
+
+```powershell
+$env:STAGE_BENCH_WORLD = 'C:\path\to\save'
+cargo test --locked --release -p stage-session --lib saved_world_throughput -- --ignored --nocapture
+```
+
+The benchmark runs CPU, hybrid, hybrid, CPU with a simulated 16 ms consumer. Compare the loaded chunk and geometry counts along with the elapsed times. Timings include region reads, decoding, scheduling, and meshing. They exclude asset loading, viewport uploads, acceleration structure builds, and drawing.
+
+For an end-to-end OptiX measurement, use the native viewport benchmark on Windows.
+
+```powershell
+cargo run --locked --release -p stage-gui --features optix-cuda -- --world "$env:STAGE_BENCH_WORLD" --benchmark-viewport target/viewport.json
+```
+
+Stage opens a real window at radius 64 with the default 32-chunk full-detail ring. Timing starts when the save opens, after graphics initialization. The report records the first path-traced preview, when streaming drains, and when the viewport displays the final scene revision. The window closes after a framebuffer readback. Only timings and counters are saved. Compare runs with `success=true`, matching chunk counts and matching viewport sizes. The final frame is the first sample of the loaded scene, before progressive refinement. Worker and UI timings overlap.
+
+The viewport keeps terrain geometry on the active rendering backend. Switching between path tracing and raster or hybrid ray tracing rebuilds meshes from resident columns in the background. The version badge and `stage --version --verbose` include a Git revision when built from a checkout.
+
 ## Export quality
 
 **Export Video** has two quality settings besides the codec and bitrate:
@@ -62,9 +87,9 @@ Stage checks GitHub Releases on startup. Open **Updates** to check again or inst
 
 ## Architecture
 
-Stage is organized as 15 Rust crates in one workspace so editing a UI panel or bumping the release version only rebuilds what changed:
+Stage is organized as 16 Rust crates in one workspace.
 
-- **Core libraries (`version = "0.0.0"`):** `stage-types`, `stage-replay`, `stage-assets`, `stage-world`, `stage-render`, `stage-encode`, `stage-session`.
+- **Core libraries** include `stage-types`, `stage-replay`, `stage-assets`, `stage-world`, `stage-render`, `stage-nvidia`, `stage-encode`, and `stage-session`.
 - **UI libraries (`version = "0.0.0"`):** `stage-ui` (theme & shared widgets), `stage-ui-timeline`, `stage-ui-viewport`, `stage-ui-inspector`, `stage-ui-left-rail`, `stage-ui-modals`.
 - **Binaries (`version.workspace = true`):** `stage-gui` (`stage`) and `stage-resolve-worker`.
 
@@ -75,6 +100,8 @@ Install stable Rust, then run:
 ```sh
 cargo build --locked --release -p stage-gui
 ```
+
+For the NVIDIA path tracer on Windows, install the CUDA Toolkit and OptiX SDK, then run `cargo run --locked --release -p stage-gui --features optix-cuda`. Close any running copy of the target executable before rebuilding it.
 
 On Windows, run `target\release\stage.exe`. Windows release builds statically link the MSVC CRT (`.cargo/config.toml`). A regular Cargo build uses an FFmpeg already installed on your system. To reproduce the bundled build, run `bash scripts/build_ffmpeg.sh target/bundled-ffmpeg` with the native compiler, CMake, Ninja, GNU Make, NASM, and pkg-config, then set `STAGE_BUNDLED_FFMPEG` to the absolute path of the resulting executable and pass `--features stage-session/bundled-ffmpeg` to Cargo.
 

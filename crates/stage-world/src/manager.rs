@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use glam::Vec3;
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use stage_assets::BlockRegistryVisuals;
@@ -122,16 +122,43 @@ fn build_mesh_pool() -> Arc<rayon::ThreadPool> {
     Arc::new(pool)
 }
 
+type FaceCompletion = Box<dyn FnOnce(Option<Vec<u32>>) + Send>;
+
+/// The compute worker returns compact face rows. Dropping a request
+/// (shutdown, failed map or device loss) always schedules CPU fallback.
+pub struct FaceJob {
+    pub packed: Vec<u32>,
+    finish: Option<FaceCompletion>,
+}
+
+impl FaceJob {
+    pub fn complete(mut self, faces: Vec<u32>) {
+        if let Some(finish) = self.finish.take() {
+            finish(Some(faces));
+        }
+    }
+}
+
+impl Drop for FaceJob {
+    fn drop(&mut self) {
+        if let Some(finish) = self.finish.take() {
+            finish(None);
+        }
+    }
+}
+
 /// Manages chunk storage, camera-prioritized Rayon background meshing, automatic far LODs,
 /// RAM LRU eviction, and GPU upload batch generation.
 pub struct WorldMeshManager {
+    face_queue: Option<crossbeam_channel::Sender<FaceJob>>,
     store: WorldStore,
     saved_terrain: Option<SavedTerrain>,
     registry: Arc<BlockRegistryVisuals>,
     settings: WorldRenderSettings,
     mesh_pool: Arc<rayon::ThreadPool>,
     uploaded: HashMap<(i32, i32), UploadedMeshRecord>,
-    in_flight: Arc<Mutex<HashSet<(i32, i32)>>>,
+    mesh_totals: WorldStats,
+    in_flight: HashMap<(i32, i32), MeshKind>,
     completed: Arc<Mutex<Vec<CompletedMeshJob>>>,
     pending_removals: Vec<(i32, i32, MeshKind)>,
     last_pending_count: usize,
@@ -148,13 +175,15 @@ impl WorldMeshManager {
     pub fn new(registry: Arc<BlockRegistryVisuals>, settings: WorldRenderSettings) -> Self {
         let store = WorldStore::new(settings.keep_unloaded_chunks, settings.ram_budget_mb);
         Self {
+            face_queue: None,
             store,
             saved_terrain: None,
             registry,
             settings,
             mesh_pool: build_mesh_pool(),
             uploaded: HashMap::new(),
-            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            mesh_totals: WorldStats::default(),
+            in_flight: HashMap::new(),
             completed: Arc::new(Mutex::new(Vec::new())),
             pending_removals: Vec::new(),
             last_pending_count: 0,
@@ -204,8 +233,11 @@ impl WorldMeshManager {
     /// all loaded chunks dirty for background remeshing.
     pub fn set_registry(&mut self, registry: Arc<BlockRegistryVisuals>) {
         self.registry = registry;
+        // Old pack workers may still finish after a reload. Detach their
+        // results while retaining tier records for correct GPU removal.
+        self.in_flight.clear();
+        self.completed = Arc::default();
         self.store.mark_all_dirty();
-        self.uploaded.clear();
         self.needs_full_scan = true;
     }
 
@@ -269,9 +301,12 @@ impl WorldMeshManager {
             self.pending_removals.push((cx, cz, rec.kind));
         }
         self.uploaded.clear();
+        self.mesh_totals = WorldStats::default();
         self.store.clear();
         self.store.take_evicted_chunks();
-        self.completed.lock().clear();
+        self.in_flight.clear();
+        // Old workers finish into their detached queue.
+        self.completed = Arc::default();
         self.last_cam_chunk = None;
         self.last_pending_count = 0;
         self.needs_full_scan = true;
@@ -298,7 +333,15 @@ impl WorldMeshManager {
 
     /// Returns total queued + in-flight background meshing jobs.
     pub fn pending_mesh_jobs(&self) -> usize {
-        self.last_pending_count + self.in_flight.lock().len()
+        self.last_pending_count + self.in_flight.len()
+    }
+
+    pub fn set_face_queue(&mut self, queue: crossbeam_channel::Sender<FaceJob>) {
+        self.face_queue = Some(queue);
+    }
+
+    pub fn in_flight_jobs(&self) -> usize {
+        self.in_flight.len()
     }
 
     /// Returns all `.mca` region coordinates in the currently open `SavedWorld`.
@@ -330,7 +373,9 @@ impl WorldMeshManager {
     }
 
     pub fn saved_last_error(&self) -> Option<&str> {
-        self.saved_terrain.as_ref().and_then(SavedTerrain::last_error)
+        self.saved_terrain
+            .as_ref()
+            .and_then(SavedTerrain::last_error)
     }
 
     pub fn saved_failed_chunks(&self) -> usize {
@@ -393,29 +438,47 @@ impl WorldMeshManager {
         // 4. Spawn per-chunk tasks on the dedicated worker pool so finished meshes trickle
         //    back immediately without stalling behind a batch barrier.
         if !jobs.is_empty() {
-            {
-                let mut guard = self.in_flight.lock();
-                for j in &jobs {
-                    guard.insert((j.cx, j.cz));
-                }
-            }
-
             for job in jobs {
+                self.in_flight.insert((job.cx, job.cz), job.kind);
                 let registry = Arc::clone(&self.registry);
                 let completed = Arc::clone(&self.completed);
-                let in_flight = Arc::clone(&self.in_flight);
+                let gpu = self
+                    .face_queue
+                    .as_ref()
+                    .filter(|q| job.kind == MeshKind::Full && !q.is_full())
+                    .map(|q| (q.clone(), Arc::clone(&self.mesh_pool)));
                 self.mesh_pool.spawn(move || {
-                    let upload = execute_mesh_job(&job.hood, &registry, job.kind);
-                    let done = CompletedMeshJob {
-                        cx: job.cx,
-                        cz: job.cz,
-                        revision: job.revision,
-                        upload,
+                    let packed = gpu
+                        .as_ref()
+                        .filter(|(q, _)| !q.is_full())
+                        .map(|_| crate::mesher::pack_sections(&job.hood, &registry))
+                        .unwrap_or_default();
+                    let finish = move |faces: Option<Vec<u32>>| {
+                        let upload = match faces {
+                            Some(rows) => {
+                                crate::mesher::mesh_with_faces(&job.hood, &registry, Some(&rows))
+                            }
+                            None => execute_mesh_job(&job.hood, &registry, job.kind),
+                        };
+                        completed.lock().push(CompletedMeshJob {
+                            cx: job.cx,
+                            cz: job.cz,
+                            revision: job.revision,
+                            upload,
+                        });
                     };
-                    // Push completed result BEFORE clearing in_flight so has_pending_work()
-                    // never observes an empty gap.
-                    completed.lock().push(done);
-                    in_flight.lock().remove(&(job.cx, job.cz));
+                    if let Some((queue, pool)) = gpu
+                        && !packed.is_empty()
+                    {
+                        let request = FaceJob {
+                            packed,
+                            finish: Some(Box::new(move |rows| pool.spawn(move || finish(rows)))),
+                        };
+                        // Never block Rayon behind an overloaded GPU.
+                        let _ = queue.try_send(request);
+                    } else {
+                        finish(None);
+                    }
                 });
             }
         }
@@ -469,38 +532,32 @@ impl WorldMeshManager {
                 .saved_terrain
                 .as_ref()
                 .is_some_and(SavedTerrain::active)
-            || !self.in_flight.lock().is_empty()
+            || !self.in_flight.is_empty()
+            || self.store.dirty_count() > 0
             || !self.completed.lock().is_empty()
     }
 
     pub fn stats(&self) -> WorldStats {
-        let mut full_meshes = 0usize;
-        let mut lod_meshes = 0usize;
-        let mut vram_estimated_bytes = 0usize;
-        let mut total_vertices = 0usize;
-        let mut total_indices = 0usize;
-
-        for rec in self.uploaded.values() {
-            match rec.kind {
-                MeshKind::Full => full_meshes += 1,
-                MeshKind::Lod(_) => lod_meshes += 1,
-            }
-            vram_estimated_bytes += rec.vram_bytes;
-            total_vertices += rec.vertices;
-            total_indices += rec.indices;
-        }
-
         WorldStats {
             loaded_chunks: self.store.chunk_count(),
-            full_meshes,
-            lod_meshes,
             pending_jobs: self.last_pending_count,
-            in_flight_jobs: self.in_flight.lock().len(),
+            in_flight_jobs: self.in_flight.len(),
             ram_used_bytes: self.store.total_ram_bytes(),
-            vram_estimated_bytes,
-            total_vertices,
-            total_indices,
+            ..self.mesh_totals
         }
+    }
+
+    fn remove_record(&mut self, key: &(i32, i32)) -> Option<UploadedMeshRecord> {
+        let rec = self.uploaded.remove(key)?;
+        let totals = &mut self.mesh_totals;
+        match rec.kind {
+            MeshKind::Full => totals.full_meshes -= 1,
+            MeshKind::Lod(_) => totals.lod_meshes -= 1,
+        }
+        totals.vram_estimated_bytes -= rec.vram_bytes;
+        totals.total_vertices -= rec.vertices;
+        totals.total_indices -= rec.indices;
+        Some(rec)
     }
 
     /// Determines the desired mesh tier for chunk `(cx, cz)` relative to `camera_chunk`.
@@ -544,18 +601,33 @@ impl WorldMeshManager {
             std::mem::take(&mut *guard)
         };
         for job in finished {
+            // Reserve the key until integration. A worker can finish between
+            // draining results and planning the next batch on the same frame.
+            let key = (job.cx, job.cz);
+            self.in_flight.remove(&key);
+            if self
+                .last_cam_chunk
+                .is_some_and(|cam| self.desired_mesh_kind(job.cx, job.cz, cam).is_none())
+            {
+                continue;
+            }
             self.integrate_completed(job, updates);
         }
     }
 
     fn integrate_completed(&mut self, job: CompletedMeshJob, updates: &mut WorldMeshUpdates) {
         let key = (job.cx, job.cz);
-        // Ignore stale job if chunk was evicted while in flight
-        if !self.store.contains_chunk(job.cx, job.cz) {
+        // A replay edit or an eviction followed by reinsertion can reuse
+        // the same coordinates before the old worker returns.
+        if self
+            .store
+            .get_chunk(job.cx, job.cz)
+            .is_none_or(|c| c.revision != job.revision)
+        {
             return;
         }
 
-        if let Some(prev) = self.uploaded.get(&key)
+        if let Some(prev) = self.remove_record(&key)
             && prev.kind != job.upload.kind
         {
             updates.removals.push((job.cx, job.cz, prev.kind));
@@ -568,6 +640,14 @@ impl WorldMeshManager {
             vertices: job.upload.total_vertices(),
             indices: job.upload.total_indices(),
         };
+        let totals = &mut self.mesh_totals;
+        match rec.kind {
+            MeshKind::Full => totals.full_meshes += 1,
+            MeshKind::Lod(_) => totals.lod_meshes += 1,
+        }
+        totals.vram_estimated_bytes += rec.vram_bytes;
+        totals.total_vertices += rec.vertices;
+        totals.total_indices += rec.indices;
         self.uploaded.insert(key, rec);
         updates.uploads.push(job.upload);
     }
@@ -579,7 +659,7 @@ impl WorldMeshManager {
         for (cx, cz) in self.store.take_evicted_chunks() {
             // Only remove from GPU if the chunk is truly absent (not immediately reloaded in the same delta).
             if !self.store.contains_chunk(cx, cz)
-                && let Some(prev) = self.uploaded.remove(&(cx, cz))
+                && let Some(prev) = self.remove_record(&(cx, cz))
             {
                 updates.removals.push((cx, cz, prev.kind));
             }
@@ -598,6 +678,11 @@ impl WorldMeshManager {
 
         let cam_moved = self.last_cam_chunk != Some(cam_chunk);
         let dirty_count = self.store.dirty_count();
+        if max_dispatch == 0 && !cam_moved && !self.needs_full_scan {
+            // An occupied worker pool cannot consume another candidate list.
+            self.last_pending_count = dirty_count;
+            return Vec::new();
+        }
 
         // O(1) steady-state fast path: when camera hasn't crossed a chunk boundary,
         // no settings/topology changes occurred, no pending/dirty chunks exist, and no
@@ -606,7 +691,7 @@ impl WorldMeshManager {
             && !self.needs_full_scan
             && self.last_pending_count == 0
             && dirty_count == 0
-            && self.in_flight.lock().is_empty()
+            && self.in_flight.is_empty()
         {
             self.fast_path_count += 1;
             return Vec::new();
@@ -615,12 +700,9 @@ impl WorldMeshManager {
         // CRITICAL: Do NOT drain all dirty flags upfront! Retain undispatched dirty flags in
         // `WorldStore` and only clear a chunk's dirty flag when it is actually dispatched to Rayon
         // (or removed for being out of render distance).
-        let in_flight_guard = self.in_flight.lock();
-        let in_flight_empty = in_flight_guard.is_empty();
-
         // O(dirty) incremental fast path when camera is stationary and only specific chunks
         // became dirty (e.g. live block edits during steady playback).
-        let doing_full_scan = cam_moved || self.needs_full_scan || self.last_pending_count > 0;
+        let doing_full_scan = cam_moved || self.needs_full_scan;
         let coords = if doing_full_scan {
             self.full_scan_count += 1;
             self.store.chunk_coords()
@@ -638,13 +720,16 @@ impl WorldMeshManager {
             let Some(kind) = desired else {
                 // Out of render distance: release GPU mesh if uploaded
                 out_of_range.push(key);
-                if let Some(prev) = self.uploaded.remove(&key) {
+                if let Some(prev) = self.remove_record(&key) {
                     updates.removals.push((cx, cz, prev.kind));
                 }
                 continue;
             };
 
-            if in_flight_guard.contains(&key) {
+            if let Some(&scheduled) = self.in_flight.get(&key) {
+                if scheduled != kind {
+                    self.store.mark_dirty(cx, cz);
+                }
                 continue;
             }
 
@@ -671,22 +756,27 @@ impl WorldMeshManager {
                 candidates.push((cx, cz, kind, col.revision, dist_sq, tier_prio));
             }
         }
-        drop(in_flight_guard);
 
         for (cx, cz) in out_of_range {
             self.store.clear_dirty(cx, cz);
         }
 
-        // Sort nearest camera first (prioritizing Full meshes near camera)
-        candidates.sort_by(|a, b| a.5.cmp(&b.5).then_with(|| a.4.cmp(&b.4)));
-
         let total_candidates = candidates.len();
         let dispatch_count = total_candidates.min(max_dispatch);
+        // Partition once, then sort only the jobs we can actually submit.
+        if dispatch_count < total_candidates {
+            candidates.select_nth_unstable_by_key(dispatch_count, |c| (c.5, c.4));
+            if doing_full_scan {
+                // Tier changes can need a mesh even when block data is clean.
+                for &(cx, cz, ..) in &candidates[dispatch_count..] {
+                    self.store.mark_dirty(cx, cz);
+                }
+            }
+        }
+        candidates[..dispatch_count].sort_unstable_by_key(|c| (c.5, c.4));
         self.last_pending_count = total_candidates.saturating_sub(dispatch_count);
         self.last_cam_chunk = Some(cam_chunk);
-        if doing_full_scan && self.last_pending_count == 0 && in_flight_empty {
-            self.needs_full_scan = false;
-        }
+        self.needs_full_scan = false;
 
         let mut jobs = Vec::with_capacity(dispatch_count);
         for (cx, cz, kind, revision, _, _) in candidates.into_iter().take(dispatch_count) {

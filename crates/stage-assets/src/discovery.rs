@@ -49,10 +49,7 @@ pub fn default_version_search_roots() -> Vec<(String, PathBuf)> {
             ));
             roots.push((
                 "Modrinth".to_string(),
-                app_data
-                    .join("ModrinthApp")
-                    .join("meta")
-                    .join("versions"),
+                app_data.join("ModrinthApp").join("meta").join("versions"),
             ));
             roots.push((
                 "PrismLauncher".to_string(),
@@ -99,9 +96,7 @@ pub fn default_version_search_roots() -> Vec<(String, PathBuf)> {
     {
         if let Ok(home) = std::env::var("HOME") {
             let home = PathBuf::from(&home);
-            let app_support = home
-                .join("Library")
-                .join("Application Support");
+            let app_support = home.join("Library").join("Application Support");
             roots.push((
                 "ModsUndBots".to_string(),
                 app_support

@@ -110,6 +110,15 @@ pub struct ChunkMeshUpload {
     pub translucent: MeshBufferData,
 }
 
+impl ChunkMeshUpload {
+    pub fn mesh_bytes(&self) -> usize {
+        [&self.opaque, &self.cutout, &self.translucent]
+            .into_iter()
+            .map(|b| std::mem::size_of_val(&b.vertices[..]) + std::mem::size_of_val(&b.indices[..]))
+            .sum()
+    }
+}
+
 /// Uniform-grid GPU texture atlas upload (with optional LabPBR normal & specular companions).
 /// Tile 0 MUST be solid white (used by untextured LOD faces and fallback blocks).
 #[derive(Debug, Clone)]

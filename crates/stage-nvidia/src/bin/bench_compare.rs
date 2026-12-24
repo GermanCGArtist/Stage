@@ -13,8 +13,7 @@ use stage_encode::{
     probe_capabilities,
 };
 use stage_render::{
-    HeadlessGpuContext, RenderFrameParams, StageRenderer, build_demo_citadel_chunks,
-    ray_tracing,
+    HeadlessGpuContext, RenderFrameParams, StageRenderer, build_demo_citadel_chunks, ray_tracing,
 };
 use stage_types::{
     CameraPose, EncodeBackend, ExportSettings, HdrMode, LookPresetKind, LookSettings, RenderMode,
@@ -132,8 +131,7 @@ fn run_wgpu_bench(
         );
     }
 
-    let mut renderer =
-        StageRenderer::new(&ctx.device, &ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
+    let mut renderer = StageRenderer::new(&ctx.device, &ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
     let chunks = build_demo_citadel_chunks();
     for chunk in chunks {
         renderer.upload_chunk(&ctx.device, chunk, Vec3::new(0.0, 90.0, 90.0));
@@ -144,11 +142,17 @@ fn run_wgpu_bench(
 
     // Warmup frame (builds TLAS/BLAS for RayTracing).
     let warmup = make_frame(0, args.frames, &look);
-    let _ = renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, args.width, args.height, &warmup);
+    let _ =
+        renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, args.width, args.height, &warmup);
     ctx.device.poll(wgpu::Maintain::Wait);
 
     // Measure first converted frame (NV12) for pixel-diff reference.
-    let mut ring = GpuReadbackRing::new(&ctx.device, args.width, args.height, PixelOutputFormat::Nv12)?;
+    let mut ring = GpuReadbackRing::new(
+        &ctx.device,
+        args.width,
+        args.height,
+        PixelOutputFormat::Nv12,
+    )?;
     let conv_params = ConversionParams {
         hdr_mode: HdrMode::SdrRec709,
         tonemapper: look.tonemapper,
@@ -157,7 +161,8 @@ fn run_wgpu_bench(
         contrast: look.contrast,
         vanilla: false,
     };
-    let ref_hdr = renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, args.width, args.height, &warmup);
+    let ref_hdr =
+        renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, args.width, args.height, &warmup);
     let ref_rgba = ring.convert_and_read(&ctx.device, &ctx.queue, ref_hdr, conv_params)?;
 
     std::fs::create_dir_all(&args.out_dir)?;
@@ -203,12 +208,22 @@ fn run_wgpu_bench(
             Arc::new(AtomicBool::new(false)),
         )
         .context("VideoExporter::begin")?;
-        encoder_name = exporter.command_spec().selected_encoder.ffmpeg_encoder.clone();
+        encoder_name = exporter
+            .command_spec()
+            .selected_encoder
+            .ffmpeg_encoder
+            .clone();
 
         for f in 0..args.frames {
             let frame = make_frame(f, args.frames, &look);
             let t0 = Instant::now();
-            let hdr_tex = renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, args.width, args.height, &frame);
+            let hdr_tex = renderer.render_offscreen_hdr(
+                &ctx.device,
+                &ctx.queue,
+                args.width,
+                args.height,
+                &frame,
+            );
             ctx.device.poll(wgpu::Maintain::Wait);
             render_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
 
@@ -221,7 +236,13 @@ fn run_wgpu_bench(
         for f in 0..args.frames {
             let frame = make_frame(f, args.frames, &look);
             let t0 = Instant::now();
-            let hdr_tex = renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, args.width, args.height, &frame);
+            let hdr_tex = renderer.render_offscreen_hdr(
+                &ctx.device,
+                &ctx.queue,
+                args.width,
+                args.height,
+                &frame,
+            );
             ctx.device.poll(wgpu::Maintain::Wait);
             render_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
 
@@ -279,7 +300,8 @@ fn main() -> Result<()> {
     println!();
 
     let mut results = Vec::new();
-    let (raster, ref_rgba_opt) = run_wgpu_bench("wgpu_raster", RenderMode::Raster, &args, &report)?;
+    let (raster, _ref_rgba_opt) =
+        run_wgpu_bench("wgpu_raster", RenderMode::Raster, &args, &report)?;
     results.push(raster);
 
     match run_wgpu_bench("wgpu_raytracing", RenderMode::RayTracing, &args, &report) {
@@ -308,7 +330,8 @@ fn main() -> Result<()> {
         }
         let look = LookSettings::from_preset(LookPresetKind::CinematicVibrant);
         let frame = make_frame(0, args.frames, &look);
-        let hdr_tex = renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, args.width, args.height, &frame);
+        let hdr_tex =
+            renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, args.width, args.height, &frame);
         let hdr_bytes_len = (args.width as usize) * (args.height as usize) * 8;
         let readback_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bench_hdr_readback"),
@@ -331,9 +354,11 @@ fn main() -> Result<()> {
         );
         ctx.queue.submit([enc.finish()]);
         let (tx, rx) = std::sync::mpsc::channel();
-        readback_buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
+        readback_buf
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
         ctx.device.poll(wgpu::Maintain::Wait);
         rx.recv()??;
         let hdr_u16: Vec<u16> = {
@@ -351,7 +376,8 @@ fn main() -> Result<()> {
             contrast: look.contrast,
             vanilla: false,
         };
-        let mut cuda_nv12 = vec![0u8; PixelOutputFormat::Nv12.frame_byte_len(args.width, args.height)];
+        let mut cuda_nv12 =
+            vec![0u8; PixelOutputFormat::Nv12.frame_byte_len(args.width, args.height)];
         // Warmup CUDA colorspace kernel.
         let _ = nv.convert_rgba16f_host(
             &hdr_u16,
@@ -376,7 +402,7 @@ fn main() -> Result<()> {
         let cs_mean = cs_times.iter().sum::<f64>() / cs_times.len().max(1) as f64;
         let cs_p95 = p95(&mut cs_times);
 
-        let (mae, max_diff) = if let Some(ref_nv12) = &ref_rgba_opt {
+        let (mae, max_diff) = if let Some(ref_nv12) = &_ref_rgba_opt {
             let mut sum_err = 0u64;
             let mut max_e = 0u8;
             for (&a, &b) in ref_nv12.iter().zip(cuda_nv12.iter()) {
@@ -419,9 +445,18 @@ fn main() -> Result<()> {
         let (optix_mean_ms, optix_p95_ms) =
             nv.bench_trace_lighting_depth_host(&depth_r32f, &ray_params, args.frames)?;
 
-        println!("OptiX + CUDA Native Kernel Results ({}x{}, {} iterations):", args.width, args.height, args.frames);
-        println!("- OptiX AS build: GAS={gas_ms:.2} ms ({} chunks), IAS={ias_ms:.2} ms", chunks.len());
-        println!("- OptiX `trace_lighting` ({}x{} rays): mean={optix_mean_ms:.3} ms, p95={optix_p95_ms:.3} ms", vis_w, vis_h);
+        println!(
+            "OptiX + CUDA Native Kernel Results ({}x{}, {} iterations):",
+            args.width, args.height, args.frames
+        );
+        println!(
+            "- OptiX AS build: GAS={gas_ms:.2} ms ({} chunks), IAS={ias_ms:.2} ms",
+            chunks.len()
+        );
+        println!(
+            "- OptiX `trace_lighting` ({}x{} rays): mean={optix_mean_ms:.3} ms, p95={optix_p95_ms:.3} ms",
+            vis_w, vis_h
+        );
         println!("- CUDA `cs_hdr_to_nv12` kernel only: mean={cs_mean:.3} ms, p95={cs_p95:.3} ms");
         println!("- CUDA vs wgpu NV12 pixel-diff: MAE={mae:.4} / 255, max_delta={max_diff}");
         println!();

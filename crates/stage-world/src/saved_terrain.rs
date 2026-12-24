@@ -86,7 +86,8 @@ impl SavedTerrain {
             self.dirty = false;
             let skip: HashSet<_> = store.chunk_coords().into_iter().collect();
             let already_loaded = skip.len();
-            self.target_chunks.store(already_loaded, Ordering::Relaxed);
+            // An obsolete search may finish its index scan after a teleport.
+            self.target_chunks = Arc::new(AtomicUsize::new(already_loaded));
             let (send, receive) = bounded(CHANNEL_CAP);
             let world = Arc::clone(&self.world);
             let states = Arc::clone(&self.states);
@@ -100,16 +101,20 @@ impl SavedTerrain {
                         .filter(|loc| !skip.contains(&loc.key))
                         .collect();
                     target_chunks.store(already_loaded + locations.len(), Ordering::Relaxed);
-                    // Decompress & decode Anvil chunks in parallel across the dedicated worker pool
-                    // with per-thread RegionFiles handle caches.
+                    // Keep region handles across Rayon splits and decode batches.
+                    // map_init alone creates fresh caches for each split.
+                    let caches: Vec<_> = (0..pool.current_num_threads())
+                        .map(|_| parking_lot::Mutex::new(RegionFiles::default()))
+                        .collect();
                     for batch in locations.chunks(DECODE_BATCH) {
                         let decoded: Vec<SavedChunk> = pool.install(|| {
                             batch
                                 .par_iter()
-                                .map_init(RegionFiles::default, |files, &location| {
-                                    read(&world, &states, files, location).ok()
+                                .filter_map(|&location| {
+                                    let index = rayon::current_thread_index().unwrap_or(0);
+                                    let mut files = caches[index].lock();
+                                    read(&world, &states, &mut files, location).ok()
                                 })
-                                .flatten()
                                 .collect()
                         });
                         for chunk in decoded {
@@ -144,6 +149,9 @@ impl SavedTerrain {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    // Small camera moves were deferred while the reader ran.
+                    // Schedule the missing outer strip even if the UI is idle.
+                    self.dirty = self.search != Some((center, radius));
                     self.pending = None;
                     break;
                 }

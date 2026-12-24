@@ -115,7 +115,10 @@ impl GpuReadbackRing {
         format: PixelOutputFormat,
     ) -> Result<Self> {
         ensure!(width >= 4 && height >= 2, "Dimensions must be at least 4x2");
-        if matches!(format, PixelOutputFormat::Yuv420P10Le | PixelOutputFormat::Nv12) {
+        if matches!(
+            format,
+            PixelOutputFormat::Yuv420P10Le | PixelOutputFormat::Nv12
+        ) {
             ensure!(
                 width.is_multiple_of(4) && height.is_multiple_of(2),
                 "{format:?} requires width % 4 == 0 and height % 2 == 0 (got {width}x{height})"

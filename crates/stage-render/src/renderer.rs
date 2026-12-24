@@ -501,8 +501,8 @@ fn draw_solid_chunks(
             if need_bind {
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                bound_page = (mesh.page_id != crate::arena::STANDALONE_PAGE_ID)
-                    .then_some(mesh.page_id);
+                bound_page =
+                    (mesh.page_id != crate::arena::STANDALONE_PAGE_ID).then_some(mesh.page_id);
             }
             pass.draw_indexed(
                 mesh.first_index..mesh.first_index + mesh.index_count,
@@ -663,6 +663,8 @@ pub struct StageRenderer {
     pt_accum_key: u64,
     pt_accum_size: (u32, u32),
     pt_scene_rev: u64,
+    pt_displayed: Option<u64>,
+    pt_submitted: u64,
     pt_generation: u64,
     pt_in_flight: bool,
     pt_entities_cleared: bool,
@@ -1659,6 +1661,8 @@ impl StageRenderer {
             pt_accum_key: 0,
             pt_accum_size: (0, 0),
             pt_scene_rev: 0,
+            pt_displayed: None,
+            pt_submitted: 0,
             pt_generation: 0,
             pt_in_flight: false,
             pt_entities_cleared: true,
@@ -2066,15 +2070,55 @@ impl StageRenderer {
     }
 
     pub fn upload_chunk(&mut self, device: &wgpu::Device, upload: ChunkMeshUpload, cam_pos: Vec3) {
+        self.arena.upload_ref(device, &upload, cam_pos);
+        self.upload_traced_chunk(upload);
+    }
+
+    /// The live viewport keeps geometry only in its active renderer. Offline
+    /// callers can still use upload_chunk when they need both representations.
+    pub fn upload_live_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        upload: ChunkMeshUpload,
+        cam_pos: Vec3,
+        path_tracing: bool,
+    ) {
+        if path_tracing && self.pt_worker.is_some() {
+            self.upload_traced_chunk(upload);
+        } else {
+            self.update_anchors(&upload);
+            self.arena.upload_ref(device, &upload, cam_pos);
+        }
+    }
+
+    fn update_anchors(&mut self, upload: &ChunkMeshUpload) {
         if matches!(upload.kind, MeshKind::Full) {
-            let anchors = extract_chunk_particle_anchors(&upload);
-            self.particle_anchors.insert((upload.cx, upload.cz), anchors);
-            if let Some(worker) = &self.pt_worker {
-                worker.upsert_chunk(upload.clone());
-            }
+            self.particle_anchors.insert(
+                (upload.cx, upload.cz),
+                extract_chunk_particle_anchors(upload),
+            );
+        }
+    }
+
+    fn upload_traced_chunk(&mut self, upload: ChunkMeshUpload) {
+        self.update_anchors(&upload);
+        if let Some(worker) = &self.pt_worker {
+            worker.upsert_chunk(upload);
             self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
-        self.arena.upload_chunk(device, upload, cam_pos);
+    }
+
+    /// Current scene revision, revision last displayed, and worker counters.
+    pub fn viewport_profile(&self) -> (u64, Option<u64>, [usize; 5]) {
+        (
+            self.pt_scene_rev,
+            self.pt_displayed,
+            self.pt_worker.as_ref().map_or([0; 5], PtWorker::profile),
+        )
+    }
+
+    pub fn pending_pt_bytes(&self) -> usize {
+        self.pt_worker.as_ref().map_or(0, PtWorker::pending_bytes)
     }
 
     pub fn remove_chunk(&mut self, cx: i32, cz: i32) {
@@ -2090,10 +2134,12 @@ impl StageRenderer {
     pub fn remove_chunk_kind(&mut self, cx: i32, cz: i32, kind: MeshKind) {
         if matches!(kind, MeshKind::Full) {
             self.particle_anchors.remove(&(cx, cz));
-            if let Some(worker) = &self.pt_worker {
-                worker.remove_chunk(cx, cz);
-                self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
-            }
+        }
+        // OptiX stores a single active tier at each coordinate. World updates
+        // remove the previous tier before submitting its replacement.
+        if let Some(worker) = &self.pt_worker {
+            worker.remove_chunk(cx, cz);
+            self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
         self.arena.remove_chunk_kind(cx, cz, kind);
     }
@@ -2110,7 +2156,8 @@ impl StageRenderer {
         }
         self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         self.pt_generation = self.pt_generation.wrapping_add(1);
-        self.pt_in_flight = false;
+        // A previous render may still be queued. Keep its slot until we
+        // receive and discard its old-generation result.
         self.pt_prev_view_proj = None;
         self.pt_prev_inv_view_proj = None;
         self.pt_prev_camera_pos = None;
@@ -2119,6 +2166,7 @@ impl StageRenderer {
         self.pt_accum_key = 0;
         self.pt_accum_size = (0, 0);
         self.pt_entities_cleared = true;
+        self.pt_displayed = None;
         self.pt_last_stats = None;
         self.pt_last_launch = None;
     }
@@ -2145,6 +2193,7 @@ impl StageRenderer {
         self.pt_accum_key = 0;
         self.pt_accum_size = (0, 0);
         self.pt_entities_cleared = true;
+        self.pt_displayed = None;
         self.pt_last_stats = None;
         self.pt_last_render_ms = 0.0;
         self.pt_last_launch = None;
@@ -2168,6 +2217,7 @@ impl StageRenderer {
         self.pt_accum_key = 0;
         self.pt_accum_size = (0, 0);
         self.pt_entities_cleared = true;
+        self.pt_displayed = None;
         self.pt_last_stats = None;
         self.pt_last_render_ms = 0.0;
         self.pt_last_launch = None;
@@ -2238,8 +2288,6 @@ impl StageRenderer {
         frame: &RenderFrameParams,
         config: &mut PathTracerConfig,
         generation: u64,
-        added_samples: u32,
-        progressive: bool,
     ) -> PtRenderRequest {
         let particle_ctx = self.build_particle_context(frame.camera.position);
         let particles = build_particle_mesh_with_context(
@@ -2264,13 +2312,13 @@ impl StageRenderer {
             ent_verts.extend_from_slice(&particles.vertices);
             ent_inds.extend(particles.indices.iter().map(|&idx| idx + base_v));
         }
-        let skin_atlas_rgba = if has_entities && self.skin_gpu.cpu_dirty && self.skin_gpu.next_layer > 0
-        {
-            self.skin_gpu.cpu_dirty = false;
-            Some(self.skin_gpu.cpu_layers.clone())
-        } else {
-            None
-        };
+        let skin_atlas_rgba =
+            if has_entities && self.skin_gpu.cpu_dirty && self.skin_gpu.next_layer > 0 {
+                self.skin_gpu.cpu_dirty = false;
+                Some(self.skin_gpu.cpu_layers.clone())
+            } else {
+                None
+            };
         let skin_count = if skin_atlas_rgba.is_some() {
             self.skin_gpu.next_layer
         } else {
@@ -2368,8 +2416,8 @@ impl StageRenderer {
             skin_atlas_rgba,
             skin_count,
             has_entities,
-            added_samples,
-            progressive,
+            added_samples: config.spp,
+            progressive: config.accumulate,
         }
     }
 
@@ -2388,20 +2436,8 @@ impl StageRenderer {
         }
         self.pt_generation = self.pt_generation.wrapping_add(1);
         let req_gen = self.pt_generation;
-        let req = self.build_pt_render_request(
-            width,
-            height,
-            frame,
-            config,
-            req_gen,
-            config.spp,
-            config.accumulate,
-        );
-        let res = self
-            .pt_worker
-            .as_ref()
-            .unwrap()
-            .render_sync(req)?;
+        let req = self.build_pt_render_request(width, height, frame, config, req_gen);
+        let res = self.pt_worker.as_ref().unwrap().render_sync(req)?;
         if let Some(err) = res.err {
             anyhow::bail!("{err}");
         }
@@ -2756,17 +2792,16 @@ impl StageRenderer {
                                 depth_or_array_layers: 1,
                             },
                         );
-                        if res.progressive {
-                            let prev_spp = self.pt_accum_samples.saturating_sub(1);
-                            self.pt_accum_samples = if self.pt_accum_frames <= 1 || prev_spp == 0 {
-                                res.added_samples
-                            } else {
-                                self.pt_accum_samples + res.added_samples
-                            };
+                        // The preview is not accumulated by OptiX. Start the
+                        // count at the first progressive pass, then include
+                        // every pass even when each one adds just one sample.
+                        self.pt_accum_samples = if res.progressive && self.pt_accum_frames > 1 {
+                            self.pt_accum_samples.saturating_add(res.added_samples)
                         } else {
-                            self.pt_accum_samples = res.added_samples;
-                        }
+                            res.added_samples
+                        };
                         self.pt_accum_frames = self.pt_accum_frames.saturating_add(1);
+                        self.pt_displayed = Some(self.pt_submitted);
                         self.pt_last_stats = res.stats;
                         self.pt_last_render_ms = res.render_ms;
                         self.last_render_ms = res.render_ms;
@@ -2783,7 +2818,10 @@ impl StageRenderer {
             let max_bounces = pt_cfg.max_bounces.clamp(1, 8);
             self.pt_target_samples = max_samples;
 
-            let mut key = self.pt_scene_rev;
+            // A partial terrain preview is still useful at the same camera.
+            // Track scene revisions separately so only camera/look changes
+            // discard the frame, while any geometry change resets sampling.
+            let mut key = 0u64;
             let mix = |k: &mut u64, bits: u64| {
                 *k = k.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(bits);
             };
@@ -2864,21 +2902,35 @@ impl StageRenderer {
                 mix(&mut key, ent.pitch_rad.to_bits() as u64);
             }
 
-            let moved = key != self.pt_accum_key || self.pt_accum_size != (w, h);
-            if moved {
+            let view_changed = key != self.pt_accum_key || self.pt_accum_size != (w, h);
+            let moved = view_changed || self.pt_submitted != self.pt_scene_rev;
+            if view_changed {
                 self.pt_accum_key = key;
                 self.pt_accum_size = (w, h);
                 self.pt_generation = self.pt_generation.wrapping_add(1);
+            }
+            if moved {
                 self.pt_accum_frames = 0;
                 self.pt_accum_samples = 0;
             }
 
             // 3. Submit next async PT pass if the background worker is free and not yet converged.
             let converged = !moved && self.pt_accum_samples >= max_samples;
-            if !self.pt_in_flight && !converged {
+            // Limit intermediate IAS builds during heavy streaming. As soon
+            // as the upload queue drains, render the complete scene immediately.
+            let defer_preview = !view_changed
+                && self.pt_displayed.is_some()
+                && self.pending_pt_bytes() > 0
+                && self
+                    .pt_last_launch
+                    .is_some_and(|t| t.elapsed().as_millis() < 600);
+            if !self.pt_in_flight && !converged && !defer_preview {
                 let progressive = !moved && self.pt_accum_frames >= 1;
-                let can_upscale =
-                    pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
+                let can_upscale = pt_cfg.upscale_2x
+                    && w >= 640
+                    && h >= 360
+                    && w.is_multiple_of(2)
+                    && h.is_multiple_of(2);
                 let use_denoise = if progressive {
                     pt_cfg.denoise_still && pt_cfg.denoiser
                 } else {
@@ -2894,17 +2946,13 @@ impl StageRenderer {
                     frame_index: self.pt_frame_index,
                     accumulate: progressive,
                 };
-                let added_samples = cfg.spp;
-                let req = self.build_pt_render_request(
-                    w,
-                    h,
-                    frame,
-                    &mut cfg,
-                    self.pt_generation,
-                    added_samples,
-                    progressive,
-                );
-                if self.pt_worker.as_ref().is_some_and(|wk| wk.submit_render(req)) {
+                let req = self.build_pt_render_request(w, h, frame, &mut cfg, self.pt_generation);
+                if self
+                    .pt_worker
+                    .as_ref()
+                    .is_some_and(|wk| wk.submit_render(req))
+                {
+                    self.pt_submitted = self.pt_scene_rev;
                     self.pt_in_flight = true;
                 }
             }
@@ -3320,7 +3368,9 @@ impl StageRenderer {
                 frame.look.weather.puddle_coverage,
                 match frame.look.weather.kind {
                     stage_types::WeatherKind::Rain => frame.look.weather.intensity,
-                    stage_types::WeatherKind::Storm => (frame.look.weather.intensity * 1.35).min(1.0),
+                    stage_types::WeatherKind::Storm => {
+                        (frame.look.weather.intensity * 1.35).min(1.0)
+                    }
                     _ => frame.look.weather_rain * 0.65,
                 },
                 0.0,
@@ -3333,10 +3383,7 @@ impl StageRenderer {
                 .ray_renderer
                 .as_ref()
                 .is_some_and(|r| r.scene.is_some())
-            && self
-                .targets
-                .as_ref()
-                .is_some_and(|t| t.ray_mask.is_some());
+            && self.targets.as_ref().is_some_and(|t| t.ray_mask.is_some());
 
         if sample.first {
             self.prepare_frame_geometry(device, queue, frame, &cascades);
@@ -3508,12 +3555,10 @@ impl StageRenderer {
                         || bound_page != Some(tr.page_id);
                     if need_bind {
                         rpass.set_vertex_buffer(0, tr.vertex_buffer.slice(..));
-                        rpass.set_index_buffer(
-                            tr.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        bound_page = (tr.page_id != crate::arena::STANDALONE_PAGE_ID)
-                            .then_some(tr.page_id);
+                        rpass
+                            .set_index_buffer(tr.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        bound_page =
+                            (tr.page_id != crate::arena::STANDALONE_PAGE_ID).then_some(tr.page_id);
                     }
                     rpass.draw_indexed(
                         tr.first_index..tr.first_index + tr.index_count,
@@ -3712,12 +3757,10 @@ impl StageRenderer {
                         || bound_page != Some(op.page_id);
                     if need_bind {
                         rpass.set_vertex_buffer(0, op.vertex_buffer.slice(..));
-                        rpass.set_index_buffer(
-                            op.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        bound_page = (op.page_id != crate::arena::STANDALONE_PAGE_ID)
-                            .then_some(op.page_id);
+                        rpass
+                            .set_index_buffer(op.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        bound_page =
+                            (op.page_id != crate::arena::STANDALONE_PAGE_ID).then_some(op.page_id);
                     }
                     rpass.draw_indexed(
                         op.first_index..op.first_index + op.index_count,
@@ -3848,8 +3891,8 @@ impl StageRenderer {
     ) -> &wgpu::Texture {
         let w = width.max(16);
         let h = height.max(16);
-        let use_optix = frame.look.renderer == stage_types::RenderMode::PathTracing
-            && self.pt_worker.is_some();
+        let use_optix =
+            frame.look.renderer == stage_types::RenderMode::PathTracing && self.pt_worker.is_some();
         if use_optix {
             self.ensure_targets(device, w, h);
             let needed = (w as usize) * (h as usize) * 4;
@@ -3860,8 +3903,11 @@ impl StageRenderer {
             let max_samples = pt_cfg.max_samples.max(1);
             let spp_per_pass = pt_cfg.spp_per_pass.max(1);
             let max_bounces = pt_cfg.max_bounces.clamp(1, 8);
-            let can_upscale =
-                pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
+            let can_upscale = pt_cfg.upscale_2x
+                && w >= 640
+                && h >= 360
+                && w.is_multiple_of(2)
+                && h.is_multiple_of(2);
 
             let mut accumulated = 0u32;
             let mut pass = 0u32;
@@ -3886,7 +3932,9 @@ impl StageRenderer {
                         pass += 1;
                     }
                     Err(err) => {
-                        tracing::warn!("Offscreen OptiX path trace failed: {err:#}; falling back to raster.");
+                        tracing::warn!(
+                            "Offscreen OptiX path trace failed: {err:#}; falling back to raster."
+                        );
                         ok = false;
                         break;
                     }

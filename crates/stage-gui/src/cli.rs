@@ -14,6 +14,7 @@ pub(crate) struct CliArgs {
     pub open_zip: Option<PathBuf>,
     pub open_dir: Option<PathBuf>,
     pub open_project: Option<PathBuf>,
+    pub benchmark: Option<PathBuf>,
     pub open_world: Option<PathBuf>,
 }
 
@@ -27,6 +28,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
     let mut open_zip = None;
     let mut open_dir = None;
     let mut open_project = None;
+    let mut benchmark = None;
     let mut open_world = None;
 
     let mut args = std::env::args().skip(1);
@@ -82,6 +84,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
                     open_project = Some(PathBuf::from(val));
                 }
             }
+            "--benchmark-viewport" => benchmark = args.next().map(PathBuf::from),
             "--world" => {
                 open_world = args.next().map(PathBuf::from);
             }
@@ -99,6 +102,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
         open_zip,
         open_dir,
         open_project,
+        benchmark,
         open_world,
     }
 }

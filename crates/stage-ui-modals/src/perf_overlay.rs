@@ -44,10 +44,7 @@ impl PerfMonitorState {
     }
 
     pub fn max_frame_ms(&self) -> f32 {
-        self.frame_times_ms
-            .iter()
-            .copied()
-            .fold(0.0_f32, f32::max)
+        self.frame_times_ms.iter().copied().fold(0.0_f32, f32::max)
     }
 }
 
@@ -144,7 +141,7 @@ pub fn show_perf_monitor(
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             p.rect_filled(rect, CornerRadius::ZERO, palette.bg);
-            let scale_ms = state.max_frame_ms().max(33.3).min(200.0);
+            let scale_ms = state.max_frame_ms().clamp(33.3, 200.0);
 
             // 16.6ms (60fps) and 33.3ms (30fps) reference lines
             for (target_ms, label, col) in [
@@ -204,7 +201,13 @@ pub fn show_perf_monitor(
             .num_columns(2)
             .spacing([10.0, 2.0])
             .show(ui, |ui| {
-                stat_row(ui, palette, "Frame", &format!("{:.2} ms", snap.frame_ms), palette.ink);
+                stat_row(
+                    ui,
+                    palette,
+                    "Frame",
+                    &format!("{:.2} ms", snap.frame_ms),
+                    palette.ink,
+                );
                 stat_row(
                     ui,
                     palette,

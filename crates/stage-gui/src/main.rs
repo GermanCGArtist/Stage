@@ -1,6 +1,7 @@
 //! Stage — Native Minecraft Flashback Timelapse Renderer & Studio UI.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod benchmark;
 mod cli;
 mod startup;
 mod updates;
@@ -73,6 +74,7 @@ struct StageApp {
     pack_reload_rx: Option<mpsc::Receiver<(SessionEngine, Result<String, String>)>>,
 
     // Automated screenshot capture state
+    benchmark: Option<benchmark::ViewportBench>,
     screenshot_path: Option<PathBuf>,
     frames_rendered: u32,
     screenshot_requested: bool,
@@ -156,6 +158,7 @@ impl StageApp {
             status_notice: None,
             mub_scan_rx: None,
             pack_reload_rx: None,
+            benchmark: None,
             screenshot_path: cli.screenshot_path,
             frames_rendered: 0,
             screenshot_requested: false,
@@ -181,7 +184,11 @@ impl StageApp {
         if let Some(world_path) = cli.open_world {
             progress("Opening Minecraft world");
             let attach = app.project_file_path.is_some() || !app.project.is_demo_project();
+            app.benchmark = cli.benchmark.map(benchmark::ViewportBench::new);
             app.open_world_folder(world_path, attach);
+            if let Some(bench) = &mut app.benchmark {
+                bench.opened();
+            }
         }
 
         if let Some(codec) = cli.export_codec {
@@ -231,6 +238,10 @@ impl StageApp {
             )
         };
         project.saved_world = Some(folder);
+        if self.benchmark.is_some() {
+            project.world.render_distance_chunks = 64;
+            project.look.renderer = stage_types::RenderMode::PathTracing;
+        }
         self.switch_project(project, save_path, !attach);
     }
 
@@ -389,7 +400,8 @@ impl StageApp {
         if let Some(eng) = &mut self.session {
             if eng.poll_encoder_probe() {
                 self.export_state.invalidate_cache();
-                self.status_notice = Some(format!("Probed FFmpeg: {}", eng.capabilities.ffmpeg_path));
+                self.status_notice =
+                    Some(format!("Probed FFmpeg: {}", eng.capabilities.ffmpeg_path));
                 ctx.request_repaint();
             } else if eng.is_probing_encoders() {
                 ctx.request_repaint();
@@ -1111,7 +1123,7 @@ impl eframe::App for StageApp {
         let palette = Palette::for_preset(self.theme);
         theme::paint_dot_grid_backdrop(ctx, &palette);
 
-        if self.screenshot_path.is_none() {
+        if self.screenshot_path.is_none() && self.benchmark.is_none() {
             self.updater.auto_check(ctx);
         }
         self.handle_shortcuts(ctx);
@@ -1335,7 +1347,12 @@ impl eframe::App for StageApp {
                             );
                             theme::term_badge_bordered(
                                 ui,
-                                concat!("v", env!("CARGO_PKG_VERSION")),
+                                concat!(
+                                    "v",
+                                    env!("CARGO_PKG_VERSION"),
+                                    " ",
+                                    env!("STAGE_REVISION")
+                                ),
                                 palette.ink_muted,
                                 palette.bg,
                                 palette.border,
@@ -1368,7 +1385,8 @@ impl eframe::App for StageApp {
                                 let (loaded, target) = eng.world_loading_progress();
                                 let streaming = eng.is_streaming();
                                 if streaming && target > 0 {
-                                    let frac = (loaded as f32 / target.max(1) as f32).clamp(0.0, 1.0);
+                                    let frac =
+                                        (loaded as f32 / target.max(1) as f32).clamp(0.0, 1.0);
                                     theme::progress_bar(
                                         ui,
                                         &palette,
@@ -1491,18 +1509,21 @@ impl eframe::App for StageApp {
                             {
                                 dismiss = true;
                             }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&msg)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(palette.focus),
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&msg)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(palette.focus),
+                                        )
+                                        .truncate(),
                                     )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&msg);
-                            });
+                                    .on_hover_text(&msg);
+                                },
+                            );
                         });
                     });
                 });
@@ -1674,11 +1695,7 @@ impl eframe::App for StageApp {
                             InspectorAction::RemoveWorld => {
                                 let mut project = self.project.clone();
                                 project.saved_world = None;
-                                self.switch_project(
-                                    project,
-                                    self.project_file_path.clone(),
-                                    false,
-                                );
+                                self.switch_project(project, self.project_file_path.clone(), false);
                             }
                         }
                     }
@@ -1861,7 +1878,8 @@ impl eframe::App for StageApp {
             ) {
                 let target = glam::Vec3::new(x, y, z);
                 let forward = cam.forward();
-                self.viewport.jump_to_target(target, target + forward * 32.0);
+                self.viewport
+                    .jump_to_target(target, target + forward * 32.0);
                 self.status_notice = Some(format!("Teleported to ({x:.0}, {y:.0}, {z:.0})"));
                 ctx.request_repaint();
             }
@@ -1869,23 +1887,31 @@ impl eframe::App for StageApp {
 
         // 9. Live Performance Monitor overlay
         if self.show_perf_monitor {
-            let (render_ms, upload_ms, pending_mesh, pending_upload, pt_progress, pt_ias_ms, pt_trace_ms, pt_denoise_ms) =
-                if let Some(eng) = &self.session {
-                    let r = eng.renderer.lock();
-                    let pt_s = r.pt_stats().unwrap_or_default();
-                    (
-                        r.last_render_ms(),
-                        eng.last_upload_ms(),
-                        eng.world_pending_mesh_jobs(),
-                        eng.pending_upload_count(),
-                        r.pt_progress(),
-                        pt_s.ias_ms,
-                        pt_s.trace_ms,
-                        pt_s.denoise_ms,
-                    )
-                } else {
-                    (0.0, 0.0, 0, 0, None, 0.0, 0.0, 0.0)
-                };
+            let (
+                render_ms,
+                upload_ms,
+                pending_mesh,
+                pending_upload,
+                pt_progress,
+                pt_ias_ms,
+                pt_trace_ms,
+                pt_denoise_ms,
+            ) = if let Some(eng) = &self.session {
+                let r = eng.renderer.lock();
+                let pt_s = r.pt_stats().unwrap_or_default();
+                (
+                    r.last_render_ms(),
+                    eng.last_upload_ms(),
+                    eng.world_pending_mesh_jobs(),
+                    eng.pending_upload_count(),
+                    r.pt_progress(),
+                    pt_s.ias_ms,
+                    pt_s.trace_ms,
+                    pt_s.denoise_ms,
+                )
+            } else {
+                (0.0, 0.0, 0, 0, None, 0.0, 0.0, 0.0)
+            };
             let tel = &self.project.telemetry;
             let snap = PerfSnapshot {
                 fps: tel.fps,
@@ -1916,7 +1942,11 @@ impl eframe::App for StageApp {
         }
 
         // 10. Automated Screenshot Capture Lifecycle
-        self.process_screenshot_lifecycle(ctx);
+        if let Some(benchmark) = &mut self.benchmark {
+            benchmark.tick(ctx, self.session.as_ref(), &self.project);
+        } else {
+            self.process_screenshot_lifecycle(ctx);
+        }
     }
 }
 
@@ -1954,7 +1984,19 @@ fn main() -> eframe::Result<()> {
         .nth(1)
         .is_some_and(|arg| arg == "--version")
     {
-        println!("Stage {}", env!("CARGO_PKG_VERSION"));
+        // Release packaging checks the short form verbatim.
+        if std::env::args_os()
+            .nth(2)
+            .is_some_and(|arg| arg == "--verbose")
+        {
+            println!(
+                "Stage {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("STAGE_REVISION")
+            );
+        } else {
+            println!("Stage {}", env!("CARGO_PKG_VERSION"));
+        }
         return Ok(());
     }
 
@@ -2019,9 +2061,9 @@ fn dir_has_mca(dir: &Path) -> bool {
         .flatten()
         .flatten()
         .any(|e| {
-            e.file_name().to_str().is_some_and(|n| {
-                n.starts_with("r.") && n.ends_with(".mca")
-            })
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("r.") && n.ends_with(".mca"))
         })
 }
 

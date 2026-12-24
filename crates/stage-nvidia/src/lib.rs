@@ -61,8 +61,17 @@ fn ensure_cuda_driver_present() -> Result<()> {
             }
             // "nvcuda.dll\0" in UTF-16
             const NVCUDA_W: [u16; 11] = [
-                b'n' as u16, b'v' as u16, b'c' as u16, b'u' as u16, b'd' as u16,
-                b'a' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+                b'n' as u16,
+                b'v' as u16,
+                b'c' as u16,
+                b'u' as u16,
+                b'd' as u16,
+                b'a' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
             ];
             let h = unsafe { LoadLibraryW(NVCUDA_W.as_ptr()) };
             if h.is_null() {
@@ -101,11 +110,23 @@ impl NvidiaContext {
         ensure_cuda_driver_present()?;
         let ptx = std::fs::read(env!("STAGE_OPTIX_PTX"))?;
         let mut err = [0u8; 512];
-        let luid_ptr = adapter_luid.as_ref().map_or(std::ptr::null(), |l| l.as_ptr());
+        let luid_ptr = adapter_luid
+            .as_ref()
+            .map_or(std::ptr::null(), |l| l.as_ptr());
         let ptr = unsafe {
-            ffi::nv_context_create(luid_ptr, ptx.as_ptr(), ptx.len(), err.as_mut_ptr(), err.len())
+            ffi::nv_context_create(
+                luid_ptr,
+                ptx.as_ptr(),
+                ptx.len(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
         };
-        anyhow::ensure!(!ptr.is_null(), "nv_context_create failed: {}", err_str(&err));
+        anyhow::ensure!(
+            !ptr.is_null(),
+            "nv_context_create failed: {}",
+            err_str(&err)
+        );
         Ok(Self { ptr })
     }
 
@@ -133,14 +154,19 @@ impl NvidiaContext {
                 err.len(),
             )
         };
-        anyhow::ensure!(rc == 0, "nv_ray_scene_upsert_chunk failed: {}", err_str(&err));
+        anyhow::ensure!(
+            rc == 0,
+            "nv_ray_scene_upsert_chunk failed: {}",
+            err_str(&err)
+        );
         Ok(ms)
     }
 
     pub fn build_ias(&mut self) -> Result<f64> {
         let mut ms = 0.0;
         let mut err = [0u8; 512];
-        let rc = unsafe { ffi::nv_ray_scene_build_ias(self.ptr, &mut ms, err.as_mut_ptr(), err.len()) };
+        let rc =
+            unsafe { ffi::nv_ray_scene_build_ias(self.ptr, &mut ms, err.as_mut_ptr(), err.len()) };
         anyhow::ensure!(rc == 0, "nv_ray_scene_build_ias failed: {}", err_str(&err));
         Ok(ms)
     }
@@ -261,9 +287,8 @@ impl OptixPathTracer {
         ensure_cuda_driver_present()?;
         let ptx = std::fs::read(env!("STAGE_OPTIX_PT_PTX"))?;
         let mut err = [0u8; 512];
-        let ptr = unsafe {
-            ffi::nv_pt_create(ptx.as_ptr(), ptx.len(), err.as_mut_ptr(), err.len())
-        };
+        let ptr =
+            unsafe { ffi::nv_pt_create(ptx.as_ptr(), ptx.len(), err.as_mut_ptr(), err.len()) };
         anyhow::ensure!(!ptr.is_null(), "nv_pt_create failed: {}", err_str(&err));
         Ok(Self { ptr })
     }
@@ -290,10 +315,8 @@ impl Drop for OptixPathTracer {
 #[cfg(feature = "optix-cuda")]
 fn flatten_mat4(m: [[f32; 4]; 4]) -> [f32; 16] {
     [
-        m[0][0], m[0][1], m[0][2], m[0][3],
-        m[1][0], m[1][1], m[1][2], m[1][3],
-        m[2][0], m[2][1], m[2][2], m[2][3],
-        m[3][0], m[3][1], m[3][2], m[3][3],
+        m[0][0], m[0][1], m[0][2], m[0][3], m[1][0], m[1][1], m[1][2], m[1][3], m[2][0], m[2][1],
+        m[2][2], m[2][3], m[3][0], m[3][1], m[3][2], m[3][3],
     ]
 }
 
@@ -335,7 +358,10 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
         Ok(())
     }
 
-    fn upload_entities(&mut self, entities: &stage_render::path_tracing::EntityUpload<'_>) -> Result<()> {
+    fn upload_entities(
+        &mut self,
+        entities: &stage_render::path_tracing::EntityUpload<'_>,
+    ) -> Result<()> {
         const SKIN_BYTES: usize = 64 * 64 * 4;
         let (skin_ptr, skin_count) = match entities.skin_atlas_rgba {
             Some(bytes)
@@ -499,7 +525,9 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
 #[cfg(all(test, feature = "optix-cuda"))]
 mod pt_tests {
     use super::*;
-    use stage_render::{AtlasUpload, ChunkMeshUpload, MeshKind, PathTracerBackend, PathTracerConfig, TerrainVertex};
+    use stage_render::{
+        AtlasUpload, ChunkMeshUpload, MeshKind, PathTracerBackend, PathTracerConfig, TerrainVertex,
+    };
     use std::time::Instant;
 
     #[test]
@@ -519,28 +547,79 @@ mod pt_tests {
                 let ox = (cx * 16) as f32;
                 let oz = (cz * 16) as f32;
                 let verts = vec![
-                    TerrainVertex { pos: [ox, 64.0, oz], normal_ao_light: 0, uv_tile: [0.0, 0.0, 1.0], tint_emissive: 0x00FF_FFFF },
-                    TerrainVertex { pos: [ox + 16.0, 64.0, oz], normal_ao_light: 0, uv_tile: [1.0, 0.0, 1.0], tint_emissive: 0x00FF_FFFF },
-                    TerrainVertex { pos: [ox + 16.0, 64.0, oz + 16.0], normal_ao_light: 0, uv_tile: [1.0, 1.0, 1.0], tint_emissive: 0x00FF_FFFF },
-                    TerrainVertex { pos: [ox, 64.0, oz + 16.0], normal_ao_light: 0, uv_tile: [0.0, 1.0, 1.0], tint_emissive: 0x00FF_FFFF },
+                    TerrainVertex {
+                        pos: [ox, 64.0, oz],
+                        normal_ao_light: 0,
+                        uv_tile: [0.0, 0.0, 1.0],
+                        tint_emissive: 0x00FF_FFFF,
+                    },
+                    TerrainVertex {
+                        pos: [ox + 16.0, 64.0, oz],
+                        normal_ao_light: 0,
+                        uv_tile: [1.0, 0.0, 1.0],
+                        tint_emissive: 0x00FF_FFFF,
+                    },
+                    TerrainVertex {
+                        pos: [ox + 16.0, 64.0, oz + 16.0],
+                        normal_ao_light: 0,
+                        uv_tile: [1.0, 1.0, 1.0],
+                        tint_emissive: 0x00FF_FFFF,
+                    },
+                    TerrainVertex {
+                        pos: [ox, 64.0, oz + 16.0],
+                        normal_ao_light: 0,
+                        uv_tile: [0.0, 1.0, 1.0],
+                        tint_emissive: 0x00FF_FFFF,
+                    },
                     // Emissive quad
-                    TerrainVertex { pos: [ox + 4.0, 66.0, oz + 4.0], normal_ao_light: 0, uv_tile: [0.0, 0.0, 2.0], tint_emissive: 0xFFFF_AA44 },
-                    TerrainVertex { pos: [ox + 5.0, 66.0, oz + 4.0], normal_ao_light: 0, uv_tile: [1.0, 0.0, 2.0], tint_emissive: 0xFFFF_AA44 },
-                    TerrainVertex { pos: [ox + 5.0, 66.0, oz + 5.0], normal_ao_light: 0, uv_tile: [1.0, 1.0, 2.0], tint_emissive: 0xFFFF_AA44 },
-                    TerrainVertex { pos: [ox + 4.0, 66.0, oz + 5.0], normal_ao_light: 0, uv_tile: [0.0, 1.0, 2.0], tint_emissive: 0xFFFF_AA44 },
+                    TerrainVertex {
+                        pos: [ox + 4.0, 66.0, oz + 4.0],
+                        normal_ao_light: 0,
+                        uv_tile: [0.0, 0.0, 2.0],
+                        tint_emissive: 0xFFFF_AA44,
+                    },
+                    TerrainVertex {
+                        pos: [ox + 5.0, 66.0, oz + 4.0],
+                        normal_ao_light: 0,
+                        uv_tile: [1.0, 0.0, 2.0],
+                        tint_emissive: 0xFFFF_AA44,
+                    },
+                    TerrainVertex {
+                        pos: [ox + 5.0, 66.0, oz + 5.0],
+                        normal_ao_light: 0,
+                        uv_tile: [1.0, 1.0, 2.0],
+                        tint_emissive: 0xFFFF_AA44,
+                    },
+                    TerrainVertex {
+                        pos: [ox + 4.0, 66.0, oz + 5.0],
+                        normal_ao_light: 0,
+                        uv_tile: [0.0, 1.0, 2.0],
+                        tint_emissive: 0xFFFF_AA44,
+                    },
                 ];
                 let inds = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
-                pt.upsert_chunk(&ChunkMeshUpload {
+                let upload = ChunkMeshUpload {
                     cx,
                     cz,
                     kind: MeshKind::Full,
                     aabb_min: [ox, 64.0, oz],
                     aabb_max: [ox + 16.0, 66.0, oz + 16.0],
-                    opaque: stage_render::MeshBufferData { vertices: verts, indices: inds },
+                    opaque: stage_render::MeshBufferData {
+                        vertices: verts,
+                        indices: inds,
+                    },
                     cutout: Default::default(),
                     translucent: Default::default(),
-                })
-                .expect("upsert_chunk");
+                };
+                if count == 0 {
+                    // Invalidate queued builds before their compaction fence.
+                    pt.upsert_chunk(&upload).unwrap();
+                    pt.upsert_chunk(&upload).unwrap();
+                    pt.remove_chunk(cx, cz);
+                    pt.upsert_chunk(&upload).unwrap();
+                    pt.clear_chunks();
+                }
+                pt.upsert_chunk(&upload).expect("upsert_chunk");
                 count += 1;
             }
         }
@@ -556,7 +635,12 @@ mod pt_tests {
             &stage_types::WindSettings::default(),
             &stage_types::ParticleSettings::default(),
         );
-        eprintln!("particle mesh: {} quads ({} verts, {} inds)", particles.particle_count, particles.vertices.len(), particles.indices.len());
+        eprintln!(
+            "particle mesh: {} quads ({} verts, {} inds)",
+            particles.particle_count,
+            particles.vertices.len(),
+            particles.indices.len()
+        );
         pt.upload_entities(&stage_render::path_tracing::EntityUpload {
             vertices: &particles.vertices,
             indices: &particles.indices,
@@ -572,8 +656,16 @@ mod pt_tests {
         let w = 1280u32;
         let h = 720u32;
         let mut out = vec![0u16; (w * h * 4) as usize];
-        let proj = glam::Mat4::perspective_infinite_reverse_rh(60f32.to_radians(), w as f32 / h as f32, 0.2);
-        let view = glam::Mat4::look_at_rh(glam::Vec3::new(0.0, 88.0, 48.0), glam::Vec3::new(0.0, 64.0, 0.0), glam::Vec3::Y);
+        let proj = glam::Mat4::perspective_infinite_reverse_rh(
+            60f32.to_radians(),
+            w as f32 / h as f32,
+            0.2,
+        );
+        let view = glam::Mat4::look_at_rh(
+            glam::Vec3::new(0.0, 88.0, 48.0),
+            glam::Vec3::new(0.0, 64.0, 0.0),
+            glam::Vec3::Y,
+        );
         let vp = proj * view;
         let inv_vp = vp.inverse();
 
@@ -634,8 +726,13 @@ mod pt_tests {
             accumulate: false,
         };
         let t0 = Instant::now();
-        let st0 = pt.render_frame(w, h, &params, &cfg0, &mut out).expect("frame 0");
-        eprintln!("frame 0 (upscale2x+temporal): {:?} stats={st0:?}", t0.elapsed());
+        let st0 = pt
+            .render_frame(w, h, &params, &cfg0, &mut out)
+            .expect("frame 0");
+        eprintln!(
+            "frame 0 (upscale2x+temporal): {:?} stats={st0:?}",
+            t0.elapsed()
+        );
 
         // Frame 1: progressive accumulation frame (full-res, accumulate=true, denoise=false)
         let cfg1 = PathTracerConfig {
@@ -649,8 +746,13 @@ mod pt_tests {
             accumulate: true,
         };
         let t1 = Instant::now();
-        let st1 = pt.render_frame(w, h, &params, &cfg1, &mut out).expect("frame 1");
-        eprintln!("frame 1 (progressive accum): {:?} stats={st1:?}", t1.elapsed());
+        let st1 = pt
+            .render_frame(w, h, &params, &cfg1, &mut out)
+            .expect("frame 1");
+        eprintln!(
+            "frame 1 (progressive accum): {:?} stats={st1:?}",
+            t1.elapsed()
+        );
 
         // Frame 2: progressive accumulation frame 2
         let cfg2 = PathTracerConfig {
@@ -664,10 +766,19 @@ mod pt_tests {
             accumulate: true,
         };
         let t2 = Instant::now();
-        let st2 = pt.render_frame(w, h, &params, &cfg2, &mut out).expect("frame 2");
-        eprintln!("frame 2 (progressive accum): {:?} stats={st2:?}", t2.elapsed());
+        let st2 = pt
+            .render_frame(w, h, &params, &cfg2, &mut out)
+            .expect("frame 2");
+        eprintln!(
+            "frame 2 (progressive accum): {:?} stats={st2:?}",
+            t2.elapsed()
+        );
 
         let nonzero = out.iter().filter(|&&v| v != 0).count();
-        assert!(nonzero > out.len() / 2, "expected mostly non-zero pixels, got {nonzero}/{}", out.len());
+        assert!(
+            nonzero > out.len() / 2,
+            "expected mostly non-zero pixels, got {nonzero}/{}",
+            out.len()
+        );
     }
 }

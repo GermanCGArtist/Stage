@@ -353,6 +353,48 @@ mod tests {
         assert_eq!(stats.lod_meshes, 3);
         assert!(stats.vram_estimated_bytes > 0);
         assert!(stats.ram_used_bytes > 0);
+
+        mgr.set_registry(synthetic_registry());
+        mgr.flush_sync(Vec3::ZERO);
+        assert_eq!(mgr.stats().total_vertices, stats.total_vertices);
+        let removed = mgr.flush_sync(Vec3::new(1600.0, 0.0, 0.0));
+        assert_eq!(removed.removals.len(), 4);
+        assert_eq!(mgr.stats().vram_estimated_bytes, 0);
+        assert_eq!(mgr.stats().total_indices, 0);
+    }
+
+    #[test]
+    fn radius_64_backlog_drains_without_repeated_full_scans() {
+        let settings = WorldRenderSettings {
+            render_distance_chunks: 64,
+            near_detail_chunks: 4,
+            distant_horizons_lods: true,
+            keep_unloaded_chunks: true,
+            lod_quality: 3,
+            vram_budget_mb: 4096,
+            ram_budget_mb: 4096,
+            worker_threads: 4,
+            shadow_resolution: 2048,
+            msaa_samples: 1,
+        };
+        let mut mgr = WorldMeshManager::new(synthetic_registry(), settings);
+        for cx in -64..=64 {
+            mgr.insert_chunk(flat_chunk(cx, 0, 1, 1));
+        }
+        mgr.schedule_and_poll(Vec3::ZERO, 0);
+        assert_eq!(mgr.pending_mesh_jobs(), 129);
+        let scans = mgr.full_scan_count();
+        let mut seen = std::collections::HashSet::new();
+        let start = std::time::Instant::now();
+        while mgr.has_pending_work() {
+            for up in mgr.schedule_and_poll(Vec3::ZERO, 16).uploads {
+                assert!(seen.insert((up.cx, up.cz)));
+            }
+            assert!(start.elapsed().as_secs() < 15);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(seen.len(), 129);
+        assert_eq!(mgr.full_scan_count(), scans);
     }
 
     #[test]

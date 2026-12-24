@@ -32,9 +32,10 @@ use stage_replay::{
 use stage_types::{
     CameraPose, ClipSourceKind, SceneVisibility, StageProject, output_time_to_replay_tick,
 };
-use stage_world::{PreparedChunk, SavedWorld, WorldMeshManager, WorldMeshUpdates};
+use stage_world::{PreparedChunk, SavedWorld, WorldMeshManager};
 use tracing::{info, warn};
 
+use crate::live_world::LiveWorld;
 use crate::offscreen_scene::{FrameAdjustments, FrameSampling, OffscreenScene};
 
 /// Converts `stage_assets::TextureAtlas` into `stage_render::AtlasUpload`.
@@ -221,6 +222,7 @@ struct PreparedReplayDelta {
 /// boundary, avoiding per-frame `hypot()` sorting and O(M*N) `Vec::retain` pruning.
 #[derive(Default)]
 struct PendingGpuUploads {
+    bytes: usize,
     entries: HashMap<ChunkUploadKey, ChunkMeshUpload>,
     order: Vec<ChunkUploadKey>,
     last_sort_cam_chunk: Option<(i32, i32)>,
@@ -240,6 +242,7 @@ impl PendingGpuUploads {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.bytes = 0;
         self.order.clear();
         self.last_sort_cam_chunk = None;
         self.dirty = false;
@@ -247,14 +250,18 @@ impl PendingGpuUploads {
 
     fn insert(&mut self, upload: ChunkMeshUpload) {
         let key = (upload.cx, upload.cz, upload.kind);
-        if self.entries.insert(key, upload).is_none() {
+        self.bytes += upload.mesh_bytes();
+        if let Some(old) = self.entries.insert(key, upload) {
+            self.bytes -= old.mesh_bytes();
+        } else {
             self.order.push(key);
             self.dirty = true;
         }
     }
 
     fn remove(&mut self, key: &ChunkUploadKey) {
-        if self.entries.remove(key).is_some() {
+        if let Some(old) = self.entries.remove(key) {
+            self.bytes -= old.mesh_bytes();
             // Stale keys in `order` are skipped lazily in `pop_nearest` and pruned on re-sort.
             self.dirty = true;
         }
@@ -291,6 +298,7 @@ impl PendingGpuUploads {
         self.ensure_sorted(cam_chunk);
         while let Some(key) = self.order.pop() {
             if let Some(upload) = self.entries.remove(&key) {
+                self.bytes -= upload.mesh_bytes();
                 return Some(upload);
             }
         }
@@ -346,7 +354,8 @@ pub struct SessionEngine {
 
     // Active real-replay async session state (None when in synthetic Demo Citadel mode)
     stream: Option<AsyncReplayStream>,
-    world: Option<WorldMeshManager>,
+    world: Option<LiveWorld>,
+    live_pt: Option<bool>,
     pending_gpu_uploads: PendingGpuUploads,
     cached_assets: Option<(String, Arc<TextureAtlas>, Arc<BlockRegistryVisuals>)>,
     skin_bank: PlayerSkinBank,
@@ -356,7 +365,7 @@ pub struct SessionEngine {
     live_local_player: Option<LocalPlayerPov>,
     live_world_tod_hours: Option<f32>,
     live_rain_level: f32,
-    last_world_settings_sig: (u32, u32, bool, bool, u32, u32, u32),
+    last_world_settings_sig: (u32, u32, bool, bool, u32, u32, u32, u8),
 
     // FPS tracking
     last_frame_instant: Instant,
@@ -396,6 +405,7 @@ impl SessionEngine {
             encoder_probe_rx,
             stream: None,
             world: None,
+            live_pt: None,
             pending_gpu_uploads: PendingGpuUploads::default(),
             cached_assets: None,
             skin_bank,
@@ -405,7 +415,7 @@ impl SessionEngine {
             live_local_player: None,
             live_world_tod_hours: None,
             live_rain_level: 0.0,
-            last_world_settings_sig: (0, 0, false, false, 0, 0, 0),
+            last_world_settings_sig: (0, 0, false, false, 0, 0, 0, 0),
             last_frame_instant: Instant::now(),
             smoothed_fps: 120.0,
             last_upload_ms: 0.0,
@@ -429,9 +439,7 @@ impl SessionEngine {
         if !self.pending_gpu_uploads.is_empty() {
             return true;
         }
-        self.world
-            .as_ref()
-            .is_some_and(WorldMeshManager::has_pending_work)
+        self.world.as_ref().is_some_and(LiveWorld::active)
     }
 
     pub fn is_exporting(&self) -> bool {
@@ -470,30 +478,26 @@ impl SessionEngine {
 
     /// Returns `(loaded_chunks, target_chunks)` for world streaming progress UI.
     pub fn world_loading_progress(&self) -> (usize, usize) {
-        self.world
-            .as_ref()
-            .map_or((0, 0), WorldMeshManager::loading_progress)
+        self.world.as_ref().map_or((0, 0), LiveWorld::progress)
     }
 
     /// Number of background chunk meshing jobs still in flight.
     pub fn world_pending_mesh_jobs(&self) -> usize {
-        self.world
-            .as_ref()
-            .map_or(0, WorldMeshManager::pending_mesh_jobs)
+        self.world.as_ref().map_or(0, LiveWorld::pending)
     }
 
     /// Saved `.mca` region coordinates `(rx, rz)` discovered in the open world.
     pub fn world_saved_region_coords(&self) -> Vec<(i32, i32)> {
         self.world
             .as_ref()
-            .map_or_else(Vec::new, WorldMeshManager::saved_region_coords)
+            .map_or_else(Vec::new, |w| w.read(WorldMeshManager::saved_region_coords))
     }
 
     /// Summary of loaded chunks `(cx, cz, surface_y)` for minimap rendering.
     pub fn world_loaded_chunk_summary(&self) -> Vec<(i32, i32, i16)> {
         self.world
             .as_ref()
-            .map_or_else(Vec::new, WorldMeshManager::loaded_chunk_summary)
+            .map_or_else(Vec::new, |w| w.read(WorldMeshManager::loaded_chunk_summary))
     }
 
     /// Non-blocking poll for a completed background FFmpeg/encoder probe.
@@ -617,7 +621,7 @@ impl SessionEngine {
     /// Computes `(camera_pos, look_target)` framing the loaded world cleanly.
     pub fn world_frame_camera_pose(&self) -> (Vec3, Vec3) {
         if let Some(world) = &self.world
-            && let Some((bmin, bmax)) = world.store().world_bounds()
+            && let Some((bmin, bmax)) = world.read(|w| w.store().world_bounds())
         {
             let vmin = Vec3::new(bmin[0] as f32, bmin[1] as f32, bmin[2] as f32);
             let vmax = Vec3::new(bmax[0] as f32, bmax[1] as f32, bmax[2] as f32);
@@ -642,7 +646,7 @@ impl SessionEngine {
             );
         }
         if let Some(w) = &self.world
-            && let Some(c) = w.store().world_center().or_else(|| w.saved_spawn())
+            && let Some(c) = w.read(|w| w.store().world_center().or_else(|| w.saved_spawn()))
         {
             return c;
         }
@@ -717,15 +721,8 @@ impl SessionEngine {
     pub fn reload_resource_packs(&mut self, project: &StageProject) -> Result<String> {
         let extra_packs = enabled_extra_pack_paths(project);
         let (_, visuals) = self.ensure_assets_loaded(&project.mc_version, &extra_packs, true)?;
-        let cam = self.world_spawn_or_center();
-        let updates = if let Some(world) = &mut self.world {
-            world.set_registry(visuals);
-            Some(world.flush_sync(cam))
-        } else {
-            None
-        };
-        if let Some(upd) = updates {
-            self.apply_mesh_updates_immediate(upd, cam);
+        if let Some(world) = &self.world {
+            world.edit(|w| w.set_registry(visuals));
         }
         Ok(format!(
             "Reloaded {} overlay pack(s) over MC {}",
@@ -798,15 +795,8 @@ impl SessionEngine {
             self.live_local_player = None;
             self.live_world_tod_hours = None;
             self.live_rain_level = 0.0;
-            if let Some((mut world, anchor)) = saved_world {
-                let updates = world.flush_sync(anchor);
-                {
-                    let mut renderer = self.renderer.lock();
-                    renderer.clear_chunks();
-                    renderer.set_vram_budget_mb(project.world.vram_budget_mb);
-                }
-                self.apply_mesh_updates_immediate(updates, anchor);
-                self.world = Some(world);
+            if let Some((world, anchor)) = saved_world {
+                self.start_live_world(world, anchor)?;
                 return Ok(format!(
                     "Opened Minecraft world · MC {}",
                     project.mc_version
@@ -876,12 +866,12 @@ impl SessionEngine {
         )
         .floor() as u64;
 
-        let delta = player
+        let mut delta = player
             .seek_to_tick(target_tick)
             .context("Failed to decode initial replay frame")?;
 
-        world.apply_frame_delta(&delta);
-        self.live_entities = delta.entities.clone();
+        world.take_frame_delta(&mut delta);
+        self.live_entities = delta.entities;
         self.live_local_player = delta.local_player;
         self.live_world_tod_hours = Some(mc_ticks_to_hours(delta.time_of_day_ticks));
         self.live_rain_level = delta.rain_level;
@@ -905,23 +895,11 @@ impl SessionEngine {
             recenter_cameras_around(project, anchor);
         }
 
-        // Synchronously mesh all initially loaded chunks so frame 1 is populated cleanly!
-        world.load_saved_world_sync(anchor, 12, || false);
-        let updates = world.flush_sync(anchor);
-        self.pending_gpu_uploads.clear();
-        {
-            let mut r = self.renderer.lock();
-            r.clear_chunks();
-            r.set_vram_budget_mb(project.world.vram_budget_mb);
-        }
-        self.apply_mesh_updates_immediate(updates, anchor);
-
-        let stats = world.stats();
+        let loaded = world.store().chunk_count();
+        self.start_live_world(world, anchor)?;
         let clip_count = player.clip_count();
-        let mut summary = format!(
-            "Loaded {clip_count} clip(s) · {} chunks ({} full, {} LOD) · MC {detected_ver}",
-            stats.loaded_chunks, stats.full_meshes, stats.lod_meshes
-        );
+        let mut summary =
+            format!("Loaded {clip_count} clip(s) · {loaded} chunks · MC {detected_ver}",);
         if skipped > 0 {
             use std::fmt::Write as _;
             let _ = write!(summary, " | {skipped} unreadable clip(s) disabled");
@@ -933,49 +911,58 @@ impl SessionEngine {
 
         // Move the initialized player onto the dedicated non-blocking background streamer,
         // running `PreparedChunk::prepare_all` inside the worker thread!
-        self.stream = Some(AsyncReplayStream::spawn_with_prepare(player, |mut delta| {
-            let prepared = PreparedChunk::prepare_all(std::mem::take(&mut delta.loaded_chunks));
-            PreparedReplayDelta { delta, prepared }
-        }));
-        self.world = Some(world);
+        self.stream = Some(AsyncReplayStream::spawn_with_prepare(
+            player,
+            |mut delta| {
+                let prepared = PreparedChunk::prepare_all(std::mem::take(&mut delta.loaded_chunks));
+                PreparedReplayDelta { delta, prepared }
+            },
+        ));
         Ok(summary)
     }
 
-    fn apply_mesh_updates_immediate(&self, updates: WorldMeshUpdates, cam_pos: Vec3) {
-        if updates.is_empty() {
-            return;
+    fn start_live_world(&mut self, mut world: WorldMeshManager, anchor: Vec3) -> Result<()> {
+        let budget = world.settings().vram_budget_mb;
+        if let Some(queue) = crate::live_faces::spawn(&self.device, &self.queue) {
+            world.set_face_queue(queue);
         }
-        let mut r = self.renderer.lock();
-        for (cx, cz, kind) in updates.removals {
-            r.remove_chunk_kind(cx, cz, convert_mesh_kind(kind));
-        }
-        for up in updates.uploads {
-            r.upload_chunk(&self.device, convert_chunk_upload(up), cam_pos);
-        }
+        self.world = Some(LiveWorld::spawn(world, anchor)?);
+        self.live_pt = None;
+        self.pending_gpu_uploads.clear();
+        let mut renderer = self.renderer.lock();
+        renderer.clear_chunks();
+        renderer.set_vram_budget_mb(budget);
+        Ok(())
     }
 
     /// Time-budgeted GPU chunk upload drainer, prioritizing chunks closest to the camera.
-    /// Uses an 8 ms / 256-chunk burst budget when a large backlog is queued (e.g. initial load
-    /// or high render distance) and a 6 ms / 128-chunk budget during steady-state streaming.
     fn drain_budgeted_gpu_uploads(&mut self, cam_pos: Vec3) {
         if self.pending_gpu_uploads.is_empty() {
             self.last_upload_ms = 0.0;
             return;
         }
         let backlog = self.pending_gpu_uploads.len();
-        let (max_uploads, budget_secs) = if backlog > 64 {
-            (256usize, 0.008_f32)
-        } else {
-            (128usize, 0.006_f32)
-        };
+        // Estimate how much of a 60 Hz frame is available after rendering.
+        // Allow larger bursts under memory pressure, and retain a minimum
+        // service rate even when path tracing exceeds the frame target.
+        let render_ms = 1000.0 / self.smoothed_fps.max(1.0) - self.last_upload_ms;
+        let pressure = self.pending_gpu_uploads.bytes >= 64 << 20 || backlog >= 512;
+        let (floor, ceiling) = if pressure { (4.0, 12.0) } else { (1.5, 6.0) };
+        let budget_secs = (16.67 - render_ms).clamp(floor, ceiling) * 0.001;
+        let max_uploads = if pressure { 512 } else { 256 };
         let start = Instant::now();
         let mut uploaded = 0usize;
         let mut r = self.renderer.lock();
-        while let Some(up) = self.pending_gpu_uploads.pop_nearest(cam_pos) {
-            r.upload_chunk(&self.device, up, cam_pos);
+        // The OptiX worker builds acceleration structures asynchronously.
+        // Leave excess uploads in our bounded, replaceable priority queue.
+        while r.pending_pt_bytes() < 128 << 20 {
+            let Some(up) = self.pending_gpu_uploads.pop_nearest(cam_pos) else {
+                break;
+            };
+            r.upload_live_chunk(&self.device, up, cam_pos, self.live_pt == Some(true));
             uploaded += 1;
             if uploaded >= max_uploads
-                || (uploaded % 4 == 0 && start.elapsed().as_secs_f32() >= budget_secs)
+                || (uploaded.is_multiple_of(4) && start.elapsed().as_secs_f32() >= budget_secs)
             {
                 break;
             }
@@ -984,7 +971,7 @@ impl SessionEngine {
     }
 
     /// Per-frame studio pump: sends non-blocking coalescing seek requests to `AsyncReplayStream`,
-    /// polls completed deltas, runs O(1)/Rayon `WorldMeshManager`, drains budgeted GPU uploads,
+    /// polls completed deltas and background meshes, drains budgeted GPU uploads,
     /// updates live `RenderTelemetry`, and builds `RenderFrameParams` with sub-tick interpolation.
     pub fn prepare_viewport_frame(
         &mut self,
@@ -1017,6 +1004,7 @@ impl SessionEngine {
             ws.vram_budget_mb,
             ws.ram_budget_mb,
             ws.shadow_resolution,
+            ws.lod_quality,
         );
         if sig != self.last_world_settings_sig {
             self.last_world_settings_sig = sig;
@@ -1025,7 +1013,7 @@ impl SessionEngine {
                 .set_shadow_resolution(&self.device, ws.shadow_resolution);
             self.renderer.lock().set_vram_budget_mb(ws.vram_budget_mb);
             if let Some(world) = &mut self.world {
-                world.update_settings(ws.clone());
+                world.edit(|w| w.update_settings(ws.clone()));
             }
         }
 
@@ -1051,7 +1039,7 @@ impl SessionEngine {
             while let Some(ev) = stream.poll_prepared::<PreparedReplayDelta>() {
                 match ev {
                     Ok(step) => {
-                        world.apply_prepared_delta(&step.delta, step.prepared);
+                        world.edit(|w| w.apply_prepared_delta(&step.delta, step.prepared));
                         self.live_entities = step.delta.entities;
                         if step.delta.local_player.is_some() {
                             self.live_local_player = step.delta.local_player;
@@ -1068,8 +1056,22 @@ impl SessionEngine {
             }
         }
         if let Some(world) = &mut self.world {
-            let updates = world.schedule_and_poll(camera.position, 64);
-            if !updates.is_empty() {
+            let pt = project.look.renderer == stage_types::RenderMode::PathTracing
+                && self.renderer.lock().supports_path_tracing();
+            if self
+                .live_pt
+                .replace(pt)
+                .is_some_and(|previous| previous != pt)
+            {
+                // A renderer change invalidates only GPU geometry. Reuse the
+                // decoded columns and feed the new backend nearest-first.
+                self.renderer.lock().clear_chunks();
+                self.pending_gpu_uploads.clear();
+                world.edit(|w| w.store_mut().mark_all_dirty());
+            }
+            let (stats, batches) = world.poll(camera.position);
+            polled_world_stats = Some(stats);
+            for updates in batches {
                 if !updates.removals.is_empty() {
                     let mut r = self.renderer.lock();
                     for (cx, cz, kind) in updates.removals {
@@ -1082,11 +1084,16 @@ impl SessionEngine {
                     self.pending_gpu_uploads.insert(convert_chunk_upload(up));
                 }
             }
-            polled_world_stats = Some(world.stats());
         }
 
-        // 2. Time-budgeted GPU chunk upload drain (<= 24 uploads or <= 2.5 ms/frame)
+        // 2. Time-budgeted GPU chunk upload drain.
         self.drain_budgeted_gpu_uploads(camera.position);
+        if let Some(world) = &self.world {
+            world.feedback(
+                self.pending_gpu_uploads.len(),
+                self.pending_gpu_uploads.bytes,
+            );
+        }
 
         if let Some(stats) = polled_world_stats {
             let r_stats = self.renderer.lock().stats();
@@ -1313,14 +1320,8 @@ fn recenter_cameras_around(project: &mut StageProject, anchor: Vec3) {
             Vec3::new(6.0, 48.0, 62.0),
             Vec3::new(54.0, 42.0, 38.0),
         ],
-        &[
-            Vec3::new(-28.0, 18.0, 34.0),
-            Vec3::new(24.0, 22.0, 30.0),
-        ],
-        &[
-            Vec3::new(18.0, 14.0, -22.0),
-            Vec3::new(-14.0, 16.0, -18.0),
-        ],
+        &[Vec3::new(-28.0, 18.0, 34.0), Vec3::new(24.0, 22.0, 30.0)],
+        &[Vec3::new(18.0, 14.0, -22.0), Vec3::new(-14.0, 16.0, -18.0)],
     ];
     for (track_idx, track) in project.camera_tracks.iter_mut().enumerate() {
         let offsets = track_offsets[track_idx.min(track_offsets.len() - 1)];

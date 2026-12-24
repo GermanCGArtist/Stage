@@ -666,15 +666,15 @@ struct AsyncFfmpegWriter {
 impl AsyncFfmpegWriter {
     fn spawn(
         mut session: FfmpegSession,
-        width: u32,
-        height: u32,
-        fmt: PixelOutputFormat,
+        spec: &FfmpegCommandSpec,
         total_frames: u64,
-        encoder_name: String,
-        backend: ResolvedBackend,
         started_at: Instant,
         progress_tx: Option<Sender<ExportProgress>>,
     ) -> Self {
+        let (width, height) = (spec.width, spec.height);
+        let fmt = spec.input_pixel_format;
+        let encoder_name = spec.selected_encoder.ffmpeg_encoder.clone();
+        let backend = spec.selected_encoder.backend;
         let frame_bytes = fmt.frame_byte_len(width, height);
         let (tx, rx) = crossbeam_channel::bounded::<WriterFrame>(2);
         let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<Vec<u8>>(3);
@@ -795,12 +795,8 @@ impl VideoExporter {
         let total_frames = cfg.total_frames.max(1);
         let writer = AsyncFfmpegWriter::spawn(
             session,
-            spec.width,
-            spec.height,
-            spec.input_pixel_format,
+            &spec,
             total_frames,
-            spec.selected_encoder.ffmpeg_encoder.clone(),
-            spec.selected_encoder.backend,
             started_at,
             progress_tx.clone(),
         );

@@ -85,7 +85,28 @@ struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) SbtRecord {
 
 struct EmptyData {};
 
+constexpr size_t GAS_BATCH = 16;
+
 struct ChunkLayerGas {
+    // Map entries are stable until erased. Invalidate the slot before
+    // replacing or removing a layer whose compaction is still pending.
+    ChunkLayerGas** batch_slot = nullptr;
+    size_t build_bytes = 0;
+    // All operations for a layer are ordered on this context's stream.
+    // On devices without CUDA memory pools, keep ordinary allocations.
+    cudaStream_t allocation_stream = nullptr;
+    cudaError_t allocate(CUdeviceptr& dst, size_t bytes) {
+        return allocation_stream
+            ? cudaMallocAsync((void**)&dst, bytes, allocation_stream)
+            : cudaMalloc((void**)&dst, bytes);
+    }
+    void release(CUdeviceptr& dst) {
+        if (!dst) return;
+        if (allocation_stream) cudaFreeAsync((void*)dst, allocation_stream);
+        else cudaFree((void*)dst);
+        dst = 0;
+    }
+
     CUdeviceptr d_verts = 0;
     CUdeviceptr d_inds = 0;
     CUdeviceptr d_gas = 0;
@@ -94,9 +115,13 @@ struct ChunkLayerGas {
     uint32_t index_count = 0;
 
     void free_all() {
-        if (d_verts) { cudaFree((void*)d_verts); d_verts = 0; }
-        if (d_inds)  { cudaFree((void*)d_inds);  d_inds = 0; }
-        if (d_gas)   { cudaFree((void*)d_gas);   d_gas = 0; }
+        if (batch_slot) {
+            *batch_slot = nullptr;
+            batch_slot = nullptr;
+        }
+        release(d_verts);
+        d_inds = 0; // Interior pointer in d_verts.
+        release(d_gas);
         handle = 0;
         vertex_count = 0;
         index_count = 0;
@@ -148,6 +173,19 @@ struct StageNvPtContext {
     size_t ias_cap = 0;
     CUdeviceptr d_ias_inst = 0;
     size_t ias_inst_cap = 0;
+    // GAS builds run serially on the context stream. Retain scratch and
+    // the compacted-size word across all layers and chunk replacements.
+    CUdeviceptr d_chunk_tmp = 0;
+    size_t chunk_tmp_cap = 0;
+    CUdeviceptr d_chunk_size = 0;
+    struct BuildSlot {
+        unsigned char* host = nullptr;
+        size_t capacity = 0;
+        ChunkLayerGas* layer = nullptr;
+    };
+    BuildSlot builds[GAS_BATCH]{};
+    size_t build_count = 0;
+    bool use_pool = false;
     CUdeviceptr d_ias_tmp = 0;
     size_t ias_tmp_cap = 0;
     OptixTraversableHandle ias_handle = 0;
@@ -276,6 +314,49 @@ struct StageNvPtContext {
     }
 };
 
+static int32_t ensure_cap(CUdeviceptr& ptr, size_t& cap, size_t needed, char* err_buf, size_t err_cap) {
+    if (needed <= cap) return 0;
+    size_t alloc_sz = std::max(needed, cap * 2);
+    if (ptr) { cudaFree((void*)ptr); ptr = 0; cap = 0; }
+    CHECK_CUDA(cudaMalloc((void**)&ptr, alloc_sz));
+    cap = alloc_sz;
+    return 0;
+}
+
+// Copy all compacted sizes with one stream fence. Each original GAS
+// remains valid until its replacement has been enqueued on the same stream.
+static int32_t finish_builds(StageNvPtContext* ctx, char* err_buf, size_t err_cap) {
+    if (!ctx->build_count) return 0;
+    uint64_t sizes[GAS_BATCH]{};
+    CHECK_CUDA(cudaMemcpyAsync(sizes, (void*)ctx->d_chunk_size,
+                               ctx->build_count * sizeof(uint64_t),
+                               cudaMemcpyDeviceToHost, ctx->stream));
+    CHECK_CUDA(cudaStreamSynchronize(ctx->stream));
+    for (size_t i = 0; i < ctx->build_count; ++i) {
+        auto& slot = ctx->builds[i];
+        auto* layer = slot.layer;
+        if (!layer) continue;
+        layer->batch_slot = nullptr;
+        slot.layer = nullptr;
+        if (!sizes[i] || sizes[i] >= layer->build_bytes) continue;
+        CUdeviceptr dst = 0;
+        if (layer->allocate(dst, sizes[i]) != cudaSuccess) continue;
+        OptixTraversableHandle compacted = 0;
+        OptixResult result = optixAccelCompact(ctx->optix_ctx, ctx->stream,
+                                              layer->handle, dst, sizes[i], &compacted);
+        if (result != OPTIX_SUCCESS) {
+            layer->release(dst);
+            write_err(err_buf, err_cap, optixGetErrorString(result));
+            return -1;
+        }
+        layer->release(layer->d_gas);
+        layer->d_gas = dst;
+        layer->handle = compacted;
+    }
+    ctx->build_count = 0;
+    return 0;
+}
+
 static int32_t build_layer_gas(
     StageNvPtContext* ctx,
     const void* verts,
@@ -292,14 +373,34 @@ static int32_t build_layer_gas(
 
     const size_t vbytes = (size_t)vcount * sizeof(PtTerrainVertex);
     const size_t ibytes = (size_t)icount * sizeof(uint32_t);
-    CHECK_CUDA(cudaMalloc((void**)&out.d_verts, vbytes));
-    CHECK_CUDA(cudaMalloc((void**)&out.d_inds, ibytes));
-    CHECK_CUDA(cudaMemcpy((void*)out.d_verts, verts, vbytes, cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy((void*)out.d_inds, inds, ibytes, cudaMemcpyHostToDevice));
+    out.allocation_stream = ctx->use_pool ? ctx->stream : nullptr;
+    CHECK_CUDA(out.allocate(out.d_verts, vbytes + ibytes));
+    out.d_inds = out.d_verts + vbytes;
+    if (ctx->build_count == GAS_BATCH && finish_builds(ctx, err_buf, err_cap) != 0)
+        return -1;
+    auto& slot = ctx->builds[ctx->build_count];
+    const size_t bytes = vbytes + ibytes;
+    // The Rust upload can be dropped on return. Keep at most 64 MiB of
+    // pinned inputs across the ring; exceptional layers use a fenced copy.
+    if (bytes <= 4 * 1024 * 1024 && bytes > slot.capacity) {
+        if (slot.host) cudaFreeHost(slot.host);
+        slot.host = nullptr;
+        slot.capacity = 0;
+        const size_t capacity = (bytes + 65535) & ~size_t(65535);
+        if (cudaMallocHost((void**)&slot.host, capacity) == cudaSuccess)
+            slot.capacity = capacity;
+    }
+    if (bytes <= slot.capacity) {
+        std::memcpy(slot.host, verts, vbytes);
+        std::memcpy(slot.host + vbytes, inds, ibytes);
+        CHECK_CUDA(cudaMemcpyAsync((void*)out.d_verts, slot.host, bytes, cudaMemcpyHostToDevice, ctx->stream));
+    } else {
+        CHECK_CUDA(cudaMemcpyAsync((void*)out.d_verts, verts, vbytes, cudaMemcpyHostToDevice, ctx->stream));
+        CHECK_CUDA(cudaMemcpyAsync((void*)out.d_inds, inds, ibytes, cudaMemcpyHostToDevice, ctx->stream));
+        CHECK_CUDA(cudaStreamSynchronize(ctx->stream));
+    }
 
-    uint32_t flags[1] = {
-        layer == 0 ? OPTIX_GEOMETRY_FLAG_NONE : OPTIX_GEOMETRY_FLAG_NONE
-    };
+    uint32_t flags[1] = { OPTIX_GEOMETRY_FLAG_NONE };
     OptixBuildInput input{};
     input.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
     input.triangleArray.vertexBuffers = &out.d_verts;
@@ -320,70 +421,22 @@ static int32_t build_layer_gas(
     OptixAccelBufferSizes sizes{};
     CHECK_OPTIX(optixAccelComputeMemoryUsage(ctx->optix_ctx, &opts, &input, 1, &sizes));
 
-    CUdeviceptr d_tmp = 0;
-    CUdeviceptr d_uncompacted = 0;
-    CUdeviceptr d_compacted_size = 0;
-    CHECK_CUDA(cudaMalloc((void**)&d_tmp, sizes.tempSizeInBytes));
-    CHECK_CUDA(cudaMalloc((void**)&d_uncompacted, sizes.outputSizeInBytes));
-    CHECK_CUDA(cudaMalloc((void**)&d_compacted_size, sizeof(uint64_t)));
-
+    if (ensure_cap(ctx->d_chunk_tmp, ctx->chunk_tmp_cap, sizes.tempSizeInBytes, err_buf, err_cap) != 0)
+        return -1;
+    if (!ctx->d_chunk_size) {
+        CHECK_CUDA(cudaMalloc((void**)&ctx->d_chunk_size, GAS_BATCH * sizeof(uint64_t)));
+    }
+    out.build_bytes = sizes.outputSizeInBytes;
+    CHECK_CUDA(out.allocate(out.d_gas, out.build_bytes));
     OptixAccelEmitDesc emit{};
     emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
-    emit.result = d_compacted_size;
-
-    OptixResult res = optixAccelBuild(
-        ctx->optix_ctx,
-        ctx->stream,
-        &opts,
-        &input,
-        1,
-        d_tmp,
-        sizes.tempSizeInBytes,
-        d_uncompacted,
-        sizes.outputSizeInBytes,
-        &out.handle,
-        &emit,
-        1);
-    cudaFree((void*)d_tmp);
-    if (res != OPTIX_SUCCESS) {
-        cudaFree((void*)d_uncompacted);
-        cudaFree((void*)d_compacted_size);
-        out.free_all();
-        write_err(err_buf, err_cap, std::string("optixAccelBuild(GAS): ") + optixGetErrorString(res));
-        return -1;
-    }
-
-    uint64_t compacted_size = 0;
-    cudaError_t cpy_err = cudaMemcpyAsync(&compacted_size, (void*)d_compacted_size, sizeof(uint64_t), cudaMemcpyDeviceToHost, ctx->stream);
-    cudaStreamSynchronize(ctx->stream);
-    cudaFree((void*)d_compacted_size);
-
-    if (cpy_err == cudaSuccess && compacted_size > 0 && compacted_size < sizes.outputSizeInBytes) {
-        CUdeviceptr d_compacted = 0;
-        if (cudaMalloc((void**)&d_compacted, compacted_size) == cudaSuccess) {
-            OptixTraversableHandle compacted_handle = 0;
-            OptixResult cres = optixAccelCompact(
-                ctx->optix_ctx,
-                ctx->stream,
-                out.handle,
-                d_compacted,
-                compacted_size,
-                &compacted_handle);
-            if (cres == OPTIX_SUCCESS) {
-                cudaStreamSynchronize(ctx->stream);
-                cudaFree((void*)d_uncompacted);
-                out.d_gas = d_compacted;
-                out.handle = compacted_handle;
-            } else {
-                cudaFree((void*)d_compacted);
-                out.d_gas = d_uncompacted;
-            }
-        } else {
-            out.d_gas = d_uncompacted;
-        }
-    } else {
-        out.d_gas = d_uncompacted;
-    }
+    emit.result = ctx->d_chunk_size + ctx->build_count * sizeof(uint64_t);
+    CHECK_OPTIX(optixAccelBuild(
+        ctx->optix_ctx, ctx->stream, &opts, &input, 1, ctx->d_chunk_tmp,
+        sizes.tempSizeInBytes, out.d_gas, out.build_bytes, &out.handle, &emit, 1));
+    slot.layer = &out;
+    out.batch_slot = &slot.layer;
+    ++ctx->build_count;
     out.vertex_count = vcount;
     out.index_count = icount;
     return 0;
@@ -527,6 +580,11 @@ extern "C" StageNvPtContext* nv_pt_create(
     auto* ctx = new StageNvPtContext();
     cuCtxGetCurrent(&ctx->cu_ctx);
     cudaStreamCreate(&ctx->stream);
+    int device = 0, supported = 0;
+    if (cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, device) == cudaSuccess) {
+        ctx->use_pool = supported != 0;
+    }
     cudaEventCreate(&ctx->ev_start);
     cudaEventCreate(&ctx->ev_after_trace);
     cudaEventCreate(&ctx->ev_after_denoise);
@@ -777,10 +835,14 @@ extern "C" void nv_pt_destroy(StageNvPtContext* ctx) {
 
     if (ctx->d_ias) { cudaFree((void*)ctx->d_ias); ctx->d_ias = 0; ctx->ias_cap = 0; }
     if (ctx->d_ias_inst) { cudaFree((void*)ctx->d_ias_inst); ctx->d_ias_inst = 0; ctx->ias_inst_cap = 0; }
+    if (ctx->d_chunk_tmp) cudaFree((void*)ctx->d_chunk_tmp);
+    if (ctx->d_chunk_size) cudaFree((void*)ctx->d_chunk_size);
+    for (auto& slot : ctx->builds) if (slot.host) cudaFreeHost(slot.host);
     if (ctx->d_ias_tmp) { cudaFree((void*)ctx->d_ias_tmp); ctx->d_ias_tmp = 0; ctx->ias_tmp_cap = 0; }
     ctx->ias_handle = 0;
     for (auto& kv : ctx->chunks) kv.second.free_all();
     ctx->chunks.clear();
+    ctx->build_count = 0;
     ctx->static_instances.clear();
     ctx->static_hg_recs.clear();
     if (ctx->d_ent_gas) { cudaFree((void*)ctx->d_ent_gas); ctx->d_ent_gas = 0; ctx->ent_gas_cap = 0; }
@@ -848,15 +910,6 @@ extern "C" int32_t nv_pt_upload_atlas(
     ctx->tile_size = tile_size;
     ctx->tile_stride = tile_stride;
     ctx->atlas_cols = std::max(1u, cols);
-    return 0;
-}
-
-static int32_t ensure_cap(CUdeviceptr& ptr, size_t& cap, size_t needed, char* err_buf, size_t err_cap) {
-    if (needed <= cap) return 0;
-    size_t alloc_sz = std::max(needed, cap * 2);
-    if (ptr) { cudaFree((void*)ptr); ptr = 0; cap = 0; }
-    CHECK_CUDA(cudaMalloc((void**)&ptr, alloc_sz));
-    cap = alloc_sz;
     return 0;
 }
 
@@ -970,12 +1023,15 @@ extern "C" int32_t nv_pt_upsert_chunk(
     auto& entry = ctx->chunks[{cx, cz}];
     entry.free_all();
 
-    if (build_layer_gas(ctx, opaque_verts, opaque_vcount, opaque_inds, opaque_icount, 0, entry.layers[0], err_buf, err_cap) != 0)
+    // A failed replacement must never leave the cached IAS referring to
+    // freed geometry, or retain partially allocated vertex/index buffers.
+    if (build_layer_gas(ctx, opaque_verts, opaque_vcount, opaque_inds, opaque_icount, 0, entry.layers[0], err_buf, err_cap) != 0 ||
+        build_layer_gas(ctx, cutout_verts, cutout_vcount, cutout_inds, cutout_icount, 1, entry.layers[1], err_buf, err_cap) != 0 ||
+        build_layer_gas(ctx, trans_verts, trans_vcount, trans_inds, trans_icount, 2, entry.layers[2], err_buf, err_cap) != 0) {
+        cudaStreamSynchronize(ctx->stream); // Retire any outstanding host copies on error.
+        nv_pt_remove_chunk(ctx, cx, cz);
         return -1;
-    if (build_layer_gas(ctx, cutout_verts, cutout_vcount, cutout_inds, cutout_icount, 1, entry.layers[1], err_buf, err_cap) != 0)
-        return -1;
-    if (build_layer_gas(ctx, trans_verts, trans_vcount, trans_inds, trans_icount, 2, entry.layers[2], err_buf, err_cap) != 0)
-        return -1;
+    }
 
     // Extract emissive triangles from BOTH opaque and cutout layers (torches, lanterns, campfires, candles, glow lichen).
     auto extract_layer_emissives = [&](const void* verts, const uint32_t* inds, uint32_t icount) {
@@ -1042,6 +1098,7 @@ extern "C" void nv_pt_clear_chunks(StageNvPtContext* ctx) {
     if (ctx->stream) cudaStreamSynchronize(ctx->stream);
     for (auto& kv : ctx->chunks) kv.second.free_all();
     ctx->chunks.clear();
+    ctx->build_count = 0;
     ctx->static_instances.clear();
     ctx->static_hg_recs.clear();
     if (ctx->d_ias) { cudaFree((void*)ctx->d_ias); ctx->d_ias = 0; ctx->ias_cap = 0; }
@@ -1061,6 +1118,7 @@ extern "C" void nv_pt_clear_chunks(StageNvPtContext* ctx) {
 extern "C" int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t err_cap) {
     if (!ctx) return -1;
 
+    if (finish_builds(ctx, err_buf, err_cap) != 0) return -1;
     const auto t_ias_start = std::chrono::steady_clock::now();
     const bool has_ent = (ctx->ent_gas_handle != 0 && ctx->ent_icount >= 3);
 

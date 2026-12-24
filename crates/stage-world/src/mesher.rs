@@ -209,6 +209,66 @@ pub fn mesh_chunk_full(
     hood: &ChunkNeighborhood,
     registry: &BlockRegistryVisuals,
 ) -> ChunkMeshUpload {
+    mesh_with_faces(hood, registry, None)
+}
+
+/// One packed quad row per (direction, depth, v): a 16-bit occupancy
+/// mask and four words containing the four-corner AO byte of each quad.
+pub const FACE_WORDS: usize = 6 * 16 * 16 * 5;
+pub const PADDED_WORDS: usize = 18 * 18 * 18;
+
+pub fn pack_sections(hood: &ChunkNeighborhood, registry: &BlockRegistryVisuals) -> Vec<u32> {
+    let center = hood.center();
+    let mut packed = Vec::new();
+    for sy in center.min_y().div_euclid(16)..center.max_y().div_euclid(16) {
+        if !center.section_has_blocks(sy) {
+            continue;
+        }
+        packed.reserve(PADDED_WORDS);
+        for y in -1..=16 {
+            for z in -1..=16 {
+                for x in -1..=16 {
+                    let sid = hood.get_block(x, sy * 16 + y, z);
+                    let vis = registry.get(sid);
+                    if sid == 0 || vis.is_air() {
+                        packed.push(0);
+                        continue;
+                    }
+                    // Six low bits are consumed by live_faces.wgsl. Preserve
+                    // identity for shared glass and translucent boundaries.
+                    if sid > u32::MAX >> 6 {
+                        return Vec::new();
+                    }
+                    packed.push(
+                        (sid << 6)
+                            | u32::from(vis.is_full_cube())
+                            | (u32::from(vis.occludes_neighbor()) << 1)
+                            | (u32::from(vis.is_water()) << 2)
+                            | (u32::from(vis.is_water_or_waterlogged()) << 3)
+                            | (u32::from(
+                                vis.is_glass() || vis.render_layer == RenderLayer::Translucent,
+                            ) << 4)
+                            | (u32::from(vis.emissive > 0) << 5),
+                    );
+                }
+            }
+        }
+    }
+    packed
+}
+
+pub fn mesh_with_faces(
+    hood: &ChunkNeighborhood,
+    registry: &BlockRegistryVisuals,
+    faces: Option<&[u32]>,
+) -> ChunkMeshUpload {
+    let mut sections = faces.map(|words| {
+        words
+            .as_chunks::<FACE_WORDS>()
+            .0
+            .iter()
+            .map(|row| row.as_slice())
+    });
     let center = hood.center();
     let cx = center.cx();
     let cz = center.cz();
@@ -238,6 +298,7 @@ pub fn mesh_chunk_full(
         }
         let sec_base_y = section_y * 16;
 
+        let section = sections.as_mut().and_then(Iterator::next);
         // 1. Greedy pass across all 6 cardinal face directions for full-cube blocks.
         for dir in FaceDir::ALL {
             mesh_section_direction_greedy(
@@ -247,6 +308,7 @@ pub fn mesh_chunk_full(
                 origin_x,
                 origin_z,
                 dir,
+                section,
                 &mut mask,
                 &mut upload,
                 &mut light_sources,
@@ -299,6 +361,7 @@ fn mesh_section_direction_greedy(
     origin_x: i32,
     origin_z: i32,
     dir: FaceDir,
+    section: Option<&[u32]>,
     mask: &mut [Option<GreedyCell>; 256],
     upload: &mut ChunkMeshUpload,
     sources: &mut LightSources<'_>,
@@ -313,7 +376,12 @@ fn mesh_section_direction_greedy(
         let mut any = false;
 
         for v in 0..16i32 {
-            for u in 0..16i32 {
+            let start = ((dir_idx * 16 + d as usize) * 16 + v as usize) * 5;
+            let row = section.map(|words| &words[start..start + 5]);
+            let mut visible = row.map_or(0xffff, |r| r[0] & 0xffff);
+            while visible != 0 {
+                let u = visible.trailing_zeros() as i32;
+                visible &= visible - 1;
                 let (lx, ly, lz) = slice_to_local(dir, d, u, v);
                 let wy = sec_base_y + ly;
                 let sid = hood.center().get_block(lx as usize, wy, lz as usize);
@@ -326,9 +394,11 @@ fn mesh_section_direction_greedy(
                 }
 
                 // Cross-chunk neighbor culling check
-                let n_sid = hood.get_block(lx + nx, wy + ny, lz + nz);
-                if should_cull_face(sid, vis, n_sid, registry.get(n_sid)) {
-                    continue;
+                if row.is_none() {
+                    let n_sid = hood.get_block(lx + nx, wy + ny, lz + nz);
+                    if should_cull_face(sid, vis, n_sid, registry.get(n_sid)) {
+                        continue;
+                    }
                 }
 
                 // Sample light from adjacent empty/non-opaque voxel
@@ -344,7 +414,9 @@ fn mesh_section_direction_greedy(
                 };
 
                 // Compute smooth 4-corner AO for corners [v0, v1, v2, v3]
-                let ao4 = if vis.emissive > 0 || vis.is_water() {
+                let ao4 = if let Some(row) = row {
+                    (row[1 + u as usize / 4] >> ((u % 4) * 8)) as u8
+                } else if vis.emissive > 0 || vis.is_water() {
                     0xFF // all 4 corners = level 3 (no dark AO on water or glowing blocks)
                 } else {
                     compute_face_ao4(hood, registry, dir, lx, wy, lz)
@@ -358,11 +430,7 @@ fn mesh_section_direction_greedy(
                 let tint_emissive = TerrainVertex::pack_tint_emissive(tint_rgb, vis.emissive);
 
                 let water_surface = if vis.is_water() && dir != FaceDir::Down {
-                    let above_sid = if dir == FaceDir::Up {
-                        n_sid
-                    } else {
-                        hood.get_block(lx, wy + 1, lz)
-                    };
+                    let above_sid = hood.get_block(lx, wy + 1, lz);
                     !registry.get(above_sid).is_water_or_waterlogged()
                 } else {
                     false
@@ -690,11 +758,7 @@ pub fn voxel_foliage_offset(wx: i32, wz: i32) -> [f32; 3] {
     [ox, oy, oz]
 }
 
-fn should_jitter_foliage(
-    vis: &BlockVisual,
-    block_name: Option<&str>,
-    quads: &[BakedQuad],
-) -> bool {
+fn should_jitter_foliage(vis: &BlockVisual, block_name: Option<&str>, quads: &[BakedQuad]) -> bool {
     if !vis.is_foliage() && block_name.is_none() {
         return false;
     }

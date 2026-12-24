@@ -2372,14 +2372,11 @@ fn is_upgradeable_cross_plant(short_name: &str) -> bool {
 /// with yaw `yaw_deg` and outward pitch tilt `tilt_deg`.
 fn make_angled_blade_quad(
     half_width: f32,
-    y_bottom: f32,
-    y_top: f32,
-    center_x: f32,
-    center_z: f32,
+    [y_bottom, y_top]: [f32; 2],
+    [center_x, center_z]: [f32; 2],
     yaw_deg: f32,
     tilt_deg: f32,
-    v_top: f32,
-    v_bottom: f32,
+    [v_top, v_bottom]: [f32; 2],
     template: &BakedQuad,
 ) -> BakedQuad {
     let yaw = yaw_deg.to_radians();
@@ -2404,12 +2401,7 @@ fn make_angled_blade_quad(
         transform(half_width, 0.0),
         transform(half_width, height),
     ];
-    let uvs = [
-        [0.0, v_top],
-        [0.0, v_bottom],
-        [1.0, v_bottom],
-        [1.0, v_top],
-    ];
+    let uvs = [[0.0, v_top], [0.0, v_bottom], [1.0, v_bottom], [1.0, v_top]];
 
     BakedQuad {
         positions,
@@ -2437,7 +2429,13 @@ fn upgrade_flat_cross_to_3d(short_name: &str, quads: &mut Vec<BakedQuad>) {
         ];
         for (hw, yb, yt, cx, cz, yaw, tilt) in blades {
             quads.push(make_angled_blade_quad(
-                hw, yb, yt, cx, cz, yaw, tilt, 0.0, 1.0, &template,
+                hw,
+                [yb, yt],
+                [cx, cz],
+                yaw,
+                tilt,
+                [0.0, 1.0],
+                &template,
             ));
         }
     } else if is_flower_block(short_name) {
@@ -2451,7 +2449,13 @@ fn upgrade_flat_cross_to_3d(short_name: &str, quads: &mut Vec<BakedQuad>) {
         ];
         for (hw, yb, yt, cx, cz, yaw, tilt) in petals {
             quads.push(make_angled_blade_quad(
-                hw, yb, yt, cx, cz, yaw, tilt, 0.0, 0.55, &template,
+                hw,
+                [yb, yt],
+                [cx, cz],
+                yaw,
+                tilt,
+                [0.0, 0.55],
+                &template,
             ));
         }
     } else {
@@ -2462,7 +2466,13 @@ fn upgrade_flat_cross_to_3d(short_name: &str, quads: &mut Vec<BakedQuad>) {
         ];
         for (hw, yb, yt, cx, cz, yaw, tilt) in cards {
             quads.push(make_angled_blade_quad(
-                hw, yb, yt, cx, cz, yaw, tilt, 0.0, 1.0, &template,
+                hw,
+                [yb, yt],
+                [cx, cz],
+                yaw,
+                tilt,
+                [0.0, 1.0],
+                &template,
             ));
         }
     }
@@ -2531,9 +2541,7 @@ fn classify_flags(short_name: &str, props: &[(String, String)]) -> u8 {
         flags |= BLOCK_FLAG_WATER;
     }
     if is_inherently_waterlogged(short_name)
-        || props
-            .iter()
-            .any(|(k, v)| k == "waterlogged" && v == "true")
+        || props.iter().any(|(k, v)| k == "waterlogged" && v == "true")
     {
         flags |= BLOCK_FLAG_WATERLOGGED;
     }
@@ -2691,8 +2699,14 @@ mod tests {
             );
         }
         // Solid coral blocks & dead coral are NOT inherently waterlogged.
-        assert_eq!(classify_flags("tube_coral_block", &[]) & BLOCK_FLAG_WATERLOGGED, 0);
-        assert_eq!(classify_flags("dead_brain_coral", &[]) & BLOCK_FLAG_WATERLOGGED, 0);
+        assert_eq!(
+            classify_flags("tube_coral_block", &[]) & BLOCK_FLAG_WATERLOGGED,
+            0
+        );
+        assert_eq!(
+            classify_flags("dead_brain_coral", &[]) & BLOCK_FLAG_WATERLOGGED,
+            0
+        );
         // Explicit waterlogged=true property marks any block (e.g. fence, slab, stair).
         assert_ne!(
             classify_flags("oak_fence", &[("waterlogged".into(), "true".into())])
@@ -2835,7 +2849,10 @@ mod tests {
         assert!(grass_vis.is_foliage());
         assert_eq!(grass_vis.quad_count, 8, "grass should have 8 3D quads");
         assert!(poppy_vis.is_foliage());
-        assert_eq!(poppy_vis.quad_count, 8, "poppy should have 8 3D stem+petal quads");
+        assert_eq!(
+            poppy_vis.quad_count, 8,
+            "poppy should have 8 3D stem+petal quads"
+        );
 
         // Bushy oak_leaves emits core cube (with cull_face preserved) + 2 outer cross-cards
         assert!(leaves_vis.is_foliage());
@@ -2843,7 +2860,10 @@ mod tests {
         assert_eq!(leaves_vis.quad_count, 8);
         let leaf_quads = reg.baked_quads(leaves_vis);
         let culled_count = leaf_quads.iter().filter(|q| q.cull_face.is_some()).count();
-        assert_eq!(culled_count, 6, "all 6 core leaf cube faces must keep cull_face");
+        assert_eq!(
+            culled_count, 6,
+            "all 6 core leaf cube faces must keep cull_face"
+        );
 
         // Resource pack override with custom 3D element geometry (1 box = 6 quads) must NOT be replaced
         let mut pack_overlay = hashbrown::HashMap::new();
