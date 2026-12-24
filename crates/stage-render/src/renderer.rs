@@ -663,6 +663,8 @@ pub struct StageRenderer {
     pt_accum_key: u64,
     pt_accum_size: (u32, u32),
     pt_scene_rev: u64,
+    pt_displayed: Option<u64>,
+    pt_submitted: u64,
     pt_generation: u64,
     pt_in_flight: bool,
     pt_entities_cleared: bool,
@@ -1659,6 +1661,8 @@ impl StageRenderer {
             pt_accum_key: 0,
             pt_accum_size: (0, 0),
             pt_scene_rev: 0,
+            pt_displayed: None,
+            pt_submitted: 0,
             pt_generation: 0,
             pt_in_flight: false,
             pt_entities_cleared: true,
@@ -2078,6 +2082,15 @@ impl StageRenderer {
             }
             self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
+    }
+
+    /// Current scene revision, revision last displayed, and worker counters.
+    pub fn viewport_profile(&self) -> (u64, Option<u64>, [usize; 5]) {
+        (
+            self.pt_scene_rev,
+            self.pt_displayed,
+            self.pt_worker.as_ref().map_or([0; 5], PtWorker::profile),
+        )
     }
 
     pub fn pending_pt_bytes(&self) -> usize {
@@ -2760,6 +2773,7 @@ impl StageRenderer {
                             self.pt_accum_samples = res.added_samples;
                         }
                         self.pt_accum_frames = self.pt_accum_frames.saturating_add(1);
+                        self.pt_displayed = Some(self.pt_submitted);
                         self.pt_last_stats = res.stats;
                         self.pt_last_render_ms = res.render_ms;
                         self.last_render_ms = res.render_ms;
@@ -2896,6 +2910,7 @@ impl StageRenderer {
                     .as_ref()
                     .is_some_and(|wk| wk.submit_render(req))
                 {
+                    self.pt_submitted = self.pt_scene_rev;
                     self.pt_in_flight = true;
                 }
             }

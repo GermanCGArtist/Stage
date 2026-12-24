@@ -1,6 +1,7 @@
 //! Stage — Native Minecraft Flashback Timelapse Renderer & Studio UI.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod benchmark;
 mod cli;
 mod startup;
 mod updates;
@@ -73,6 +74,7 @@ struct StageApp {
     pack_reload_rx: Option<mpsc::Receiver<(SessionEngine, Result<String, String>)>>,
 
     // Automated screenshot capture state
+    benchmark: Option<benchmark::ViewportBench>,
     screenshot_path: Option<PathBuf>,
     frames_rendered: u32,
     screenshot_requested: bool,
@@ -156,6 +158,7 @@ impl StageApp {
             status_notice: None,
             mub_scan_rx: None,
             pack_reload_rx: None,
+            benchmark: None,
             screenshot_path: cli.screenshot_path,
             frames_rendered: 0,
             screenshot_requested: false,
@@ -181,7 +184,11 @@ impl StageApp {
         if let Some(world_path) = cli.open_world {
             progress("Opening Minecraft world");
             let attach = app.project_file_path.is_some() || !app.project.is_demo_project();
+            app.benchmark = cli.benchmark.map(benchmark::ViewportBench::new);
             app.open_world_folder(world_path, attach);
+            if let Some(bench) = &mut app.benchmark {
+                bench.opened();
+            }
         }
 
         if let Some(codec) = cli.export_codec {
@@ -231,6 +238,10 @@ impl StageApp {
             )
         };
         project.saved_world = Some(folder);
+        if self.benchmark.is_some() {
+            project.world.render_distance_chunks = 64;
+            project.look.renderer = stage_types::RenderMode::PathTracing;
+        }
         self.switch_project(project, save_path, !attach);
     }
 
@@ -1112,7 +1123,7 @@ impl eframe::App for StageApp {
         let palette = Palette::for_preset(self.theme);
         theme::paint_dot_grid_backdrop(ctx, &palette);
 
-        if self.screenshot_path.is_none() {
+        if self.screenshot_path.is_none() && self.benchmark.is_none() {
             self.updater.auto_check(ctx);
         }
         self.handle_shortcuts(ctx);
@@ -1926,7 +1937,11 @@ impl eframe::App for StageApp {
         }
 
         // 10. Automated Screenshot Capture Lifecycle
-        self.process_screenshot_lifecycle(ctx);
+        if let Some(benchmark) = &mut self.benchmark {
+            benchmark.tick(ctx, self.session.as_ref(), &self.project);
+        } else {
+            self.process_screenshot_lifecycle(ctx);
+        }
     }
 }
 

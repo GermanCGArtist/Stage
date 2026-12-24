@@ -60,8 +60,18 @@ enum PtCommand {
     Shutdown,
 }
 
+#[derive(Default)]
+struct Work {
+    chunks: AtomicUsize,
+    failures: AtomicUsize,
+    upload_us: AtomicUsize,
+    render_us: AtomicUsize,
+    frames: AtomicUsize,
+}
+
 /// Handle to the dedicated background path-tracer worker thread.
 pub struct PtWorker {
+    work: Arc<Work>,
     queued_bytes: Arc<AtomicUsize>,
     tx: Option<Sender<PtCommand>>,
     rx: Receiver<PtRenderResult>,
@@ -75,6 +85,8 @@ impl PtWorker {
         let (res_tx, res_rx) = mpsc::channel::<PtRenderResult>();
 
         let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let work = Arc::new(Work::default());
+        let stats = Arc::clone(&work);
         let pending = Arc::clone(&queued_bytes);
         let handle = std::thread::Builder::new()
             .name("stage-pt-worker".to_string())
@@ -95,9 +107,16 @@ impl PtWorker {
                                 }
                             }
                             PtCommand::UpsertChunk(upload) => {
+                                let start = Instant::now();
                                 if let Err(err) = backend.upsert_chunk(&upload) {
+                                    stats.failures.fetch_add(1, Ordering::Relaxed);
                                     tracing::warn!("Path tracer chunk upload failed: {err:#}");
                                 }
+                                stats.chunks.fetch_add(1, Ordering::Relaxed);
+                                stats.upload_us.fetch_add(
+                                    start.elapsed().as_micros() as usize,
+                                    Ordering::Relaxed,
+                                );
                                 pending.fetch_sub(upload.mesh_bytes(), Ordering::Relaxed);
                             }
                             PtCommand::RemoveChunk(cx, cz) => {
@@ -163,6 +182,10 @@ impl PtWorker {
                         );
                         let render_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
+                        stats.frames.fetch_add(1, Ordering::Relaxed);
+                        stats
+                            .render_us
+                            .fetch_add(t0.elapsed().as_micros() as usize, Ordering::Relaxed);
                         let out = match res {
                             Ok(stats) => PtRenderResult {
                                 generation: req.generation,
@@ -202,6 +225,7 @@ impl PtWorker {
             .expect("failed to spawn stage-pt-worker thread");
 
         Self {
+            work,
             queued_bytes,
             tx: Some(cmd_tx),
             rx: res_rx,
@@ -223,6 +247,18 @@ impl PtWorker {
                 self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
             }
         }
+    }
+
+    pub fn profile(&self) -> [usize; 5] {
+        let w = &self.work;
+        [
+            &w.chunks,
+            &w.failures,
+            &w.upload_us,
+            &w.frames,
+            &w.render_us,
+        ]
+        .map(|v| v.load(Ordering::Relaxed))
     }
 
     pub fn pending_bytes(&self) -> usize {
