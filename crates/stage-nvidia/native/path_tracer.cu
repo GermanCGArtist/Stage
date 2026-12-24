@@ -72,7 +72,8 @@ __device__ __forceinline__ float3 reflect3(float3 i, float3 n) {
 #define f4 make_float4
 
 __device__ __forceinline__ float4 pt_fetch_texel(cudaTextureObject_t tex, float2 px) {
-    return tex2D<float4>(tex, px.x + 0.5f, px.y + 0.5f);
+    // Point sampling picks texel floor(px), the same one the albedo lookup reads.
+    return tex2D<float4>(tex, px.x, px.y);
 }
 
 #include "pt/pt_core.h"
