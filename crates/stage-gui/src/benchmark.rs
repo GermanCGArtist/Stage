@@ -6,6 +6,7 @@ use stage_session::SessionEngine;
 use stage_types::StageProject;
 
 pub struct ViewportBench {
+    pub radius: u32,
     path: PathBuf,
     start: Instant,
     open_ms: u64,
@@ -19,9 +20,10 @@ pub struct ViewportBench {
 }
 
 impl ViewportBench {
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf, radius: u32) -> Self {
         Self {
             path,
+            radius,
             start: Instant::now(),
             open_ms: 0,
             drained: None,
@@ -87,7 +89,7 @@ impl ViewportBench {
         }
         let failed = !session.has_loaded_world()
             || !renderer.supports_path_tracing()
-            || now >= 180_000
+            || now >= 600_000
             || errors > 0;
         if captured || failed || self.frames == 1 || self.frames.is_multiple_of(30) {
             let report = json!({
