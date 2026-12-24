@@ -269,6 +269,8 @@ pub struct VirtualTimelinePlayer {
     prefetched_segments: VecDeque<(usize, usize)>,
     // Single shared background prefetch worker (avoids spawning fresh OS threads per lookahead)
     prefetch_tx: Option<crossbeam_channel::Sender<(Arc<FlashbackArchive>, usize)>>,
+    /// Reads ahead as if playback continued with the latest step.
+    predicts_playback: bool,
     // Diagnostics from the most recent seek
     last_seek_deduped_chunks: usize,
 
@@ -312,6 +314,7 @@ impl VirtualTimelinePlayer {
             warm_clips: VecDeque::new(),
             prefetched_segments: VecDeque::new(),
             prefetch_tx: None,
+            predicts_playback: true,
             last_seek_deduped_chunks: 0,
             chunk_sources: HashMap::new(),
             block_overrides: HashMap::new(),
@@ -706,6 +709,26 @@ impl VirtualTimelinePlayer {
         }
     }
 
+    /// Turns reading ahead for steady playback off, for example before jumping between clips.
+    pub fn predict_playback(&mut self, enabled: bool) {
+        self.predicts_playback = enabled;
+    }
+
+    /// Opens the recordings at `ticks` in parallel, so that seeking to them is quick.
+    /// Each one stays in memory until the player has visited it and moved on.
+    pub fn load_together(&self, ticks: &[u64]) {
+        std::thread::scope(|scope| {
+            for (clip, tick) in ticks.iter().filter_map(|&tick| self.locate_tick(tick)) {
+                let archive = &self.clips[clip].archive;
+                scope.spawn(move || {
+                    let segment = archive.segment_index_for_tick(tick);
+                    // A failure is reported by the seek.
+                    let _ = segment.map(|index| archive.prefetch_segment(index));
+                });
+            }
+        });
+    }
+
     /// Lazily starts (or returns) the single shared replay lookahead prefetch worker.
     fn prefetch_sender(
         &mut self,
@@ -731,6 +754,9 @@ impl VirtualTimelinePlayer {
     /// Unpacks the recordings that playback at `step` ticks per frame reaches next, so that
     /// crossing into them does not stall on decompression.
     fn prefetch_ahead(&mut self, tick: u64, step: u64) {
+        if !self.predicts_playback {
+            return;
+        }
         let near = tick.saturating_add(step.max(MIN_LOOKAHEAD_TICKS));
         let far = tick.saturating_add(step.saturating_mul(2).max(MIN_LOOKAHEAD_TICKS));
         for target in [near, far] {

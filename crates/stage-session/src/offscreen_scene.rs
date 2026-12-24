@@ -391,6 +391,31 @@ impl OffscreenScene {
         })
     }
 
+    /// Collects terrain that an export has seen by the time it reaches `time`.
+    ///
+    /// Terrain of earlier recordings stays visible, so a frame that is rendered on its own needs
+    /// it too. Returns whether it finished before a cancellation.
+    pub fn catch_up(
+        &mut self,
+        project: &StageProject,
+        time: f64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        if !project.world.keep_unloaded_chunks {
+            return Ok(true);
+        }
+        let Some(replay) = &mut self.replay else {
+            return Ok(true);
+        };
+        let Some(feed) = &mut replay.feed else {
+            return Ok(true);
+        };
+        let ticks = earlier_ticks(project, time, feed.total_ticks());
+        feed.visit(&ticks, cancelled, |step| {
+            replay.world.apply_prepared_delta(&step.delta, step.chunks);
+        })
+    }
+
     pub fn prepare_frame(
         &mut self,
         project: &StageProject,
@@ -494,6 +519,43 @@ impl OffscreenScene {
     }
 }
 
+/// Reading one recording can take a second, so long projects are sampled.
+const EARLIER_CLIPS: usize = 12;
+
+/// A clip has received the terrain around its player by then. Later ticks take longer to reach.
+const SETTLED_TICKS: u64 = 200;
+
+/// One early replay tick of each clip that an export shows before it reaches `time`. With many
+/// clips only some are chosen, spread evenly and including the first and the latest one.
+fn earlier_ticks(project: &StageProject, time: f64, total_ticks: u64) -> Vec<u64> {
+    let fps = f64::from(project.export.fps.max(1));
+    let mut end = 0;
+    let ends: Vec<u64> = (project.clips.iter().filter(|clip| clip.enabled))
+        .map(|clip| {
+            end += clip.effective_ticks();
+            end
+        })
+        .collect();
+    let mut ticks: Vec<(usize, u64)> = Vec::new();
+    for frame in 0..(time * fps - 1e-6).ceil().max(0.0) as u64 {
+        let tick = output_time_to_replay_tick(frame as f64 / fps, &project.timeline, total_ticks)
+            .floor()
+            .max(0.0) as u64;
+        let clip = ends.partition_point(|&end| end <= tick);
+        let start = clip.checked_sub(1).map_or(0, |previous| ends[previous]);
+        match ticks.last_mut() {
+            Some(last) if last.0 != clip => ticks.push((clip, tick)),
+            None => ticks.push((clip, tick)),
+            Some(last) if last.1 < start + SETTLED_TICKS => last.1 = tick,
+            Some(_) => {}
+        }
+    }
+    let count = ticks.len().min(EARLIER_CLIPS);
+    (0..count)
+        .map(|index| ticks[index * (ticks.len() - 1) / (count - 1).max(1)].1)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,6 +567,31 @@ mod tests {
             shutter_secs: 0.5,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_single_frame_knows_the_clips_before_it() {
+        let mut project = StageProject::demo_citadel();
+        project.clips.truncate(1);
+        let clip = project.clips.remove(0);
+        project.clips = vec![clip; 100];
+        // Constant speed.
+        project.timeline.time_remap.clear();
+        let length = project.clips[0].effective_ticks();
+        let total = length * 100;
+        assert!(earlier_ticks(&project, 0.0, total).is_empty());
+
+        let duration = project.timeline.target_duration_secs;
+        let clips = |time| -> Vec<u64> {
+            let ticks = earlier_ticks(&project, time, total);
+            assert!(ticks.is_sorted());
+            ticks.iter().map(|tick| tick / length).collect()
+        };
+        assert_eq!(clips(duration * 0.035), [0, 1, 2, 3]);
+        let sampled = clips(duration * 0.995);
+        assert_eq!(sampled.len(), EARLIER_CLIPS);
+        assert_eq!((sampled[0], sampled[EARLIER_CLIPS - 1]), (0, 99));
+        assert!(sampled.windows(2).all(|pair| pair[1] - pair[0] == 9));
     }
 
     #[test]

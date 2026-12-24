@@ -80,7 +80,7 @@ The viewport and the export have separate settings. The **Preview renderer** men
 - **Always path trace** keeps the path tracer on.
 - **Manual** keeps the renderer you choose.
 
-**Final preview** (**P**) renders the current frame like the export does, at full size. It leaves the preview settings alone. Press **Esc** to return to the viewport.
+**Final preview** (**P**) renders the current frame like the export does, at full size. It leaves the preview settings alone. In projects with many clips it collects terrain from up to 12 earlier clips, so distant parts can differ slightly from the video. Press **Esc** to return to the viewport.
 
 Projects from earlier versions start with the same settings for both.
 

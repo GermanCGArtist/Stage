@@ -1,4 +1,4 @@
-//! Renders single frames exactly like an export does, for the Final Preview and for automation.
+//! Renders single frames like an export does, for the Final Preview and for automation.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +27,7 @@ pub struct StillImage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StillPhase {
     Scene,
+    Terrain,
     Render,
 }
 
@@ -34,6 +35,7 @@ impl StillPhase {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Scene => "Preparing the scene",
+            Self::Terrain => "Collecting terrain from earlier clips",
             Self::Render => "Rendering",
         }
     }
@@ -62,6 +64,10 @@ pub fn render_still(
     phase(StillPhase::Scene);
     let mut scene = OffscreenScene::new(project, assets, skins)?;
     if cancelled() {
+        return Ok(None);
+    }
+    phase(StillPhase::Terrain);
+    if !scene.catch_up(project, time, &cancelled)? {
         return Ok(None);
     }
     let Some(frame) = scene.prepare_frame(

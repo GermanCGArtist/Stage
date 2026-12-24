@@ -64,7 +64,7 @@ Use `stage_sdk.open_project("copy.stage.json")` instead of `connect()` to work w
 - **Your work wins.** An edit fails with a conflict when you changed the same part after the client last read the project. Nothing is changed in that case. In Python that is a `ConflictError`. `stage.info()` reads the project again.
 - **Undo** of a client takes back only its own latest edit.
 - **Existing videos are never replaced.** The new one gets a number. The job's `output` has the name.
-- **Previews** use the export settings, so they look like the video. They are 1280 pixels wide unless you ask for another size.
+- **Previews** use the export settings, so they look like the video. In projects with many clips, terrain comes from up to 12 earlier clips, so distant parts can differ slightly and a picture can take a while. They are 1280 pixels wide unless you ask for another size.
 - **Exports without the editor** run inside `stage-mcp`. They stop when the script or agent ends and can be restarted from the first frame. Use `stage.wait(job)`. Exports added to the editor continue there.
 - **Do not edit a file on both sides.** Saving fails when the file changed since it was opened, unless you set `overwrite`.
 
