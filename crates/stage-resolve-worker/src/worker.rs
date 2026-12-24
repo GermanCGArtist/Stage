@@ -584,7 +584,7 @@ impl Clip {
                     key,
                     atlas: Arc::new(atlas),
                     visuals: Arc::new(visuals),
-                    skins: load_player_skins_from_packs(&packs),
+                    skins: load_player_skins_from_packs(&Arc::new(packs)),
                 };
                 let loaded = cache.loaded();
                 *assets = Some(cache);

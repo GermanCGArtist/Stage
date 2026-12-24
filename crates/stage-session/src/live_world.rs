@@ -96,6 +96,11 @@ impl LiveWorld {
         f(&self.manager.lock())
     }
 
+    /// Does not wait while the scheduler works.
+    pub fn try_read<T>(&self, f: impl FnOnce(&WorldMeshManager) -> T) -> Option<T> {
+        self.manager.try_lock().map(|world| f(&world))
+    }
+
     pub fn edit(&self, f: impl FnOnce(&mut WorldMeshManager)) {
         let mut world = self.manager.lock();
         f(&mut world);

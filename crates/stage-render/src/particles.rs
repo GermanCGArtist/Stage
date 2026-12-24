@@ -4,7 +4,7 @@
 use glam::Vec3;
 use stage_types::{ParticleSettings, WeatherKind, WeatherSettings, WindSettings};
 
-use crate::entities::{ENTITY_UNTEXTURED_LAYER, EntityVertex};
+use crate::entities::{DAYLIGHT, ENTITY_UNTEXTURED_LAYER, EntityVertex};
 
 /// Maximum particle count permitted regardless of user settings.
 pub const MAX_PARTICLE_CAP: u32 = 120_000;
@@ -101,6 +101,7 @@ fn push_quad(
             uv,
             color,
             skin_layer: ENTITY_UNTEXTURED_LAYER,
+            light: DAYLIGHT,
         });
         mesh.emissive_flags.push(flag);
     }

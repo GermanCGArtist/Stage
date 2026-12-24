@@ -276,6 +276,35 @@ mod tests {
     }
 
     #[test]
+    fn light_blends_between_blocks_and_skips_the_inside_of_walls() {
+        let mut chunk = flat_chunk(0, 0, -1, 0);
+        let section = &mut chunk.sections[0];
+        let bottom = section.section_y * 16;
+        // x 4 lies in a wall, x 5 is bright and x 6 half as bright.
+        let mut block = Box::new([0u8; 2048]);
+        for (x, level) in [(5, 14u8), (6, 7)] {
+            for cell in 0..256 {
+                let index = cell << 4 | x;
+                block[index / 2] |= level << (index % 2 * 4);
+            }
+        }
+        section.block_light = Some(block);
+        section.sky_light = Some(Box::new([0; 2048]));
+        let mut store = WorldStore::new(true, 64);
+        store.insert_chunk(chunk);
+        let at = |x| store.light_at(Vec3::new(x, bottom as f32 + 1.0, 8.0));
+        let near = |light: Option<[f32; 2]>, expected: f32| {
+            let [block, sky] = light.unwrap();
+            assert!((block - expected).abs() < 1e-4 && sky == 0.0, "{block}");
+        };
+        near(at(5.5), 14.0 / 15.0);
+        near(at(6.0), 10.5 / 15.0);
+        near(at(5.1), 14.0 / 15.0);
+        near(at(1.5), 0.0);
+        assert_eq!(at(40.0), None);
+    }
+
+    #[test]
     fn lru_eviction_respects_ram_budget_and_protects_chunks_near_camera() {
         let mut store = WorldStore::new(true, 1);
         // Insert 10 chunks at cx = 0..10

@@ -3,6 +3,7 @@
 
 pub mod atlas;
 pub mod discovery;
+mod items;
 pub mod models;
 pub mod packs;
 pub mod skins;
@@ -540,7 +541,7 @@ state_id\tblock_name\tproperties
         assert!(registry.get(9).occludes_neighbor());
         assert_eq!(registry.get(9).tint_kind, TintKind::Grass);
 
-        let skin_bank = load_player_skins_from_packs(&stack);
+        let skin_bank = load_player_skins_from_packs(&std::sync::Arc::new(stack));
         assert!(skin_bank.len() >= 9);
         assert_eq!(skin_bank.skins[0].key, "steve");
         assert_eq!(skin_bank.skins[1].key, "alex");

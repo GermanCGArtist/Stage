@@ -2,6 +2,9 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
+use std::sync::Arc;
+
+use stage_types::shape::TexturedShape;
 use stage_types::{CameraPose, EvaluatedCamera, LookSettings, StageProject, evaluate_camera_track};
 
 /// Normal face IDs encoded in `TerrainVertex::normal_ao_light` bits `0..3`.
@@ -318,7 +321,16 @@ pub enum EntityVisualKind {
     Minecart,
     Boat,
     Item,
+    /// Nothing but [`EntityRenderInstance::parts`], such as an item frame.
+    Model,
     GenericBox,
+}
+
+/// A model with its place relative to the entity.
+#[derive(Debug, Clone)]
+pub struct ModelPart {
+    pub shape: Arc<TexturedShape>,
+    pub transform: Mat4,
 }
 
 /// Per-frame entity instance to render as crisp 3D Minecraft box models (with 64x64 skins for players).
@@ -340,6 +352,10 @@ pub struct EntityRenderInstance {
     pub username: Option<String>,
     /// Belongs to the mask of mobs.
     pub is_mob: bool,
+    /// Models around the position, for items and item frames.
+    pub parts: Vec<ModelPart>,
+    /// Block light and sky light around it, from 0 to 1.
+    pub light: [f32; 2],
 }
 
 impl Default for EntityRenderInstance {
@@ -360,6 +376,8 @@ impl Default for EntityRenderInstance {
             slim_arms: false,
             username: None,
             is_mob: false,
+            parts: Vec::new(),
+            light: crate::entities::DAYLIGHT,
         }
     }
 }

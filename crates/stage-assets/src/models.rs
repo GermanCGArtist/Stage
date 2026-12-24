@@ -536,21 +536,21 @@ struct MultipartCase {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawModelJson {
+pub(crate) struct RawModelJson {
     #[serde(default)]
-    parent: Option<String>,
+    pub(crate) parent: Option<String>,
     #[serde(default)]
-    ambientocclusion: Option<bool>,
+    pub(crate) ambientocclusion: Option<bool>,
     #[serde(default)]
-    textures: StdHashMap<String, ModelTexture>,
+    pub(crate) textures: StdHashMap<String, ModelTexture>,
     #[serde(default)]
-    elements: Option<Vec<RawModelElement>>,
+    pub(crate) elements: Option<Vec<RawModelElement>>,
 }
 
 /// Newer client models can attach blend metadata to a sprite reference.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
-enum ModelTexture {
+pub(crate) enum ModelTexture {
     Reference(String),
     Sprite {
         sprite: String,
@@ -560,17 +560,17 @@ enum ModelTexture {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct RawModelElement {
-    from: [f32; 3],
-    to: [f32; 3],
+pub(crate) struct RawModelElement {
+    pub(crate) from: [f32; 3],
+    pub(crate) to: [f32; 3],
     #[serde(default)]
-    rotation: Option<RawElementRotation>,
+    pub(crate) rotation: Option<RawElementRotation>,
     #[serde(default = "default_true")]
-    shade: bool,
+    pub(crate) shade: bool,
     #[serde(default)]
-    shade_direction_override: Option<String>,
+    pub(crate) shade_direction_override: Option<String>,
     #[serde(default)]
-    faces: StdHashMap<String, RawModelFace>,
+    pub(crate) faces: StdHashMap<String, RawModelFace>,
 }
 
 fn default_true() -> bool {
@@ -578,25 +578,25 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct RawElementRotation {
-    origin: [f32; 3],
-    axis: String,
-    angle: f32,
+pub(crate) struct RawElementRotation {
+    pub(crate) origin: [f32; 3],
+    pub(crate) axis: String,
+    pub(crate) angle: f32,
     #[serde(default)]
-    rescale: bool,
+    pub(crate) rescale: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct RawModelFace {
+pub(crate) struct RawModelFace {
     #[serde(default)]
-    uv: Option<[f32; 4]>,
-    texture: String,
+    pub(crate) uv: Option<[f32; 4]>,
+    pub(crate) texture: String,
     #[serde(default)]
-    cullface: Option<String>,
+    pub(crate) cullface: Option<String>,
     #[serde(default)]
-    rotation: i32,
+    pub(crate) rotation: i32,
     #[serde(default = "default_neg_one")]
-    tintindex: i32,
+    pub(crate) tintindex: i32,
 }
 
 fn default_neg_one() -> i32 {
@@ -1949,7 +1949,7 @@ fn normalize_model_id(id: &str) -> String {
     format!("{ns}:{path}")
 }
 
-fn resolve_texture_var<'a>(
+pub(crate) fn resolve_texture_var<'a>(
     mut texture: &'a str,
     textures: &'a HashMap<String, ModelTexture>,
 ) -> Option<(&'a str, bool)> {
@@ -2004,7 +2004,7 @@ fn eval_multipart_when(cond: &serde_json::Value, props: &[(String, String)]) -> 
 }
 
 /// Constructs 4 CCW corner positions for a face of an axis-aligned box `[min..max]`.
-fn make_box_face_positions(min: [f32; 3], max: [f32; 3], dir: FaceDir) -> [[f32; 3]; 4] {
+pub(crate) fn make_box_face_positions(min: [f32; 3], max: [f32; 3], dir: FaceDir) -> [[f32; 3]; 4] {
     let [x0, y0, z0] = min;
     let [x1, y1, z1] = max;
     match dir {
@@ -2018,7 +2018,7 @@ fn make_box_face_positions(min: [f32; 3], max: [f32; 3], dir: FaceDir) -> [[f32;
 }
 
 /// Auto-derives Minecraft face UV `[u0, v0, u1, v1]` in `[0..16]` from element `from`/`to`.
-fn default_face_uv(from: [f32; 3], to: [f32; 3], dir: FaceDir) -> [f32; 4] {
+pub(crate) fn default_face_uv(from: [f32; 3], to: [f32; 3], dir: FaceDir) -> [f32; 4] {
     match dir {
         FaceDir::Up => [from[0], from[2], to[0], to[2]],
         FaceDir::Down => [from[0], 16.0 - to[2], to[0], 16.0 - from[2]],
@@ -2029,7 +2029,7 @@ fn default_face_uv(from: [f32; 3], to: [f32; 3], dir: FaceDir) -> [f32; 4] {
     }
 }
 
-fn apply_element_rotation(p: [f32; 3], rot: &RawElementRotation) -> [f32; 3] {
+pub(crate) fn apply_element_rotation(p: [f32; 3], rot: &RawElementRotation) -> [f32; 3] {
     let ox = rot.origin[0] / 16.0;
     let oy = rot.origin[1] / 16.0;
     let oz = rot.origin[2] / 16.0;
@@ -2180,7 +2180,7 @@ fn is_air_block(short_name: &str) -> bool {
     )
 }
 
-fn classify_tint(short_name: &str, props: &[(String, String)]) -> TintKind {
+pub(crate) fn classify_tint(short_name: &str, props: &[(String, String)]) -> TintKind {
     match short_name {
         "grass_block" | "short_grass" | "tall_grass" | "fern" | "large_fern" | "sugar_cane"
         | "bush" | "wildflowers" | "pink_petals" => TintKind::Grass,

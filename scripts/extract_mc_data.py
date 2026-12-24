@@ -182,6 +182,7 @@ def write_protocol_and_blockstates(
     ver_meta: Dict[str, Any],
     protocol_out: str,
     blockstates_out: str,
+    items_out: str,
 ) -> Dict[str, Any]:
     with open(os.path.join(reports_dir, "packets.json"), "r", encoding="utf-8") as f:
         packets_raw = json.load(f)
@@ -249,6 +250,13 @@ def write_protocol_and_blockstates(
     with open(blockstates_out, "w", encoding="utf-8", newline="\n") as f:
         for sid, bname, prop_str in state_rows:
             f.write(f"{sid}\t{bname}\t{prop_str}\n")
+
+    # One item per line; the line number is the item's number in packets.
+    items = simplify_registry("minecraft:item")
+    if list(items.values()) != list(range(len(items))):
+        raise ValueError("Item numbers have gaps")
+    with open(items_out, "w", encoding="utf-8", newline="\n") as f:
+        f.writelines(name.removeprefix("minecraft:") + "\n" for name in items)
 
     return {
         "mc_version": protocol_doc["mc_version"],
@@ -521,6 +529,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--replay-zip", default=DEFAULT_REPLAY_ZIP, help="Real MC 26.3 Flashback zip for cross-verification.")
     parser.add_argument("--replay-26-1-1", default=DEFAULT_REPLAY_26_1_1, help="Real MC 26.1.1 Flashback zip for streaming cross-verification.")
     parser.add_argument("--skip-verify", action="store_true", help="Skip real replay chunk verification.")
+    parser.add_argument("--only", help="Extract a single Minecraft version.")
     args = parser.parse_args(argv)
 
     roots = [
@@ -540,6 +549,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="stage_mc_reports_") as tmp:
         for mc_ver, req_java, proto_name, tsv_name, required in targets:
+            if args.only and args.only != mc_ver:
+                continue
             if not find_version_dir(roots, mc_ver):
                 if required:
                     raise FileNotFoundError(f"Required version JAR missing for {mc_ver} in {roots}")
@@ -559,6 +570,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ver_meta,
                 os.path.join(args.out_dir, proto_name),
                 os.path.join(args.out_dir, tsv_name),
+                os.path.join(args.out_dir, tsv_name.replace("_blockstates.tsv", "_items.txt")),
             )
             info["java_used"] = java_exe
             summary["versions"][mc_ver] = info

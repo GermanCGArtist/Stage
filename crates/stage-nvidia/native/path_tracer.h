@@ -11,13 +11,14 @@ struct PtTerrainVertex {
     uint32_t tint_emissive;
 };
 
-// Matches stage_render::entities::EntityVertex (52 bytes).
+// Matches stage_render::entities::EntityVertex (60 bytes).
 struct PtEntityVertex {
     float pos[3];
     float normal[3];
     float uv[2];
     float color[4];
     uint32_t skin_layer;
+    float light[2]; // only for the raster renderer
 };
 
 struct PtEmissiveTri {

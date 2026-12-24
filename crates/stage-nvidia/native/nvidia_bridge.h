@@ -261,7 +261,7 @@ int32_t nv_pt_upload_atlas(
     char* err_buf,
     size_t err_cap);
 
-/// Uploads or replaces the dynamic entity mesh (triangles with 52-byte `PtEntityVertex`)
+/// Uploads or replaces the dynamic entity mesh (triangles with 60-byte `PtEntityVertex`)
 /// and optional concatenated 64x64 RGBA8 player skin slices (`skin_count * 64 * 64 * 4`).
 /// If `skin_rgba8` is NULL, previously uploaded skins are retained.
 int32_t nv_pt_upload_entities(

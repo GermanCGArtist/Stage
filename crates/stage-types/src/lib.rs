@@ -4,6 +4,7 @@ mod camera_edit;
 mod follow;
 pub mod paths;
 mod preview;
+pub mod shape;
 mod sky;
 mod timelapse;
 

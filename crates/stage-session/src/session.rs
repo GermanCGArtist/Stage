@@ -9,13 +9,13 @@ use std::time::Instant;
 
 use anyhow::Result;
 use crossbeam_channel::{Receiver, unbounded};
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use parking_lot::Mutex;
 use stage_assets::{PlayerSkinBank, TextureAtlas};
 use stage_encode::EncoderCapabilityReport;
 use stage_render::{
     AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, MeshBufferData, MeshKind,
-    PlayerSkinUpload, RenderFrameParams, StageRenderer, build_camera_gizmos,
+    ModelPart, PlayerSkinUpload, RenderFrameParams, StageRenderer, build_camera_gizmos,
     build_demo_citadel_chunks,
 };
 use stage_replay::{
@@ -24,7 +24,7 @@ use stage_replay::{
 use stage_types::{
     CameraPose, EvaluatedCamera, SceneVisibility, StageProject, output_time_to_replay_tick,
 };
-use stage_world::{PreparedChunk, WorldMeshManager};
+use stage_world::{PreparedChunk, WorldMeshManager, WorldStore};
 use tracing::{info, warn};
 
 use crate::live_preview::LivePreview;
@@ -102,6 +102,7 @@ fn map_entity_kind(e: &EntitySnapshot) -> EntityVisualKind {
         EntityKind::Minecart => EntityVisualKind::Minecart,
         EntityKind::Boat => EntityVisualKind::Boat,
         EntityKind::Item => EntityVisualKind::Item,
+        EntityKind::ItemFrame => EntityVisualKind::Model,
         EntityKind::GenericMob | EntityKind::Other => EntityVisualKind::GenericBox,
     }
 }
@@ -148,16 +149,98 @@ const fn is_mob(kind: EntityKind) -> bool {
     )
 }
 
+/// Reads the skins and item pictures that entities need.
+pub(crate) fn load_pictures(bank: &mut PlayerSkinBank, entities: &[EntitySnapshot]) {
+    for entity in entities {
+        if entity.is_player || entity.is_local_player {
+            let name = entity.username.as_deref().or(entity.name.as_deref());
+            bank.resolve_or_load(entity.skin_hash.as_deref(), name, entity.slim_arms);
+        }
+        if entity.kind == EntityKind::ItemFrame {
+            bank.model_shape(FRAME_MODEL);
+        }
+        if let Some(item) = &entity.item {
+            bank.item_shape(item);
+        }
+    }
+}
+
+const FRAME_MODEL: &str = "block/item_frame";
+
+fn dropped_item(entity: &EntitySnapshot, pictures: &PlayerSkinBank) -> Vec<ModelPart> {
+    let Some(shape) = entity.item.as_ref().and_then(|item| pictures.shape(item)) else {
+        return Vec::new();
+    };
+    let (scale, height) = if shape.flat {
+        (0.5, 0.25)
+    } else {
+        (0.25, 0.19)
+    };
+    let transform = Mat4::from_translation(Vec3::Y * height)
+        * Mat4::from_scale(Vec3::splat(scale))
+        * Mat4::from_translation(Vec3::splat(-0.5));
+    vec![ModelPart { shape, transform }]
+}
+
+/// Turns the model of a frame, whose back looks to +Z, to its wall.
+fn frame_facing(facing: u8) -> Mat4 {
+    let (pitch, yaw) = match facing {
+        0 => (90.0, 180.0),
+        1 => (-90.0, 180.0),
+        2 => (0.0, 0.0),
+        4 => (0.0, 90.0),
+        5 => (0.0, -90.0),
+        _ => (0.0, 180.0f32),
+    };
+    Mat4::from_rotation_x(f32::to_radians(pitch)) * Mat4::from_rotation_y(yaw.to_radians())
+}
+
+/// The wood against the wall and the item in front of it, as the game places them.
+fn frame_parts(entity: &EntitySnapshot, pictures: &PlayerSkinBank) -> Vec<ModelPart> {
+    let facing = frame_facing(entity.facing);
+    let corner = Mat4::from_translation(Vec3::splat(-0.5));
+    let mut parts = Vec::new();
+    if !entity.invisible
+        && let Some(shape) = pictures.shape(FRAME_MODEL)
+    {
+        let transform = facing * corner;
+        parts.push(ModelPart { shape, transform });
+    }
+    if let Some(shape) = entity.item.as_ref().and_then(|item| pictures.shape(item)) {
+        let depth = if entity.invisible { 0.5 } else { 0.4375 };
+        let turn = f32::from(entity.item_rotation) * std::f32::consts::FRAC_PI_4;
+        // Pictures look away from the wall, blocks are half as large.
+        let (scale, about) = if shape.flat {
+            (0.5, std::f32::consts::PI)
+        } else {
+            (0.25, 0.0)
+        };
+        let transform = facing
+            * Mat4::from_translation(Vec3::Z * depth)
+            * Mat4::from_rotation_z(turn)
+            * Mat4::from_rotation_y(about)
+            * Mat4::from_scale(Vec3::splat(scale))
+            * corner;
+        parts.push(ModelPart { shape, transform });
+    }
+    parts
+}
+
 pub fn convert_entities(
     snaps: &[EntitySnapshot],
     anim_secs: f32,
     sub_tick_alpha: f32,
     visibility: SceneVisibility,
+    pictures: &PlayerSkinBank,
 ) -> Vec<EntityRenderInstance> {
     let alpha = sub_tick_alpha.clamp(0.0, 1.0);
     snaps
         .iter()
         .filter(|entity| {
+            // An invisible frame still shows its item.
+            if entity.invisible && entity.kind != EntityKind::ItemFrame {
+                return false;
+            }
             if entity.is_player || entity.is_local_player {
                 return visibility.players;
             }
@@ -173,6 +256,13 @@ pub fn convert_entities(
             let speed = e.velocity.length();
             let step_dist = (e.position - e.prev_position).length() as f32;
             let motion = speed.max(step_dist * 4.0);
+            let is_frame = e.kind == EntityKind::ItemFrame;
+            let pos = if is_frame {
+                // Frames belong to a block, whichever place within it the packet names.
+                e.position.as_vec3().floor() + Vec3::splat(0.5)
+            } else {
+                pos
+            };
             EntityRenderInstance {
                 id: e.entity_id,
                 kind: map_entity_kind(e),
@@ -184,14 +274,35 @@ pub fn convert_entities(
                 limb_swing_amount: (motion * 2.5).clamp(0.0, 1.0),
                 scale: 1.0,
                 color_rgba: entity_color(e),
-                sneaking: false,
+                sneaking: e.sneaking,
                 skin_hash: e.skin_hash.clone(),
                 slim_arms: e.slim_arms,
                 username: e.username.clone().or_else(|| e.name.clone()),
                 is_mob: is_mob(e.kind),
+                parts: if is_frame {
+                    frame_parts(e, pictures)
+                } else {
+                    dropped_item(e, pictures)
+                },
+                ..Default::default()
             }
         })
         .collect()
+}
+
+/// Lights entities like the blocks around them.
+pub(crate) fn light_entities(store: &WorldStore, entities: &mut [EntityRenderInstance]) {
+    for entity in entities {
+        let height = if entity.kind == EntityVisualKind::Model {
+            0.0
+        } else {
+            0.9
+        };
+        let place = Vec3::from_array(entity.position) + Vec3::Y * height;
+        if let Some(light) = store.light_at(place) {
+            entity.light = light;
+        }
+    }
 }
 
 pub(crate) fn demo_entities(project: &StageProject, anim_secs: f32) -> Vec<EntityRenderInstance> {
@@ -214,6 +325,7 @@ pub(crate) fn demo_entities(project: &StageProject, anim_secs: f32) -> Vec<Entit
         slim_arms: false,
         username: Some("Steve".into()),
         is_mob: false,
+        ..Default::default()
     }]
 }
 
@@ -364,6 +476,8 @@ pub struct SessionEngine {
     uploaded_skin_revision: u64,
     last_requested_tick: Option<u64>,
     live_entities: Vec<EntitySnapshot>,
+    /// For frames in which the world is busy.
+    entity_light: HashMap<i32, [f32; 2]>,
     live_local_player: Option<LocalPlayerPov>,
     live_world_tod_hours: Option<f32>,
     live_rain_level: f32,
@@ -411,6 +525,7 @@ impl SessionEngine {
             uploaded_skin_revision,
             last_requested_tick: None,
             live_entities: Vec::new(),
+            entity_light: HashMap::new(),
             live_local_player: None,
             live_world_tod_hours: None,
             live_rain_level: 0.0,
@@ -637,14 +752,7 @@ impl SessionEngine {
     }
 
     fn sync_entity_skins_to_gpu(&mut self) {
-        for e in &self.live_entities {
-            if e.is_player || e.is_local_player {
-                let uname = e.username.as_deref().or(e.name.as_deref());
-                let _ = self
-                    .skin_bank
-                    .resolve_or_load(e.skin_hash.as_deref(), uname, e.slim_arms);
-            }
-        }
+        load_pictures(&mut self.skin_bank, &self.live_entities);
         let rev = self.skin_bank.revision();
         if rev != self.uploaded_skin_revision {
             let uploads = skin_bank_to_uploads(&self.skin_bank);
@@ -976,12 +1084,23 @@ impl SessionEngine {
             now,
         );
         let entities = if self.is_real_replay_loaded() {
-            convert_entities(
+            let mut entities = convert_entities(
                 &self.live_entities,
                 elapsed_secs,
                 sub_tick_alpha,
                 project.visibility,
-            )
+                &self.skin_bank,
+            );
+            let light = |world: &WorldMeshManager| light_entities(world.store(), &mut entities);
+            let read = self.world.as_ref().and_then(|world| world.try_read(light));
+            if read.is_some() {
+                self.entity_light = entities.iter().map(|e| (e.id, e.light)).collect();
+            } else {
+                for entity in &mut entities {
+                    entity.light = *self.entity_light.get(&entity.id).unwrap_or(&entity.light);
+                }
+            }
+            entities
         } else if project.is_demo_project() {
             demo_entities(project, elapsed_secs)
         } else {
@@ -1138,5 +1257,23 @@ mod tests {
         assert_eq!((second.cx, second.cz, second.kind), (10, 0, MeshKind::Full));
         assert!(q.is_empty());
         assert!(q.pop_nearest(Vec3::ZERO).is_none());
+    }
+
+    #[test]
+    fn frames_face_away_from_the_wall() {
+        // Down, up, north, south, west, east.
+        let directions = [
+            Vec3::NEG_Y,
+            Vec3::Y,
+            Vec3::NEG_Z,
+            Vec3::Z,
+            Vec3::NEG_X,
+            Vec3::X,
+        ];
+        for (facing, direction) in directions.into_iter().enumerate() {
+            // The wood lies at the end of the block model, against the wall.
+            let back = frame_facing(facing as u8).transform_vector3(Vec3::Z);
+            assert!(back.abs_diff_eq(-direction, 1e-5), "{facing}: {back}");
+        }
     }
 }

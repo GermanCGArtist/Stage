@@ -1,11 +1,14 @@
 //! Minecraft 64x64 player skin loader, legacy 64x32 upgrader, and cached skin bank.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use hashbrown::HashMap;
 use image::{GenericImageView, ImageFormat, Rgba, RgbaImage};
 
+use crate::items::Pictures;
 use crate::packs::AssetPackStack;
+use stage_types::shape::TexturedShape;
 
 /// Width & height of normalized modern Minecraft player skins.
 pub const SKIN_SIZE: u32 = 64;
@@ -39,6 +42,9 @@ pub struct PlayerSkinBank {
     username_to_key: HashMap<String, String>,
     cache_roots: Vec<PathBuf>,
     revision: u64,
+    /// Where items are read from.
+    packs: Option<Arc<AssetPackStack>>,
+    shapes: HashMap<String, Option<Arc<TexturedShape>>>,
 }
 
 impl Default for PlayerSkinBank {
@@ -66,6 +72,8 @@ impl PlayerSkinBank {
             username_to_key: HashMap::new(),
             cache_roots: default_skin_cache_roots(),
             revision: 1,
+            packs: None,
+            shapes: HashMap::new(),
         };
         bank.insert_or_replace("steve", procedural_default_skin(false), false);
         bank.insert_or_replace("alex", procedural_default_skin(true), true);
@@ -111,7 +119,10 @@ impl PlayerSkinBank {
     /// Inserts or replaces a skin texture by normalized key. Returns its `u32` layer index.
     pub fn insert_or_replace(&mut self, key: &str, rgba64x64: Vec<u8>, slim_default: bool) -> u32 {
         debug_assert_eq!(rgba64x64.len(), SKIN_RGBA_BYTES);
-        let norm = normalize_skin_hash(key);
+        self.insert(normalize_skin_hash(key), rgba64x64, slim_default)
+    }
+
+    fn insert(&mut self, norm: String, rgba64x64: Vec<u8>, slim_default: bool) -> u32 {
         if let Some(&existing_id) = self.key_to_id.get(&norm) {
             if let Some(slot) = self.skins.get_mut(existing_id as usize) {
                 slot.rgba64x64 = rgba64x64;
@@ -130,6 +141,40 @@ impl PlayerSkinBank {
         self.key_to_id.insert(norm, id);
         self.revision += 1;
         id
+    }
+
+    /// Model of an item by its name without `minecraft:`. Its pictures join the bank.
+    pub fn item_shape(&mut self, name: &str) -> Option<Arc<TexturedShape>> {
+        self.read_shape(name, crate::items::item_shape)
+    }
+
+    /// A model from the game files, for example `block/item_frame`.
+    pub fn model_shape(&mut self, model: &str) -> Option<Arc<TexturedShape>> {
+        self.read_shape(model, crate::items::model_shape)
+    }
+
+    /// A model that was read before.
+    pub fn shape(&self, name: &str) -> Option<Arc<TexturedShape>> {
+        self.shapes.get(name).cloned().flatten()
+    }
+
+    fn read_shape(
+        &mut self,
+        name: &str,
+        read: fn(&AssetPackStack, &str) -> Option<(TexturedShape, Pictures)>,
+    ) -> Option<Arc<TexturedShape>> {
+        if let Some(known) = self.shapes.get(name) {
+            return known.clone();
+        }
+        let read = self.packs.as_ref().and_then(|packs| read(packs, name));
+        let shape = read.map(|(shape, pictures)| {
+            for (key, picture) in pictures {
+                self.insert(key.to_ascii_lowercase(), picture, false);
+            }
+            Arc::new(shape)
+        });
+        self.shapes.insert(name.to_owned(), shape.clone());
+        shape
     }
 
     /// Looks up an already-loaded skin index without touching disk.
@@ -272,13 +317,14 @@ pub fn load_player_skins(vanilla_jar: Option<&Path>) -> PlayerSkinBank {
     if let Some(jar_path) = vanilla_jar {
         let _ = stack.push_vanilla_jar(jar_path);
     }
-    load_player_skins_from_packs(&stack)
+    load_player_skins_from_packs(&Arc::new(stack))
 }
 
 /// Loads default player skins from an already-opened [`AssetPackStack`] (so resource pack
 /// overrides of `steve.png` / `alex.png` are respected!) and registers local launcher skin caches.
-pub fn load_player_skins_from_packs(packs: &AssetPackStack) -> PlayerSkinBank {
+pub fn load_player_skins_from_packs(packs: &Arc<AssetPackStack>) -> PlayerSkinBank {
     let mut bank = PlayerSkinBank::new_procedural();
+    bank.packs = Some(Arc::clone(packs));
 
     // Load wide Steve -> index 0, slim Alex -> index 1
     if let Some(bytes) = packs

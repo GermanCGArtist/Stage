@@ -925,7 +925,7 @@ extern "C" int32_t nv_pt_upload_entities(
     size_t err_cap)
 {
     if (!ctx) return -1;
-    static_assert(sizeof(PtEntityVertex) == 52, "PtEntityVertex must match EntityVertex (52 bytes)");
+    static_assert(sizeof(PtEntityVertex) == 60, "PtEntityVertex must match EntityVertex (60 bytes)");
 
     if (skin_rgba8 && skin_count > 0) {
         const size_t sbytes = (size_t)skin_count * 64 * 64 * 4;

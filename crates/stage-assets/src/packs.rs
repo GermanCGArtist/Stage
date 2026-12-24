@@ -49,6 +49,14 @@ pub struct AssetPackStack {
     layers: Vec<PackLayer>,
 }
 
+impl std::fmt::Debug for AssetPackStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.layers.iter().map(|layer| &layer.info.name))
+            .finish()
+    }
+}
+
 impl Default for AssetPackStack {
     fn default() -> Self {
         Self::new()

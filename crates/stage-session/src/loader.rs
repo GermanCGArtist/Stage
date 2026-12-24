@@ -115,7 +115,7 @@ impl SceneAssets {
             load_default_assets(Some(version), &packs, &AssetBuildConfig::default())
                 .with_context(|| format!("Failed to load Minecraft assets for {version}"))?;
         Ok(Self {
-            skins: load_player_skins_from_packs(&stack),
+            skins: load_player_skins_from_packs(&Arc::new(stack)),
             atlas: Arc::new(atlas),
             visuals: Arc::new(visuals),
             key: AssetKey {

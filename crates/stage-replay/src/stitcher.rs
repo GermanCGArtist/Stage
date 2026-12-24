@@ -1424,6 +1424,11 @@ impl VirtualTimelinePlayer {
                 pitch_deg,
                 head_yaw_deg,
                 velocity,
+                sneaking: false,
+                invisible: false,
+                item: None,
+                item_rotation: 0,
+                facing: 0,
             },
         );
     }
@@ -1654,6 +1659,11 @@ impl VirtualTimelinePlayer {
                             pitch_deg: pitch_deg.unwrap_or(0.0),
                             head_yaw_deg: head_yaw_deg.unwrap_or(yaw),
                             velocity: velocity.unwrap_or_default(),
+                            sneaking: false,
+                            invisible: false,
+                            item: None,
+                            item_rotation: 0,
+                            facing: 0,
                         },
                     );
                 }
@@ -1691,6 +1701,24 @@ impl VirtualTimelinePlayer {
                     }
                     if let Some(hy) = head_yaw_deg {
                         ent.head_yaw_deg = hy;
+                    }
+                }
+            }
+            EntityEvent::Data { entity_id, data } => {
+                if let Some(ent) = self.entities.get_mut(&entity_id) {
+                    ent.sneaking = data.sneaking.unwrap_or(ent.sneaking);
+                    ent.invisible = data.invisible.unwrap_or(ent.invisible);
+                    if let Some(name) = data.custom_name
+                        && !ent.is_player
+                    {
+                        ent.name = name;
+                    }
+                    if matches!(ent.kind, EntityKind::Item | EntityKind::ItemFrame) {
+                        if let Some(item) = data.item {
+                            ent.item = item;
+                        }
+                        ent.item_rotation = data.item_rotation.unwrap_or(ent.item_rotation);
+                        ent.facing = data.facing.unwrap_or(ent.facing);
                     }
                 }
             }

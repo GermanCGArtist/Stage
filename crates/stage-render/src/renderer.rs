@@ -2999,6 +2999,13 @@ impl StageRenderer {
                 }
                 mix(&mut key, ent.yaw_rad.to_bits() as u64);
                 mix(&mut key, ent.pitch_rad.to_bits() as u64);
+                mix(&mut key, u64::from(ent.sneaking));
+                for part in &ent.parts {
+                    mix(&mut key, Arc::as_ptr(&part.shape) as u64);
+                    for value in part.transform.to_cols_array() {
+                        mix(&mut key, value.to_bits() as u64);
+                    }
+                }
             }
 
             // After raster frames the picture on screen is not a path-traced one.

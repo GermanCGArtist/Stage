@@ -780,6 +780,7 @@ struct EntityVsIn {{
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) skin_layer: u32,
+    @location(5) light: vec2<f32>,
 }};
 
 struct EntityVsOut {{
@@ -789,6 +790,7 @@ struct EntityVsOut {{
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) @interpolate(flat) skin_layer: u32,
+    @location(5) light: vec2<f32>,
 }};
 
 @vertex
@@ -800,6 +802,7 @@ fn vs_entity(in: EntityVsIn) -> EntityVsOut {{
     out.uv = in.uv;
     out.color = in.color;
     out.skin_layer = in.skin_layer;
+    out.light = in.light;
     return out;
 }}
 
@@ -835,7 +838,7 @@ fn fs_entity(in: EntityVsOut) -> @location(0) vec4<f32> {{
 
     let n = normalize(in.normal);
     if (frame.lens_style.z > 0.5) {{
-        return vec4<f32>(vanilla_fog(albedo * vanilla_light(n, 1.0, 0.0), in.world_pos), alpha);
+        return vec4<f32>(vanilla_fog(albedo * vanilla_light(n, in.light.y, in.light.x), in.world_pos), alpha);
     }}
     let sun_dir = normalize(frame.sun_dir_tod.xyz);
     let sun_vis = smoothstep(-0.08, 0.12, sun_dir.y);
@@ -845,7 +848,10 @@ fn fs_entity(in: EntityVsOut) -> @location(0) vec4<f32> {{
     let direct = frame.sun_color_intensity.rgb * frame.sun_color_intensity.w * ndl * shadow * sun_vis;
     let cool_sky = mix(frame.sky_zenith_rain.rgb, frame.sky_horizon_fog.rgb, 0.42) * vec3<f32>(0.88, 0.96, 1.12);
     let hemi = mix(frame.sky_horizon_fog.rgb * 0.28, cool_sky * 0.78, n.y * 0.5 + 0.5) + vec3<f32>(0.035, 0.045, 0.072);
-    var col = albedo * (direct + hemi);
+    // The same balance of sky and lamps as on the blocks around it.
+    let sky_scale = mix(0.28, 1.0, in.light.y * in.light.y * 0.4 + in.light.y * 0.6);
+    let lamps = vec3<f32>(1.28, 0.68, 0.26) * in.light.x * in.light.x * 1.25;
+    var col = albedo * (direct + hemi * sky_scale + lamps);
 
     let dist = length(in.world_pos - frame.camera_pos_time.xyz);
     let fog_f = clamp(1.0 - exp(-dist / max(frame.post_params.w, 64.0) * (0.9 + frame.sky_horizon_fog.w)), 0.0, 0.90);

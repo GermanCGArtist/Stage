@@ -1,8 +1,10 @@
 //! Articulated 3D Minecraft box model generator with full 64x64 player skin UV mapping,
 //! 3D outer overlay layers (Hat, Jacket, Sleeves, Pants), wide/slim arms, and procedural Steve/Alex skins.
 
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 use hashbrown::HashMap;
 
 use crate::types::{EntityRenderInstance, EntityVisualKind};
@@ -10,7 +12,10 @@ use crate::types::{EntityRenderInstance, EntityVisualKind};
 /// Sentinel `skin_layer` value indicating untextured vertex-colored geometry (mobs/items/boxes).
 pub const ENTITY_UNTEXTURED_LAYER: u32 = u32::MAX;
 
-/// Vertex for articulated 3D entity box meshes (52 bytes).
+/// Open sky and no lamp.
+pub const DAYLIGHT: [f32; 2] = [0.0, 1.0];
+
+/// Vertex for articulated 3D entity box meshes (60 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct EntityVertex {
@@ -19,15 +24,18 @@ pub struct EntityVertex {
     pub uv: [f32; 2],
     pub color: [f32; 4],
     pub skin_layer: u32,
+    /// Block light and sky light at the entity, from 0 to 1.
+    pub light: [f32; 2],
 }
 
 impl EntityVertex {
-    pub const ATTRIBS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    pub const ATTRIBS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
         0 => Float32x3,
         1 => Float32x3,
         2 => Float32x2,
         3 => Float32x4,
         4 => Uint32,
+        5 => Float32x2,
     ];
 
     pub fn buffer_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -149,7 +157,7 @@ fn generate_procedural_skin(is_alex: bool) -> Vec<u8> {
     );
     fill_rect(
         &mut img,
-        52,
+        60,
         55,
         arm_w,
         2,
@@ -212,6 +220,7 @@ fn append_solid_box(
                 uv: [0.0, 0.0],
                 color,
                 skin_layer: ENTITY_UNTEXTURED_LAYER,
+                light: DAYLIGHT,
             });
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -339,9 +348,53 @@ fn append_mc_uv_box(
                 uv: uvs[i],
                 color: [1.0, 1.0, 1.0, 1.0],
                 skin_layer,
+                light: DAYLIGHT,
             });
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+fn append_parts(
+    verts: &mut Vec<EntityVertex>,
+    indices: &mut Vec<u32>,
+    ent: &EntityRenderInstance,
+    motion: Mat4,
+    skin_lookup: &HashMap<String, u32>,
+) {
+    let place = Mat4::from_translation(Vec3::from_array(ent.position)) * motion;
+    for part in &ent.parts {
+        let transform = place * part.transform;
+        let mut texture = None;
+        for face in &part.shape.faces {
+            // Neighbouring faces mostly share their picture.
+            let skin_layer = match texture {
+                Some((key, layer)) if Arc::ptr_eq(key, &face.texture) => layer,
+                _ => match skin_lookup.get(&*face.texture) {
+                    Some(&layer) => {
+                        texture = Some((&face.texture, layer));
+                        layer
+                    }
+                    None => continue,
+                },
+            };
+            let corners = face
+                .corners
+                .map(|corner| transform.transform_point3(Vec3::from_array(corner)));
+            let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+            let base = verts.len() as u32;
+            for (corner, uv) in corners.iter().zip(face.uvs) {
+                verts.push(EntityVertex {
+                    pos: corner.to_array(),
+                    normal: normal.normalize_or_zero().to_array(),
+                    uv,
+                    color: [1.0; 4],
+                    skin_layer,
+                    light: DAYLIGHT,
+                });
+            }
+            indices.extend([0, 1, 2, 0, 2, 3].map(|corner| base + corner));
+        }
     }
 }
 
@@ -373,6 +426,7 @@ pub fn build_entity_geometry<'a>(
     let mut indices = Vec::with_capacity(count * 432);
 
     for ent in entities {
+        let first_vertex = verts.len();
         let s = ent.scale.clamp(0.15, 6.0);
         let px = s / 16.0; // 1 Minecraft skin pixel = 1/16 block
         let origin = Vec3::from_array(ent.position);
@@ -1182,6 +1236,16 @@ pub fn build_entity_geometry<'a>(
                     );
                 }
             }
+            EntityVisualKind::Model => {
+                append_parts(&mut verts, &mut indices, ent, Mat4::IDENTITY, skin_lookup);
+            }
+            EntityVisualKind::Item if !ent.parts.is_empty() => {
+                let phase = ent.id as f32;
+                let bob = (time_secs * 2.0 + phase).sin() * 0.1 + 0.1;
+                let motion = Mat4::from_translation(Vec3::Y * bob)
+                    * Mat4::from_rotation_y(time_secs + phase * 0.7);
+                append_parts(&mut verts, &mut indices, ent, motion, skin_lookup);
+            }
             EntityVisualKind::Item => {
                 let bob = (time_secs * 2.5 + ent.id as f32).sin() * 0.08 * s;
                 let spin = Mat3::from_rotation_y(time_secs * 1.6 + ent.id as f32 * 0.7);
@@ -1212,6 +1276,9 @@ pub fn build_entity_geometry<'a>(
                     col,
                 );
             }
+        }
+        for vertex in &mut verts[first_vertex..] {
+            vertex.light = ent.light;
         }
     }
 

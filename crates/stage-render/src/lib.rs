@@ -30,9 +30,9 @@ pub use renderer::{
 pub use types::{
     AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, Frustum, GizmoVertex,
     LiveBackends, MAT_FLAG_FOLIAGE, MAT_FLAG_GLASS, MAT_FLAG_LOD, MAT_FLAG_WATER, MeshBufferData,
-    MeshKind, NORMAL_NEG_X, NORMAL_NEG_Y, NORMAL_NEG_Z, NORMAL_POS_X, NORMAL_POS_Y, NORMAL_POS_Z,
-    NORMAL_UP_FOLIAGE, PlayerSkinUpload, RenderFrameParams, RendererStats, ShutterMoment,
-    TerrainVertex, build_camera_gizmos, camera_projection, compute_sun_direction,
+    MeshKind, ModelPart, NORMAL_NEG_X, NORMAL_NEG_Y, NORMAL_NEG_Z, NORMAL_POS_X, NORMAL_POS_Y,
+    NORMAL_POS_Z, NORMAL_UP_FOLIAGE, PlayerSkinUpload, RenderFrameParams, RendererStats,
+    ShutterMoment, TerrainVertex, build_camera_gizmos, camera_projection, compute_sun_direction,
 };
 
 #[cfg(test)]
@@ -383,6 +383,8 @@ mod tests {
                 slim_arms: false,
                 username: None,
                 is_mob: false,
+                parts: Vec::new(),
+                light: [0.0, 1.0],
             };
             let (verts, indices) = entities::build_entity_geometry(&[inst], 1.25, &lookup);
             assert_eq!(

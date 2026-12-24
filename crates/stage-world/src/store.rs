@@ -759,6 +759,39 @@ impl WorldStore {
             .unwrap_or(0)
     }
 
+    /// Block light and sky light at a place, from 0 to 1. Blends the blocks around it,
+    /// without the dark inside of solid ones. `None` where no chunk is loaded.
+    pub fn light_at(&self, place: Vec3) -> Option<[f32; 2]> {
+        let low = (place - 0.5).floor();
+        let share = place - 0.5 - low;
+        let mut sum = [0.0; 2];
+        let mut total = 0.0;
+        let mut loaded = false;
+        for corner in 0..8 {
+            let offset = Vec3::new(
+                (corner & 1) as f32,
+                (corner >> 1 & 1) as f32,
+                (corner >> 2) as f32,
+            );
+            let [x, y, z] = (low + offset).to_array().map(|v| v as i32);
+            let Some(chunk) = self.chunks.get(&(x.div_euclid(16), z.div_euclid(16))) else {
+                continue;
+            };
+            loaded = true;
+            let (block, sky) =
+                chunk.get_light(x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize);
+            if (block, sky) == (0, 0) {
+                continue;
+            }
+            let near = offset * share + (1.0 - offset) * (1.0 - share);
+            let weight = near.element_product();
+            sum[0] += f32::from(block) / 15.0 * weight;
+            sum[1] += f32::from(sky) / 15.0 * weight;
+            total += weight;
+        }
+        loaded.then(|| sum.map(|value| if total > 1e-4 { value / total } else { 0.0 }))
+    }
+
     /// Computes world-space axis-aligned bounding box `([min_x, min_y, min_z], [max_x, max_y, max_z])`
     /// across all loaded chunks.
     pub fn world_bounds(&self) -> Option<([i32; 3], [i32; 3])> {

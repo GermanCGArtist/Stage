@@ -1,5 +1,6 @@
 //! Shared decoded world, chunk, entity, and frame-delta DTOs for `stage-replay`.
 
+use crate::entity_data::EntityData;
 use std::collections::BTreeMap;
 
 use glam::{DVec3, Vec3};
@@ -232,6 +233,7 @@ pub enum EntityKind {
     Minecart,
     Boat,
     Item,
+    ItemFrame,
     GenericMob,
     #[default]
     Other,
@@ -269,6 +271,19 @@ pub struct EntitySnapshot {
     pub pitch_deg: f32,
     pub head_yaw_deg: f32,
     pub velocity: Vec3,
+    #[serde(default)]
+    pub sneaking: bool,
+    #[serde(default)]
+    pub invisible: bool,
+    /// Item that a dropped item or an item frame shows, without `minecraft:`.
+    #[serde(default)]
+    pub item: Option<String>,
+    /// Eighths of a turn of the item in a frame.
+    #[serde(default)]
+    pub item_rotation: u8,
+    /// Side that a frame faces: down, up, north, south, west, east.
+    #[serde(default)]
+    pub facing: u8,
 }
 
 impl EntitySnapshot {
@@ -332,6 +347,10 @@ pub enum EntityEvent {
         yaw_deg: Option<f32>,
         pitch_deg: Option<f32>,
         head_yaw_deg: Option<f32>,
+    },
+    Data {
+        entity_id: i32,
+        data: EntityData,
     },
     Remove(Vec<i32>),
     LocalPlayerPose {

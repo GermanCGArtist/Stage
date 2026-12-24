@@ -21,7 +21,8 @@ use stage_world::{SavedWorld, WorldMeshManager};
 use crate::replay_feed::ReplayFeed;
 use crate::session::{
     LIMB_SPEED, atlas_to_upload, convert_chunk_upload, convert_entities, demo_entities,
-    enabled_extra_pack_paths, mc_ticks_to_hours, skin_bank_to_uploads,
+    enabled_extra_pack_paths, light_entities, load_pictures, mc_ticks_to_hours,
+    skin_bank_to_uploads,
 };
 
 /// Per-frame overrides applied on top of a Stage project. The defaults leave the project unchanged.
@@ -471,7 +472,7 @@ impl OffscreenScene {
                         &extra,
                         &AssetBuildConfig::default(),
                     )?;
-                    skins = load_player_skins_from_packs(&packs);
+                    skins = load_player_skins_from_packs(&Arc::new(packs));
                     (Arc::new(atlas), Arc::new(visuals))
                 }
             };
@@ -560,16 +561,7 @@ impl OffscreenScene {
                 let before = replay.last_tick;
                 replay.advance(tick)?;
                 if before != Some(tick) {
-                    for entity in &replay.entities {
-                        if entity.is_player || entity.is_local_player {
-                            let name = entity.username.as_deref().or(entity.name.as_deref());
-                            let _ = self.skins.resolve_or_load(
-                                entity.skin_hash.as_deref(),
-                                name,
-                                entity.slim_arms,
-                            );
-                        }
-                    }
+                    load_pictures(&mut self.skins, &replay.entities);
                     if self.skins.revision() != self.uploaded_skin_revision {
                         self.uploaded_skin_revision = self.skins.revision();
                         self.renderer.upload_player_skins(
@@ -584,7 +576,13 @@ impl OffscreenScene {
                         Some((.., snapshots)) if first != tick => snapshots,
                         _ => &replay.entities,
                     };
-                    let there = convert_entities(snapshots, opens as f32, first_alpha, visibility);
+                    let there = convert_entities(
+                        snapshots,
+                        opens as f32,
+                        first_alpha,
+                        visibility,
+                        &self.skins,
+                    );
                     opening_entities = Some((there, tick - first));
                 }
                 if let Some(feed) = &mut replay.feed {
@@ -611,10 +609,15 @@ impl OffscreenScene {
                     camera.position,
                 );
             }
-            (
-                convert_entities(&replay.entities, time as f32, sub_alpha, visibility),
-                replay.sky,
-            )
+            let mut entities = convert_entities(
+                &replay.entities,
+                time as f32,
+                sub_alpha,
+                visibility,
+                &self.skins,
+            );
+            light_entities(replay.world.store(), &mut entities);
+            (entities, replay.sky)
         } else {
             (demo_entities(project, time as f32), None)
         };

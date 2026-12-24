@@ -10,18 +10,23 @@ use glam::{DVec3, Vec3};
 use serde::Deserialize;
 use tracing::warn;
 
+use crate::entity_data::read_entity_data;
 use crate::types::{
     BlockUpdate, ChunkSection, DecodedChunk, EntityEvent, EntityKind, EntitySnapshot,
     PlayerProfile, ReplayError, Result,
 };
 
 const MC_26_3_PROTOCOL_JSON: &str = include_str!("../../../data/mc_26_3_protocol.json");
+const MC_26_3_ITEMS: &str = include_str!("../../../data/mc_26_3_items.txt");
 const MC_26_3_BLOCKSTATES_TSV: &str = include_str!("../../../data/mc_26_3_blockstates.tsv");
 const MC_26_1_1_PROTOCOL_JSON: &str = include_str!("../../../data/mc_26_1_1_protocol.json");
+const MC_26_1_1_ITEMS: &str = include_str!("../../../data/mc_26_1_1_items.txt");
 const MC_26_1_1_BLOCKSTATES_TSV: &str = include_str!("../../../data/mc_26_1_1_blockstates.tsv");
 const MC_1_21_4_PROTOCOL_JSON: &str = include_str!("../../../data/mc_1_21_4_protocol.json");
+const MC_1_21_4_ITEMS: &str = include_str!("../../../data/mc_1_21_4_items.txt");
 const MC_1_21_4_BLOCKSTATES_TSV: &str = include_str!("../../../data/mc_1_21_4_blockstates.tsv");
 const MC_1_21_1_PROTOCOL_JSON: &str = include_str!("../../../data/mc_1_21_1_protocol.json");
+const MC_1_21_1_ITEMS: &str = include_str!("../../../data/mc_1_21_1_items.txt");
 const MC_1_21_1_BLOCKSTATES_TSV: &str = include_str!("../../../data/mc_1_21_1_blockstates.tsv");
 
 static PROTO_777_CACHE: OnceLock<Arc<ProtocolTable>> = OnceLock::new();
@@ -67,6 +72,7 @@ pub struct PlayPacketIds {
     pub set_time: i32,
     pub game_event: i32,
     pub add_entity: i32,
+    pub set_entity_data: i32,
     pub remove_entities: i32,
     pub move_entity_pos: i32,
     pub move_entity_pos_rot: i32,
@@ -88,6 +94,8 @@ pub struct ProtocolTable {
     pub entity_types_by_id: HashMap<u32, String>,
     pub entity_kinds_by_id: HashMap<u32, EntityKind>,
     pub block_states: Vec<BlockStateEntry>,
+    /// Item names without `minecraft:`, by their number in packets.
+    items: Vec<&'static str>,
 }
 
 impl ProtocolTable {
@@ -134,7 +142,8 @@ impl ProtocolTable {
         Arc::clone(PROTO_777_CACHE.get_or_init(|| {
             Arc::new(
                 Self::from_embedded_str(MC_26_3_PROTOCOL_JSON, MC_26_3_BLOCKSTATES_TSV)
-                    .expect("embedded mc_26_3 protocol data must be valid"),
+                    .expect("embedded mc_26_3 protocol data must be valid")
+                    .with_items(MC_26_3_ITEMS),
             )
         }))
     }
@@ -144,7 +153,8 @@ impl ProtocolTable {
         Arc::clone(PROTO_775_CACHE.get_or_init(|| {
             Arc::new(
                 Self::from_embedded_str(MC_26_1_1_PROTOCOL_JSON, MC_26_1_1_BLOCKSTATES_TSV)
-                    .expect("embedded mc_26_1_1 protocol data must be valid"),
+                    .expect("embedded mc_26_1_1 protocol data must be valid")
+                    .with_items(MC_26_1_1_ITEMS),
             )
         }))
     }
@@ -154,7 +164,8 @@ impl ProtocolTable {
         Arc::clone(PROTO_769_CACHE.get_or_init(|| {
             Arc::new(
                 Self::from_embedded_str(MC_1_21_4_PROTOCOL_JSON, MC_1_21_4_BLOCKSTATES_TSV)
-                    .expect("embedded mc_1_21_4 protocol data must be valid"),
+                    .expect("embedded mc_1_21_4 protocol data must be valid")
+                    .with_items(MC_1_21_4_ITEMS),
             )
         }))
     }
@@ -164,7 +175,8 @@ impl ProtocolTable {
         Arc::clone(PROTO_767_CACHE.get_or_init(|| {
             Arc::new(
                 Self::from_embedded_str(MC_1_21_1_PROTOCOL_JSON, MC_1_21_1_BLOCKSTATES_TSV)
-                    .expect("embedded mc_1_21_1 protocol data must be valid"),
+                    .expect("embedded mc_1_21_1 protocol data must be valid")
+                    .with_items(MC_1_21_1_ITEMS),
             )
         }))
     }
@@ -196,6 +208,7 @@ impl ProtocolTable {
             set_time: req("minecraft:set_time")?,
             game_event: req("minecraft:game_event")?,
             add_entity: req("minecraft:add_entity")?,
+            set_entity_data: req("minecraft:set_entity_data")?,
             remove_entities: req("minecraft:remove_entities")?,
             move_entity_pos: req("minecraft:move_entity_pos")?,
             move_entity_pos_rot: req("minecraft:move_entity_pos_rot")?,
@@ -274,7 +287,23 @@ impl ProtocolTable {
             entity_types_by_id,
             entity_kinds_by_id,
             block_states,
+            items: Vec::new(),
         })
+    }
+
+    fn with_items(mut self, names: &'static str) -> Self {
+        self.items = names.lines().collect();
+        self
+    }
+
+    /// Item name without `minecraft:`.
+    pub fn item_name(&self, number: i32) -> Option<&'static str> {
+        self.items.get(usize::try_from(number).ok()?).copied()
+    }
+
+    /// Newer versions keep the side that frames face in their data.
+    pub(crate) fn frames_store_direction(&self) -> bool {
+        self.protocol_version >= 773
     }
 
     /// Classify a numeric protocol `entity_type` into a high-level [`EntityKind`].
@@ -517,6 +546,11 @@ impl<'a> BinReader<'a> {
         self.data.len().saturating_sub(self.pos)
     }
 
+    /// Everything that was not read yet.
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        &self.data[self.pos.min(self.data.len())..]
+    }
+
     #[inline]
     pub fn read_u8(&mut self) -> Result<u8> {
         if self.pos >= self.data.len() {
@@ -674,7 +708,7 @@ impl<'a> BinReader<'a> {
         self.skip_nbt_payload(tag_type, 0)
     }
 
-    fn skip_nbt_payload(&mut self, tag_type: u8, depth: u32) -> Result<()> {
+    pub(crate) fn skip_nbt_payload(&mut self, tag_type: u8, depth: u32) -> Result<()> {
         if depth > 512 {
             return Err(ReplayError::Protocol(
                 "NBT nesting depth exceeded 512".into(),
@@ -967,6 +1001,7 @@ pub fn classify_entity_kind(name: &str) -> EntityKind {
         | "minecraft:parched" => EntityKind::Skeleton,
         "minecraft:creeper" => EntityKind::Creeper,
         "minecraft:item" | "minecraft:experience_orb" => EntityKind::Item,
+        "minecraft:item_frame" | "minecraft:glow_item_frame" => EntityKind::ItemFrame,
         "minecraft:cow"
         | "minecraft:mooshroom"
         | "minecraft:pig"
@@ -1336,22 +1371,22 @@ pub fn decode_play_packet(
         let x = r.read_f64_be()?;
         let y = r.read_f64_be()?;
         let z = r.read_f64_be()?;
-        let (velocity, pitch_deg, yaw_deg, head_yaw_deg) = if modern_26 {
+        let (velocity, pitch_deg, yaw_deg, head_yaw_deg, extra) = if modern_26 {
             let vel = r.read_lp_vec3()?;
             let x_rot = byte_angle_to_deg(r.read_i8()?);
             let y_rot = byte_angle_to_deg(r.read_i8()?);
             let y_head = byte_angle_to_deg(r.read_i8()?);
-            let _data = r.read_varint()?;
-            (vel, x_rot, y_rot, y_head)
+            let extra = r.read_varint()?;
+            (vel, x_rot, y_rot, y_head, extra)
         } else {
             let x_rot = byte_angle_to_deg(r.read_i8()?);
             let y_rot = byte_angle_to_deg(r.read_i8()?);
             let y_head = byte_angle_to_deg(r.read_i8()?);
-            let _data = r.read_varint()?;
+            let extra = r.read_varint()?;
             let vx = (r.read_i16_be()? as f32) / 8000.0;
             let vy = (r.read_i16_be()? as f32) / 8000.0;
             let vz = (r.read_i16_be()? as f32) / 8000.0;
-            (Vec3::new(vx, vy, vz), x_rot, y_rot, y_head)
+            (Vec3::new(vx, vy, vz), x_rot, y_rot, y_head, extra)
         };
         let is_player = entity_type == proto.player_entity_type_id;
         let kind = if is_player {
@@ -1379,8 +1414,25 @@ pub fn decode_play_packet(
                 pitch_deg,
                 head_yaw_deg,
                 velocity,
+                sneaking: false,
+                invisible: false,
+                item: None,
+                item_rotation: 0,
+                facing: extra.clamp(0, 5) as u8,
             },
         )));
+    }
+
+    if packet_id == ids.set_entity_data {
+        let entity_id = r.read_varint()?;
+        let data = read_entity_data(&mut r, proto);
+        if data.is_empty() {
+            return Ok(DecodedPlayPacket::Ignored);
+        }
+        return Ok(DecodedPlayPacket::Entity(EntityEvent::Data {
+            entity_id,
+            data,
+        }));
     }
 
     if packet_id == ids.remove_entities {
