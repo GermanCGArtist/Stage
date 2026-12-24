@@ -32,7 +32,7 @@ use stage_replay::{
 use stage_types::{
     CameraPose, ClipSourceKind, SceneVisibility, StageProject, output_time_to_replay_tick,
 };
-use stage_world::{PreparedChunk, SavedWorld, WorldMeshManager, WorldMeshUpdates};
+use stage_world::{PreparedChunk, SavedWorld, WorldMeshManager};
 use tracing::{info, warn};
 
 use crate::live_world::LiveWorld;
@@ -806,15 +806,8 @@ impl SessionEngine {
             self.live_local_player = None;
             self.live_world_tod_hours = None;
             self.live_rain_level = 0.0;
-            if let Some((mut world, anchor)) = saved_world {
-                let updates = world.flush_sync(anchor);
-                {
-                    let mut renderer = self.renderer.lock();
-                    renderer.clear_chunks();
-                    renderer.set_vram_budget_mb(project.world.vram_budget_mb);
-                }
-                self.apply_mesh_updates_immediate(updates, anchor);
-                self.world = Some(LiveWorld::spawn(world, anchor)?);
+            if let Some((world, anchor)) = saved_world {
+                self.start_live_world(world, anchor)?;
                 return Ok(format!(
                     "Opened Minecraft world · MC {}",
                     project.mc_version
@@ -913,22 +906,11 @@ impl SessionEngine {
             recenter_cameras_around(project, anchor);
         }
 
-        // Synchronously mesh all initially loaded chunks so frame 1 is populated cleanly!
-        world.load_saved_world_sync(anchor, 12, || false);
-        let updates = world.flush_sync(anchor);
-        self.pending_gpu_uploads.clear();
-        {
-            let mut r = self.renderer.lock();
-            r.clear_chunks();
-            r.set_vram_budget_mb(project.world.vram_budget_mb);
-        }
-        self.apply_mesh_updates_immediate(updates, anchor);
-
-        let stats = world.stats();
+        let loaded = world.store().chunk_count();
+        self.start_live_world(world, anchor)?;
         let clip_count = player.clip_count();
         let mut summary = format!(
-            "Loaded {clip_count} clip(s) · {} chunks ({} full, {} LOD) · MC {detected_ver}",
-            stats.loaded_chunks, stats.full_meshes, stats.lod_meshes
+            "Loaded {clip_count} clip(s) · {loaded} chunks · MC {detected_ver}",
         );
         if skipped > 0 {
             use std::fmt::Write as _;
@@ -945,21 +927,20 @@ impl SessionEngine {
             let prepared = PreparedChunk::prepare_all(std::mem::take(&mut delta.loaded_chunks));
             PreparedReplayDelta { delta, prepared }
         }));
-        self.world = Some(LiveWorld::spawn(world, anchor)?);
         Ok(summary)
     }
 
-    fn apply_mesh_updates_immediate(&self, updates: WorldMeshUpdates, cam_pos: Vec3) {
-        if updates.is_empty() {
-            return;
+    fn start_live_world(&mut self, mut world: WorldMeshManager, anchor: Vec3) -> Result<()> {
+        let budget = world.settings().vram_budget_mb;
+        if let Some(queue) = crate::live_faces::spawn(&self.device, &self.queue) {
+            world.set_face_queue(queue);
         }
-        let mut r = self.renderer.lock();
-        for (cx, cz, kind) in updates.removals {
-            r.remove_chunk_kind(cx, cz, convert_mesh_kind(kind));
-        }
-        for up in updates.uploads {
-            r.upload_chunk(&self.device, convert_chunk_upload(up), cam_pos);
-        }
+        self.world = Some(LiveWorld::spawn(world, anchor)?);
+        self.pending_gpu_uploads.clear();
+        let mut renderer = self.renderer.lock();
+        renderer.clear_chunks();
+        renderer.set_vram_budget_mb(budget);
+        Ok(())
     }
 
     /// Time-budgeted GPU chunk upload drainer, prioritizing chunks closest to the camera.

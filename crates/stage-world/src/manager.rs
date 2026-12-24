@@ -122,9 +122,33 @@ fn build_mesh_pool() -> Arc<rayon::ThreadPool> {
     Arc::new(pool)
 }
 
+/// The compute worker returns compact face rows. Dropping a request
+/// (shutdown, failed map or device loss) always schedules CPU fallback.
+pub struct FaceJob {
+    pub packed: Vec<u32>,
+    finish: Option<Box<dyn FnOnce(Option<Vec<u32>>) + Send>>,
+}
+
+impl FaceJob {
+    pub fn complete(mut self, faces: Vec<u32>) {
+        if let Some(finish) = self.finish.take() {
+            finish(Some(faces));
+        }
+    }
+}
+
+impl Drop for FaceJob {
+    fn drop(&mut self) {
+        if let Some(finish) = self.finish.take() {
+            finish(None);
+        }
+    }
+}
+
 /// Manages chunk storage, camera-prioritized Rayon background meshing, automatic far LODs,
 /// RAM LRU eviction, and GPU upload batch generation.
 pub struct WorldMeshManager {
+    face_queue: Option<crossbeam_channel::Sender<FaceJob>>,
     store: WorldStore,
     saved_terrain: Option<SavedTerrain>,
     registry: Arc<BlockRegistryVisuals>,
@@ -148,6 +172,7 @@ impl WorldMeshManager {
     pub fn new(registry: Arc<BlockRegistryVisuals>, settings: WorldRenderSettings) -> Self {
         let store = WorldStore::new(settings.keep_unloaded_chunks, settings.ram_budget_mb);
         Self {
+            face_queue: None,
             store,
             saved_terrain: None,
             registry,
@@ -303,6 +328,10 @@ impl WorldMeshManager {
         self.last_pending_count + self.in_flight.len()
     }
 
+    pub fn set_face_queue(&mut self, queue: crossbeam_channel::Sender<FaceJob>) {
+        self.face_queue = Some(queue);
+    }
+
     pub fn in_flight_jobs(&self) -> usize {
         self.in_flight.len()
     }
@@ -336,7 +365,9 @@ impl WorldMeshManager {
     }
 
     pub fn saved_last_error(&self) -> Option<&str> {
-        self.saved_terrain.as_ref().and_then(SavedTerrain::last_error)
+        self.saved_terrain
+            .as_ref()
+            .and_then(SavedTerrain::last_error)
     }
 
     pub fn saved_failed_chunks(&self) -> usize {
@@ -403,15 +434,43 @@ impl WorldMeshManager {
                 self.in_flight.insert((job.cx, job.cz), job.kind);
                 let registry = Arc::clone(&self.registry);
                 let completed = Arc::clone(&self.completed);
+                let gpu = self
+                    .face_queue
+                    .as_ref()
+                    .filter(|q| job.kind == MeshKind::Full && !q.is_full())
+                    .map(|q| (q.clone(), Arc::clone(&self.mesh_pool)));
                 self.mesh_pool.spawn(move || {
-                    let upload = execute_mesh_job(&job.hood, &registry, job.kind);
-                    let done = CompletedMeshJob {
-                        cx: job.cx,
-                        cz: job.cz,
-                        revision: job.revision,
-                        upload,
+                    let packed = gpu
+                        .as_ref()
+                        .filter(|(q, _)| !q.is_full())
+                        .map(|_| crate::mesher::pack_sections(&job.hood, &registry))
+                        .unwrap_or_default();
+                    let finish = move |faces: Option<Vec<u32>>| {
+                        let upload = match faces {
+                            Some(rows) => {
+                                crate::mesher::mesh_with_faces(&job.hood, &registry, Some(&rows))
+                            }
+                            None => execute_mesh_job(&job.hood, &registry, job.kind),
+                        };
+                        completed.lock().push(CompletedMeshJob {
+                            cx: job.cx,
+                            cz: job.cz,
+                            revision: job.revision,
+                            upload,
+                        });
                     };
-                    completed.lock().push(done);
+                    if let Some((queue, pool)) = gpu
+                        && !packed.is_empty()
+                    {
+                        let request = FaceJob {
+                            packed,
+                            finish: Some(Box::new(move |rows| pool.spawn(move || finish(rows)))),
+                        };
+                        // Never block Rayon behind an overloaded GPU.
+                        let _ = queue.try_send(request);
+                    } else {
+                        finish(None);
+                    }
                 });
             }
         }

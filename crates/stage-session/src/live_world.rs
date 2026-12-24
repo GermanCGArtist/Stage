@@ -198,4 +198,43 @@ mod tests {
         }
         assert!(!live.active());
     }
+
+    /// Reproducible loader benchmark with an optional simulated viewport cadence.
+    /// No rendering or OptiX uploads are included in these timings.
+    #[test]
+    #[ignore = "set STAGE_BENCH_WORLD to a local Minecraft save"]
+    fn saved_world_throughput() {
+        let path = std::env::var_os("STAGE_BENCH_WORLD").unwrap();
+        let save = stage_world::SavedWorld::open(std::path::Path::new(&path)).unwrap();
+        let camera = save.spawn;
+        let version = save.version.clone();
+        let (_, registry, _) =
+            stage_assets::load_default_assets(Some(&version), &[], &Default::default()).unwrap();
+        let registry = Arc::new(registry);
+        let gpu = stage_render::HeadlessGpuContext::new().unwrap();
+        let mut settings = StageProject::demo_citadel().world;
+        settings.render_distance_chunks = 64;
+        for hybrid in [false, true, true, false] {
+            let save = stage_world::SavedWorld::open(std::path::Path::new(&path)).unwrap();
+            let mut world = WorldMeshManager::new(registry.clone(), settings.clone());
+            world.attach_saved_world(save, &version);
+            if hybrid {
+                world.set_face_queue(crate::live_faces::spawn(&gpu.device, &gpu.queue).unwrap());
+            }
+            let start = std::time::Instant::now();
+            let live = LiveWorld::spawn(world, camera).unwrap();
+            while live.active() {
+                thread::sleep(Duration::from_millis(16));
+                drop(live.poll(camera));
+                live.feedback(0, 0);
+                assert!(start.elapsed().as_secs() < 300);
+            }
+            let stats = live.read(WorldMeshManager::stats);
+            assert!(stats.loaded_chunks > 0);
+            eprintln!(
+                "hybrid={hybrid} elapsed={:?} stats={stats:?}",
+                start.elapsed()
+            );
+        }
+    }
 }
