@@ -88,6 +88,7 @@ fn same(a: &StageProject, b: &StageProject) -> bool {
         camera_cuts,
         look_keyframes,
         look,
+        preview,
         visibility,
         world,
         resource_packs,
@@ -105,6 +106,7 @@ fn same(a: &StageProject, b: &StageProject) -> bool {
         && *camera_cuts == b.camera_cuts
         && *look_keyframes == b.look_keyframes
         && *look == b.look
+        && *preview == b.preview
         && *visibility == b.visibility
         && *world == b.world
         && *resource_packs == b.resource_packs
@@ -123,6 +125,13 @@ fn to_json(project: &StageProject) -> Value {
     value
 }
 
+/// Parts of the project that differ, apart from the playhead and measurements.
+pub fn changes(old: &StageProject, new: &StageProject) -> Vec<String> {
+    changed_paths(&to_json(old), &to_json(new))
+        .into_iter()
+        .collect()
+}
+
 fn describe(paths: &BTreeSet<String>) -> &'static str {
     let part = |path: &String| path.split('/').next().unwrap_or_default().to_owned();
     let mut parts = paths.iter().map(part);
@@ -138,6 +147,7 @@ fn describe(paths: &BTreeSet<String>) -> &'static str {
         "look_keyframes" => "sky change",
         "look" => "look change",
         "world" => "world change",
+        "preview" => "preview change",
         "export" => "export settings",
         "resource_packs" => "resource pack change",
         _ => "change",

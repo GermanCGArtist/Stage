@@ -393,4 +393,43 @@ mod tests {
         assert_eq!(app.project.camera_tracks.len(), cameras);
         assert!(!app.timeline.history.can_undo());
     }
+
+    #[test]
+    fn showing_a_project_does_not_change_it() {
+        let palette = Palette::for_preset(ThemePreset::Graphite);
+        let mut project = StageProject::demo_citadel();
+        project.look.renderer = RenderMode::PathTracing;
+        project.preview.path_tracer.max_samples = 1000;
+        project.export.samples = 200;
+        let before = project.clone();
+        let mut show = |name: &str, add: &mut dyn FnMut(&mut egui::Ui, &mut StageProject)| {
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| add(ui, &mut project));
+                });
+            }
+            assert_eq!(stage_edit::changes(&before, &project), [""; 0], "{name}");
+        };
+        for (tab, name, _) in InspectorTab::ALL_TABS {
+            for available in [false, true] {
+                let support = RendererSupport {
+                    ray_tracing: available,
+                    path_tracing: available,
+                };
+                show(name, &mut |ui, project| {
+                    show_inspector(ui, &palette, project, &mut tab.clone(), 0, &mut 0, support);
+                });
+            }
+        }
+        for (tab, name, _) in LeftTab::ALL {
+            show(name, &mut |ui, project| {
+                show_left_rail(ui, &palette, project, &mut tab.clone(), &mut 0, &mut 0);
+            });
+        }
+        show("Export", &mut |ui, project| {
+            let state = &mut ExportModalState::default();
+            show_export_modal(ui.ctx(), &palette, project, &mut true, state, None, None);
+        });
+    }
 }

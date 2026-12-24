@@ -218,7 +218,7 @@ impl StageApp {
             if engine.is_probing_encoders() {
                 push(None, "Checking FFmpeg".into(), palette.meta);
             }
-            if self.project.look.renderer == stage_types::RenderMode::PathTracing
+            if engine.live_renderer() == stage_types::RenderMode::PathTracing
                 && let Some((done, total)) = engine.renderer.lock().pt_progress()
                 && done < total
             {

@@ -2,6 +2,7 @@
 //! Camera & Keyframe Transform/FOV/DOF/Easing, Vibrant Visuals & HDR, and World/Streaming Performance.
 
 mod look_tab;
+mod preview_section;
 mod widgets;
 mod world_tab;
 
@@ -40,6 +41,13 @@ pub enum InspectorAction {
     RemoveWorld,
 }
 
+/// Renderers that this computer and this build can use besides raster.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RendererSupport {
+    pub ray_tracing: bool,
+    pub path_tracing: bool,
+}
+
 pub fn show_inspector(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -47,7 +55,7 @@ pub fn show_inspector(
     tab: &mut InspectorTab,
     selected_camera_idx: usize,
     selected_keyframe_idx: &mut usize,
-    ray_tracing_available: bool,
+    support: RendererSupport,
 ) -> Vec<InspectorAction> {
     let mut actions = Vec::new();
     let mut changed = false;
@@ -78,7 +86,7 @@ pub fn show_inspector(
                 ui.add_space(6.0);
             }
             if matches!(*tab, InspectorTab::All | InspectorTab::LookHdr) {
-                changed |= ui_look_hdr_section(ui, palette, project, ray_tracing_available);
+                changed |= ui_look_hdr_section(ui, palette, project, support);
                 ui.add_space(6.0);
             }
             if matches!(*tab, InspectorTab::All | InspectorTab::World) {

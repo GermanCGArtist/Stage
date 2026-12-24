@@ -4,6 +4,7 @@
 mod benchmark;
 mod cli;
 mod editing;
+mod final_preview;
 mod layout;
 mod loading;
 mod preferences;
@@ -16,6 +17,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use cli::{CaptureWhen, CliArgs, parse_cli_args};
+use final_preview::FinalPreview;
 use layout::{PanelId, Workspace};
 use loading::{Loading, SceneInputs};
 use preferences::PreferenceStore;
@@ -25,10 +27,11 @@ use eframe::egui::{self, Margin, Stroke, Vec2};
 use stage_encode::ExportStatus;
 use stage_session::{SceneAssets, SessionEngine};
 use stage_types::{
-    ClipSourceKind, FlashbackClipRef, MubSessionSummary, ResourcePackEntry, StageProject,
+    ClipSourceKind, FlashbackClipRef, MubSessionSummary, PreviewMode, RenderMode,
+    ResourcePackEntry, StageProject,
 };
 use stage_ui::{self as theme, ButtonTone, Palette, ThemePreset};
-use stage_ui_inspector::{InspectorAction, InspectorTab, show_inspector};
+use stage_ui_inspector::{InspectorAction, InspectorTab, RendererSupport, show_inspector};
 use stage_ui_left_rail::{LeftRailAction, LeftTab, show_left_rail};
 use stage_ui_modals::export_modal::{self, ExportModalAction, ExportModalState, show_export_modal};
 use stage_ui_modals::minimap::{MinimapAction, MinimapSnapshot, MinimapState, show_minimap_window};
@@ -91,6 +94,7 @@ struct StageApp {
     pack_reload_rx: Option<crossbeam_channel::Receiver<anyhow::Result<SceneAssets>>>,
     pack_reload_again: bool,
     loading: Option<Loading>,
+    final_preview: FinalPreview,
     scene_inputs: SceneInputs,
     jump_player_when_loaded: bool,
 
@@ -98,6 +102,8 @@ struct StageApp {
     benchmark: Option<benchmark::ViewportBench>,
     screenshot_path: Option<PathBuf>,
     capture_when: CaptureWhen,
+    preview_override: Option<(PreviewMode, RenderMode)>,
+    final_preview_on_start: bool,
     frames_rendered: u32,
     screenshot_requested: bool,
     screenshot_saved: bool,
@@ -183,11 +189,14 @@ impl StageApp {
             pack_reload_rx: None,
             pack_reload_again: false,
             loading: None,
+            final_preview: FinalPreview::default(),
             scene_inputs: SceneInputs::default(),
             jump_player_when_loaded: false,
             benchmark: None,
             screenshot_path: cli.screenshot_path,
             capture_when: cli.capture_when,
+            preview_override: cli.preview,
+            final_preview_on_start: cli.final_preview,
             frames_rendered: 0,
             screenshot_requested: false,
             screenshot_saved: false,
@@ -263,8 +272,8 @@ impl StageApp {
         };
         project.saved_world = Some(folder);
         if self.benchmark.is_some() {
-            project.world.render_distance_chunks = 64;
-            project.look.renderer = stage_types::RenderMode::PathTracing;
+            project.preview.world.render_distance_chunks = 64;
+            project.preview.mode = stage_types::PreviewMode::PathTracing;
         }
         self.open_project(project, save_path, !attach);
     }
@@ -763,6 +772,7 @@ impl StageApp {
                 return;
             }
             if i.key_pressed(egui::Key::Escape) {
+                self.final_preview.close();
                 self.show_export_modal = false;
                 self.show_mub_modal = false;
             }
@@ -771,6 +781,9 @@ impl StageApp {
             }
             if i.key_pressed(egui::Key::Space) {
                 self.toggle_play();
+            }
+            if i.key_pressed(egui::Key::P) {
+                self.start_final_preview();
             }
             if i.key_pressed(egui::Key::K) {
                 self.add_keyframe_at_playhead();
@@ -817,7 +830,23 @@ impl StageApp {
         }
     }
 
+    /// Applies `--preview` and `--final-preview` once the project is there.
+    fn apply_preview_arguments(&mut self) {
+        if self.scene_pending() || self.is_loading() {
+            return;
+        }
+        if let Some((mode, renderer)) = self.preview_override.take() {
+            self.project.preview.mode = mode;
+            self.project.preview.renderer = renderer;
+            self.timeline.history.absorb(&self.project);
+        }
+        if std::mem::take(&mut self.final_preview_on_start) {
+            self.start_final_preview();
+        }
+    }
+
     fn process_screenshot_lifecycle(&mut self, ctx: &egui::Context) {
+        self.apply_preview_arguments();
         let Some(ref target_path) = self.screenshot_path else {
             return;
         };
@@ -866,11 +895,13 @@ impl StageApp {
                     || self
                         .session
                         .as_ref()
-                        .is_some_and(|session| session.is_streaming())
+                        .is_some_and(SessionEngine::preview_pending)
             }
         };
         // A window that never gets there is still captured, so a script cannot hang.
-        if waiting && self.started_at.elapsed().as_secs() < 90 {
+        if (waiting || self.final_preview.is_rendering())
+            && self.started_at.elapsed().as_secs() < 90
+        {
             self.frames_rendered = 0;
             ctx.request_repaint();
             return;
@@ -1184,10 +1215,15 @@ impl eframe::App for StageApp {
                         &mut self.inspector_tab,
                         self.selected_camera_idx,
                         &mut self.selected_keyframe_idx,
-                        self.session.as_ref().is_some_and(|session| {
-                            let r = session.renderer.lock();
-                            r.supports_ray_tracing() || r.supports_path_tracing()
-                        }),
+                        self.session
+                            .as_ref()
+                            .map_or_else(RendererSupport::default, |session| {
+                                let renderer = session.renderer.lock();
+                                RendererSupport {
+                                    ray_tracing: renderer.supports_ray_tracing(),
+                                    path_tracing: renderer.supports_path_tracing(),
+                                }
+                            }),
                     );
                     let panel = ui.max_rect().expand(8.0);
                     self.workspace
@@ -1229,15 +1265,18 @@ impl eframe::App for StageApp {
                         && !self.show_mub_modal
                         && !self.updater.open
                         && !self.show_preferences
+                        && !self.final_preview.covers_viewport()
                         && !self.timeline.is_grabbing(),
                 );
             });
         self.show_loading_card(ctx, &palette, viewport_rect);
+        self.show_final_preview(ctx, &palette, viewport_rect);
         self.handle_panel_shortcuts(ctx);
         for act in vp_actions {
             match act {
                 ViewportAction::JumpToPlayer => self.jump_to_next_player(),
                 ViewportAction::FrameWorld => self.frame_loaded_world(),
+                ViewportAction::FinalPreview => self.start_final_preview(),
             }
         }
 
@@ -1332,22 +1371,12 @@ impl eframe::App for StageApp {
                 .session
                 .as_ref()
                 .is_some_and(SessionEngine::is_probing_encoders);
-        let pt_converging = !exporting
-            && self.project.look.renderer == stage_types::RenderMode::PathTracing
-            && self.session.as_ref().is_some_and(|session| {
-                session
-                    .renderer
-                    .lock()
-                    .pt_progress()
-                    .is_some_and(|(cur, total)| cur < total)
-            });
-        let streaming_or_rt_pending = !exporting
-            && self.session.as_ref().is_some_and(|session| {
-                session.is_streaming()
-                    || self.project.look.renderer == stage_types::RenderMode::RayTracing
-                        && session.renderer.lock().ray_build_pending()
-            });
-        if bg_active || pt_converging || streaming_or_rt_pending {
+        let preview_pending = !exporting
+            && self
+                .session
+                .as_ref()
+                .is_some_and(SessionEngine::preview_pending);
+        if bg_active || preview_pending {
             ctx.request_repaint();
         }
 
@@ -1437,7 +1466,10 @@ impl eframe::App for StageApp {
                 vram_budget_mb: tel.vram_budget_mb,
                 ram_used_mb: tel.ram_used_mb,
                 ram_budget_mb: tel.ram_budget_mb,
-                is_path_tracing: self.project.look.renderer == stage_types::RenderMode::PathTracing,
+                is_path_tracing: self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.live_renderer() == stage_types::RenderMode::PathTracing),
                 pt_progress,
                 pt_ias_ms,
                 pt_trace_ms,

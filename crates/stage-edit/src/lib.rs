@@ -9,4 +9,4 @@ mod diff;
 mod history;
 
 pub use command::{CameraSpec, CommandError, EditCommand, KeySpec, KeyValues, Section, Selected};
-pub use history::{Applied, EditError, EditGroup, History};
+pub use history::{Applied, EditError, EditGroup, History, changes};

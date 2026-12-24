@@ -1,7 +1,7 @@
 //! WORLD inspector tab: saved terrain management, streaming distances, LODs, memory budgets.
 
 use eframe::egui::{self, Margin, RichText, Vec2};
-use stage_types::{RenderMode, StageProject};
+use stage_types::{PreviewMode, RenderMode, StageProject};
 use stage_ui::{self as theme, ButtonTone, Palette};
 
 use crate::InspectorAction;
@@ -70,6 +70,7 @@ pub(crate) fn ui_world_section(
         ui.add_space(4.0);
         theme::term_divider(ui, palette);
 
+        group_label(ui, palette, "Terrain in the viewport");
         egui::Grid::new("world_distance_grid")
             .num_columns(2)
             .spacing([8.0, 4.0])
@@ -77,16 +78,17 @@ pub(crate) fn ui_world_section(
                 ui.label("Render distance");
                 if ui
                     .add(
-                        egui::DragValue::new(&mut project.world.render_distance_chunks)
+                        egui::DragValue::new(&mut project.preview.world.render_distance_chunks)
                             .range(1..=u32::MAX)
                             .suffix(" ch"),
                     )
                     .changed()
                 {
-                    project.world.near_detail_chunks = project
+                    project.preview.world.near_detail_chunks = project
+                        .preview
                         .world
                         .near_detail_chunks
-                        .min(project.world.render_distance_chunks);
+                        .min(project.preview.world.render_distance_chunks);
                     changed = true;
                 }
                 ui.end_row();
@@ -94,16 +96,17 @@ pub(crate) fn ui_world_section(
                 ui.label("Full-detail distance");
                 if ui
                     .add(
-                        egui::DragValue::new(&mut project.world.near_detail_chunks)
+                        egui::DragValue::new(&mut project.preview.world.near_detail_chunks)
                             .range(1..=u32::MAX)
                             .suffix(" ch"),
                     )
                     .changed()
                 {
-                    project.world.render_distance_chunks = project
+                    project.preview.world.render_distance_chunks = project
+                        .preview
                         .world
                         .render_distance_chunks
-                        .max(project.world.near_detail_chunks);
+                        .max(project.preview.world.near_detail_chunks);
                     changed = true;
                 }
                 ui.end_row();
@@ -112,7 +115,7 @@ pub(crate) fn ui_world_section(
         changed |= theme::term_toggle(
             ui,
             palette,
-            &mut project.world.keep_unloaded_chunks,
+            &mut project.preview.world.keep_unloaded_chunks,
             "Keep unloaded chunks",
             palette.mr,
         )
@@ -121,7 +124,7 @@ pub(crate) fn ui_world_section(
         changed |= theme::term_toggle(
             ui,
             palette,
-            &mut project.world.distant_horizons_lods,
+            &mut project.preview.world.distant_horizons_lods,
             "Simplify distant terrain",
             palette.player,
         )
@@ -132,7 +135,7 @@ pub(crate) fn ui_world_section(
             ui,
             palette,
             "GPU memory",
-            &mut project.world.vram_budget_mb,
+            &mut project.preview.world.vram_budget_mb,
             2048..=24576,
             " MB",
         );
@@ -140,20 +143,25 @@ pub(crate) fn ui_world_section(
             ui,
             palette,
             "Memory",
-            &mut project.world.ram_budget_mb,
+            &mut project.preview.world.ram_budget_mb,
             4096..=65536,
             " MB",
         );
-        if project.look.renderer != RenderMode::PathTracing {
-            let prev_shadow = project.world.shadow_resolution;
+        let traced = match project.preview.mode {
+            PreviewMode::Automatic => false,
+            PreviewMode::PathTracing => true,
+            PreviewMode::Manual => project.preview.renderer == RenderMode::PathTracing,
+        };
+        if !traced {
+            let prev_shadow = project.preview.world.shadow_resolution;
             ui.horizontal(|ui| {
                 ui.label("Shadow detail");
                 egui::ComboBox::from_id_salt("shadow_resolution")
-                    .selected_text(format!("{} px", project.world.shadow_resolution))
+                    .selected_text(format!("{} px", project.preview.world.shadow_resolution))
                     .show_ui(ui, |ui| {
                         for size in [1024, 2048, 4096, 8192] {
                             ui.selectable_value(
-                                &mut project.world.shadow_resolution,
+                                &mut project.preview.world.shadow_resolution,
                                 size,
                                 format!("{size} px"),
                             );
@@ -162,7 +170,7 @@ pub(crate) fn ui_world_section(
             })
             .response
             .on_hover_text("Sharpness of sun shadows. 8192 px needs about 800 MB of GPU memory.");
-            if project.world.shadow_resolution != prev_shadow {
+            if project.preview.world.shadow_resolution != prev_shadow {
                 changed = true;
             }
         } else {

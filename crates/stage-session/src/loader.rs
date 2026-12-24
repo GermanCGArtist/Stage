@@ -123,6 +123,11 @@ impl SceneAssets {
         })
     }
 
+    pub(crate) fn match_project(&self, project: &StageProject) -> bool {
+        self.key.version == project.mc_version
+            && self.key.packs == enabled_extra_pack_paths(project)
+    }
+
     /// Loads assets for `project`, unless `cached` already matches.
     fn for_project(
         project: &StageProject,
@@ -322,7 +327,8 @@ fn load(
     let version = project.mc_version.clone();
     let assets = SceneAssets::for_project(&project, &version, cached, report)?;
     report.check()?;
-    let mut world = WorldMeshManager::new(Arc::clone(&assets.visuals), project.world.clone());
+    let mut world =
+        WorldMeshManager::new(Arc::clone(&assets.visuals), project.preview.world.clone());
     let saved_spawn = saved.as_ref().map(|saved| saved.spawn);
     if let Some(saved) = saved {
         world.attach_saved_world(saved, &version);

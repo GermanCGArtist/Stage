@@ -35,7 +35,7 @@ use crate::shaders::{
     gizmo_wgsl, post_wgsl, ray_mask_wgsl, shadow_wgsl, sky_wgsl, terrain_wgsl,
 };
 use crate::types::{
-    AtlasUpload, ChunkMeshUpload, Frustum, GizmoVertex, MeshKind, PlayerSkinUpload,
+    AtlasUpload, ChunkMeshUpload, Frustum, GizmoVertex, LiveBackends, MeshKind, PlayerSkinUpload,
     RenderFrameParams, RendererStats, TerrainVertex, compute_sun_direction,
     reversed_camera_projection,
 };
@@ -664,6 +664,8 @@ pub struct StageRenderer {
     pt_accum_size: (u32, u32),
     pt_scene_rev: u64,
     pt_displayed: Option<u64>,
+    /// The last viewport frame was path traced.
+    pt_on_screen: bool,
     pt_submitted: u64,
     pt_generation: u64,
     pt_in_flight: bool,
@@ -1662,6 +1664,7 @@ impl StageRenderer {
             pt_accum_size: (0, 0),
             pt_scene_rev: 0,
             pt_displayed: None,
+            pt_on_screen: false,
             pt_submitted: 0,
             pt_generation: 0,
             pt_in_flight: false,
@@ -2074,20 +2077,22 @@ impl StageRenderer {
         self.upload_traced_chunk(upload);
     }
 
-    /// The live viewport keeps geometry only in its active renderer. Offline
-    /// callers can still use upload_chunk when they need both representations.
+    /// Uploads to the renderers that the live viewport uses.
     pub fn upload_live_chunk(
         &mut self,
         device: &wgpu::Device,
         upload: ChunkMeshUpload,
         cam_pos: Vec3,
-        path_tracing: bool,
+        backends: LiveBackends,
     ) {
-        if path_tracing && self.pt_worker.is_some() {
+        let traced = backends.path_tracer && self.pt_worker.is_some();
+        if backends.raster || !traced {
+            self.arena.upload_ref(device, &upload, cam_pos);
+        }
+        if traced {
             self.upload_traced_chunk(upload);
         } else {
             self.update_anchors(&upload);
-            self.arena.upload_ref(device, &upload, cam_pos);
         }
     }
 
@@ -2145,11 +2150,24 @@ impl StageRenderer {
     }
 
     pub fn clear_chunks(&mut self) {
-        self.arena.clear();
         self.particle_anchors.clear();
-        if let Some(renderer) = &mut self.ray_renderer {
-            renderer.scene = None;
-            renderer.cached_trace_bg = None;
+        self.clear_backends(LiveBackends {
+            raster: true,
+            path_tracer: true,
+        });
+    }
+
+    /// Frees the terrain of one or both renderers.
+    pub fn clear_backends(&mut self, backends: LiveBackends) {
+        if backends.raster {
+            self.arena.clear();
+            if let Some(renderer) = &mut self.ray_renderer {
+                renderer.scene = None;
+                renderer.cached_trace_bg = None;
+            }
+        }
+        if !backends.path_tracer {
+            return;
         }
         if let Some(worker) = &self.pt_worker {
             worker.clear_chunks();
@@ -2902,7 +2920,12 @@ impl StageRenderer {
                 mix(&mut key, ent.pitch_rad.to_bits() as u64);
             }
 
-            let view_changed = key != self.pt_accum_key || self.pt_accum_size != (w, h);
+            // After raster frames the picture on screen is not a path-traced one.
+            let resumed = !std::mem::replace(&mut self.pt_on_screen, true);
+            if resumed {
+                self.pt_displayed = None;
+            }
+            let view_changed = resumed || key != self.pt_accum_key || self.pt_accum_size != (w, h);
             let moved = view_changed || self.pt_submitted != self.pt_scene_rev;
             if view_changed {
                 self.pt_accum_key = key;
@@ -2964,6 +2987,7 @@ impl StageRenderer {
             self.encode_sdr_tonemap(encoder);
             return;
         }
+        self.pt_on_screen = false;
         let raster_t0 = std::time::Instant::now();
         self.encode_scene(
             device,

@@ -1,5 +1,6 @@
 //! Command-line argument parsing for Stage.
 
+use stage_types::{PreviewMode, RenderMode};
 use std::path::PathBuf;
 
 use stage_ui::ThemePreset;
@@ -24,6 +25,9 @@ pub(crate) struct CliArgs {
     pub open_export_modal: bool,
     pub open_mub_modal: bool,
     pub open_preferences: bool,
+    /// Overrides how the viewport renders, for this run.
+    pub preview: Option<(PreviewMode, RenderMode)>,
+    pub final_preview: bool,
     pub jump_player: bool,
     pub export_codec: Option<stage_types::VideoCodec>,
     pub screenshot_path: Option<PathBuf>,
@@ -45,6 +49,8 @@ pub(crate) fn parse_cli_args() -> CliArgs {
     let mut open_export_modal = false;
     let mut open_mub_modal = false;
     let mut open_preferences = false;
+    let mut preview = None;
+    let mut final_preview = false;
     let mut jump_player = false;
     let mut export_codec = None;
     let mut screenshot_path = None;
@@ -79,6 +85,16 @@ pub(crate) fn parse_cli_args() -> CliArgs {
                     }
                 }
             }
+            "--preview" => {
+                preview = match args.next().as_deref() {
+                    Some("auto") => Some((PreviewMode::Automatic, RenderMode::Raster)),
+                    Some("trace") => Some((PreviewMode::PathTracing, RenderMode::PathTracing)),
+                    Some("raster") => Some((PreviewMode::Manual, RenderMode::Raster)),
+                    Some("rays") => Some((PreviewMode::Manual, RenderMode::RayTracing)),
+                    _ => None,
+                };
+            }
+            "--final-preview" => final_preview = true,
             "--jump-player" => {
                 jump_player = true;
             }
@@ -154,6 +170,8 @@ pub(crate) fn parse_cli_args() -> CliArgs {
         open_export_modal,
         open_mub_modal,
         open_preferences,
+        preview,
+        final_preview,
         jump_player,
         export_codec,
         screenshot_path,

@@ -8,8 +8,8 @@ use eframe::egui::{
 };
 use glam::Vec3;
 use stage_types::{
-    CameraPose, CameraTrack, EvaluatedCamera, FlyCamState, StageProject, eval_time_remap_norm,
-    evaluate_camera_track,
+    CameraPose, CameraTrack, EvaluatedCamera, FlyCamState, PreviewMode, RenderMode, StageProject,
+    eval_time_remap_norm, evaluate_camera_track,
 };
 
 use stage_session::session::SessionEngine;
@@ -140,6 +140,8 @@ impl Default for ViewportState {
 pub enum ViewportAction {
     JumpToPlayer,
     FrameWorld,
+    /// Render the current frame with the export settings.
+    FinalPreview,
 }
 
 impl ViewportState {
@@ -601,6 +603,7 @@ pub fn show_viewport(
     }
 
     let camera = state.current_camera_pose(project);
+    let mut renderer = RenderMode::Raster;
     let mut tod = project
         .effective_look_at(project.timeline.playhead_secs, None)
         .time_of_day;
@@ -623,6 +626,7 @@ pub fn show_viewport(
                 elapsed_secs,
             );
             tod = frame_params.look.time_of_day;
+            renderer = frame_params.look.renderer;
             let cb = stage_render::paint_callback(rect, Arc::clone(&eng.renderer), frame_params);
             painter.add(cb);
         }
@@ -775,6 +779,12 @@ pub fn show_viewport(
         " · Demo"
     };
 
+    let source = match renderer {
+        RenderMode::Raster => source.to_owned(),
+        RenderMode::RayTracing => format!("{source} · Ray traced"),
+        RenderMode::PathTracing => format!("{source} · Path traced"),
+    };
+
     // Plates share the edges of the viewport, so each one takes the longest text that still
     // leaves room for its neighbour and disappears when nothing fits.
     const PAD: f32 = 10.0;
@@ -785,7 +795,7 @@ pub fn show_viewport(
         border: hud_border,
         radius: theme::radius(ui),
     };
-    let tel = &project.telemetry;
+    let tel = project.telemetry.clone();
     let chunks = tel.chunks_full + tel.chunks_lod;
     let fov = camera.fov_deg;
     let cam_plate = hud.plate(
@@ -804,7 +814,7 @@ pub fn show_viewport(
 
     // Controls sit beside the camera plate when they fit and below it otherwise.
     const BUTTON: f32 = 24.0;
-    let controls_w = BUTTON * 6.0 + 4.0 * 5.0 + 6.0;
+    let controls_w = BUTTON * 8.0 + 4.0 * 7.0 + 6.0;
     let beside = top_free.width() >= controls_w;
     let controls_min = if beside {
         Pos2::new(top_free.left(), inner.top() - 4.0)
@@ -857,15 +867,14 @@ pub fn show_viewport(
         0.0
     };
     let replay_norm = eval_time_remap_norm(&project.timeline.time_remap, out_norm) as f32;
-    let look = &project.look;
     let hdr_plate = hud.plate(
         &painter,
         inner,
         egui::Align2::RIGHT_BOTTOM,
         &[format!(
             "{} · {:.0} nits",
-            look.hdr_mode.short_badge(),
-            look.peak_nits
+            project.export.hdr_mode.short_badge(),
+            project.look.peak_nits
         )],
         palette.warn,
     );
@@ -960,7 +969,7 @@ impl HudStyle {
 fn show_view_controls(
     ui: &mut egui::Ui,
     palette: &Palette,
-    project: &StageProject,
+    project: &mut StageProject,
     state: &mut ViewportState,
     actions: &mut Vec<ViewportAction>,
 ) {
@@ -1045,6 +1054,57 @@ fn show_view_controls(
     .clicked()
     {
         actions.push(ViewportAction::FrameWorld);
+    }
+    let preview = &mut project.preview;
+    theme::icon_menu_button(
+        ui,
+        palette,
+        Icon::Sun,
+        "Preview renderer",
+        ButtonTone::Quiet,
+        |ui| {
+            for (mode, label, hint) in PreviewMode::ALL {
+                if mode == PreviewMode::Manual {
+                    continue;
+                }
+                if ui
+                    .selectable_label(preview.mode == mode, label)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    preview.mode = mode;
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            for (renderer, label) in [
+                (RenderMode::Raster, "Raster"),
+                (RenderMode::RayTracing, "Ray tracing"),
+                (RenderMode::PathTracing, "Path tracing"),
+            ] {
+                let chosen = preview.mode == PreviewMode::Manual && preview.renderer == renderer;
+                if ui
+                    .selectable_label(chosen, format!("Only {}", label.to_lowercase()))
+                    .clicked()
+                {
+                    preview.mode = PreviewMode::Manual;
+                    preview.renderer = renderer;
+                    ui.close_menu();
+                }
+            }
+        },
+    );
+    if icon_button(
+        ui,
+        palette,
+        Icon::Preview,
+        "Final preview with the export settings",
+        "P",
+        ButtonTone::Quiet,
+    )
+    .clicked()
+    {
+        actions.push(ViewportAction::FinalPreview);
     }
 }
 

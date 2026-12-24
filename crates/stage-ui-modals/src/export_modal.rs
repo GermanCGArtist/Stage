@@ -8,7 +8,10 @@ use stage_encode::{
     EncoderCapabilityReport, ExportJobConfig, ExportProgress, ExportStatus, ResolvedBackend,
     build_ffmpeg_command, select_encoder,
 };
-use stage_types::{EncodeBackend, HdrMode, RenderMode, ResolutionPreset, StageProject, VideoCodec};
+use stage_types::{
+    EncodeBackend, HdrMode, RenderMode, ResolutionPreset, StageProject, VideoCodec,
+    WorldRenderSettings,
+};
 
 use stage_ui::{self as theme, ButtonTone, Palette};
 
@@ -420,6 +423,12 @@ fn export_settings(
 
     ui.add_space(6.0);
     theme::section_header(ui, "Renderer", palette.focus);
+    if theme::term_button_compact(ui, palette, "Copy from the preview", ButtonTone::Subtle)
+        .on_hover_text("Use the renderer, quality and terrain distances of the viewport")
+        .clicked()
+    {
+        project.export_like_preview();
+    }
     field(ui, palette, "Lighting", |ui| {
         choice(
             ui,
@@ -468,6 +477,47 @@ fn export_settings(
             });
         }
     }
+    field(ui, palette, "Shadows", |ui| {
+        let world = &mut project.world;
+        ui.add_enabled_ui(project.look.renderer != RenderMode::PathTracing, |ui| {
+            egui::ComboBox::from_id_salt("export_shadows")
+                .selected_text(format!("{} px", world.shadow_resolution))
+                .show_ui(ui, |ui| {
+                    for size in [1024, 2048, 4096, 8192] {
+                        ui.selectable_value(
+                            &mut world.shadow_resolution,
+                            size,
+                            format!("{size} px"),
+                        );
+                    }
+                });
+        });
+    });
+    terrain_settings(ui, palette, &mut project.world);
+}
+
+fn terrain_settings(ui: &mut egui::Ui, palette: &Palette, world: &mut WorldRenderSettings) {
+    field(ui, palette, "Distance", |ui| {
+        let changed = ui
+            .add(
+                egui::DragValue::new(&mut world.render_distance_chunks)
+                    .range(1..=u32::MAX)
+                    .suffix(" chunks"),
+            )
+            .changed();
+        if changed {
+            world.near_detail_chunks = world.near_detail_chunks.min(world.render_distance_chunks);
+        }
+        ui.label("full detail to");
+        if ui
+            .add(egui::DragValue::new(&mut world.near_detail_chunks).range(1..=u32::MAX))
+            .changed()
+        {
+            world.render_distance_chunks =
+                world.render_distance_chunks.max(world.near_detail_chunks);
+        }
+    });
+    ui.checkbox(&mut world.distant_horizons_lods, "Simplify distant terrain");
 }
 
 fn is_running(status: &ExportStatus) -> bool {

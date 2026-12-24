@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use stage_types::{
     CameraInterpolation, CameraKeyframe, CameraPose, EasingKind, LookKeyframe, LookPresetKind,
-    StageProject, TimeRemapPoint, evaluate_camera_track,
+    StageProject, TimeRemapPoint, TraceQuality, evaluate_camera_track,
 };
 
 /// One change to a project. Cameras are named by id or by their exact name, everything else by id.
@@ -128,6 +128,9 @@ pub enum EditCommand {
 pub enum Section {
     /// Picture settings, including the renderer that exports use.
     Look,
+    /// How the viewport renders while editing. Exports are not affected.
+    Preview,
+    /// Terrain distances and detail of exports.
     World,
     Export,
     Visibility,
@@ -433,22 +436,27 @@ fn check_settings(project: &StageProject) -> Result<()> {
         (0.0..=360.0).contains(&export.shutter_degrees),
         "shutter_degrees must be between 0 and 360",
     )?;
-    let world = &project.world;
-    check(
-        world.render_distance_chunks >= 1
-            && (1..=world.render_distance_chunks).contains(&world.near_detail_chunks),
-        "near_detail_chunks must be between 1 and render_distance_chunks",
-    )?;
-    check(
-        [1024, 2048, 4096, 8192].contains(&world.shadow_resolution),
-        "shadow_resolution must be 1024, 2048, 4096 or 8192",
-    )?;
-    check(
-        (1..=64).contains(&project.look.path_tracer.max_bounces)
-            && project.look.path_tracer.max_samples >= 1
-            && project.look.path_tracer.spp_per_pass >= 1,
-        "path tracing needs at least one bounce, sample and sample per pass",
-    )
+    for world in [&project.world, &project.preview.world] {
+        check(
+            world.render_distance_chunks >= 1
+                && (1..=world.render_distance_chunks).contains(&world.near_detail_chunks),
+            "near_detail_chunks must be between 1 and render_distance_chunks",
+        )?;
+        check(
+            [1024, 2048, 4096, 8192].contains(&world.shadow_resolution),
+            "shadow_resolution must be 1024, 2048, 4096 or 8192",
+        )?;
+    }
+    let export = TraceQuality::from(project.look.path_tracer);
+    for quality in [export, project.preview.path_tracer] {
+        check(
+            (1..=8).contains(&quality.max_bounces)
+                && (1..=16).contains(&quality.spp_per_pass)
+                && (1..=4096).contains(&quality.max_samples),
+            "path tracing takes 1 to 8 bounces, 1 to 16 samples per pass and at least one sample",
+        )?;
+    }
+    Ok(())
 }
 
 impl EditCommand {
@@ -705,6 +713,7 @@ impl EditCommand {
             Self::UpdateSettings { section, values } => {
                 match section {
                     Section::Look => patch(&mut project.look, values)?,
+                    Section::Preview => patch(&mut project.preview, values)?,
                     Section::World => patch(&mut project.world, values)?,
                     Section::Export => patch(&mut project.export, values)?,
                     Section::Visibility => patch(&mut project.visibility, values)?,

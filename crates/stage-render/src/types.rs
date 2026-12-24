@@ -629,3 +629,11 @@ pub fn compute_sun_direction(look: &LookSettings) -> Vec3 {
     let ce = elev.cos();
     Vec3::new(ce * azim.sin(), elev.sin(), -ce * azim.cos()).normalize_or_zero()
 }
+
+/// Renderers that hold the terrain of the live viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveBackends {
+    /// Rasterization and hardware ray tracing, which share their geometry.
+    pub raster: bool,
+    pub path_tracer: bool,
+}

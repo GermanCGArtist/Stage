@@ -2,21 +2,17 @@
 
 use eframe::egui::{self, Margin, RichText, Vec2};
 use stage_types::{
-    ClockSource, HdrMode, LookPresetKind, RenderMode, StageProject, TonemapperKind, VisualStyle,
-    WeatherKind,
+    ClockSource, LookPresetKind, RenderMode, StageProject, TonemapperKind, VisualStyle, WeatherKind,
 };
 use stage_ui::{self as theme, ButtonTone, Palette};
 
-use crate::widgets::{
-    group_label, prop_slider, prop_slider_decimals, prop_slider_prefix, prop_slider_u32,
-    section_header,
-};
+use crate::widgets::{group_label, prop_slider, prop_slider_u32, section_header};
 
 pub(crate) fn ui_look_hdr_section(
     ui: &mut egui::Ui,
     palette: &Palette,
     project: &mut StageProject,
-    ray_tracing_available: bool,
+    support: crate::RendererSupport,
 ) -> bool {
     let mut changed = false;
     section_header(ui, "Look and light", palette.warn);
@@ -37,150 +33,8 @@ pub(crate) fn ui_look_hdr_section(
                 .selectable_value(&mut project.look.style, VisualStyle::Vanilla, "Vanilla")
                 .changed();
         });
-        group_label(ui, palette, "Renderer");
-        ui.horizontal_wrapped(|ui| {
-            changed |= ui
-                .selectable_value(&mut project.look.renderer, RenderMode::Raster, "Raster")
-                .changed();
-            ui.add_enabled_ui(ray_tracing_available, |ui| {
-                changed |= ui
-                    .selectable_value(
-                        &mut project.look.renderer,
-                        RenderMode::RayTracing,
-                        "Ray tracing",
-                    )
-                    .on_hover_text("Hardware ray-traced terrain shadows and contact shading")
-                    .changed();
-                changed |= ui
-                    .selectable_value(
-                        &mut project.look.renderer,
-                        RenderMode::PathTracing,
-                        "Path tracing",
-                    )
-                    .on_hover_text("OptiX path tracing with AI denoising")
-                    .changed();
-            });
-        });
-        if !ray_tracing_available {
-            ui.label(
-                RichText::new("Ray tracing unavailable on this GPU backend")
-                    .small()
-                    .color(palette.ink_muted),
-            );
-        }
-        if project.look.renderer == RenderMode::PathTracing {
-            egui::CollapsingHeader::new("Path tracer (OptiX)")
-                .default_open(true)
-                .show(ui, |ui| {
-                    let pt = &mut project.look.path_tracer;
-                    changed |= ui
-                        .checkbox(&mut pt.denoiser, "AI Denoiser (OptiX)")
-                        .on_hover_text("Enable OptiX 9.1 Tensor Core denoising while moving")
-                        .changed();
-                    ui.add_enabled_ui(pt.denoiser, |ui| {
-                        changed |= ui
-                            .checkbox(&mut pt.upscale_2x, "2x AI Upscale (moving)")
-                            .on_hover_text("Trace at half resolution and upscale 2x while flying")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut pt.denoise_still, "Denoise while refining")
-                            .on_hover_text(
-                                "Keep the AI denoiser active on progressive still frames",
-                            )
-                            .changed();
-                    });
-                    changed |=
-                        prop_slider_u32(ui, palette, "Bounces", &mut pt.max_bounces, 1..=8, "");
-                    changed |=
-                        prop_slider_u32(ui, palette, "Per pass", &mut pt.spp_per_pass, 1..=16, "");
-                    changed |=
-                        prop_slider_u32(ui, palette, "Samples", &mut pt.max_samples, 8..=256, "");
-                    ui.add_space(3.0);
-                    group_label(ui, palette, "Depth of field");
-                    changed |= ui
-                        .checkbox(&mut pt.dof_enabled, "Blur by distance")
-                        .on_hover_text("Physically-based thin-lens depth of field")
-                        .changed();
-                    ui.add_enabled_ui(pt.dof_enabled, |ui| {
-                        changed |= prop_slider_prefix(
-                            ui,
-                            palette,
-                            "Aperture",
-                            &mut pt.dof_f_stop,
-                            1.2..=22.0,
-                            "f/",
-                            1,
-                        );
-                        changed |= prop_slider(
-                            ui,
-                            palette,
-                            "Focus",
-                            &mut pt.dof_focal_distance,
-                            1.0..=250.0,
-                            "m",
-                        );
-                        changed |= prop_slider_u32(
-                            ui,
-                            palette,
-                            "Blades",
-                            &mut pt.dof_aperture_blades,
-                            0..=12,
-                            "",
-                        );
-                    });
-                    ui.add_space(3.0);
-                    group_label(ui, palette, "Sampling and effects");
-                    changed |= ui
-                        .checkbox(&mut pt.adaptive_sampling, "Adaptive sampling")
-                        .on_hover_text("Stop tracing converged pixels adaptively")
-                        .changed();
-                    ui.add_enabled_ui(pt.adaptive_sampling, |ui| {
-                        changed |= prop_slider_decimals(
-                            ui,
-                            palette,
-                            "Threshold",
-                            &mut pt.adaptive_threshold,
-                            0.002..=0.1,
-                            "",
-                            3,
-                        );
-                    });
-                    changed |=
-                        prop_slider(ui, palette, "Bloom", &mut pt.bloom_intensity, 0.0..=2.0, "");
-                    changed |= prop_slider(
-                        ui,
-                        palette,
-                        "Bloom from",
-                        &mut pt.bloom_threshold,
-                        0.2..=5.0,
-                        "",
-                    );
-                    changed |= prop_slider(
-                        ui,
-                        palette,
-                        "Caustics",
-                        &mut pt.caustics_strength,
-                        0.0..=2.0,
-                        "",
-                    );
-                    changed |= prop_slider_u32(
-                        ui,
-                        palette,
-                        "Fog steps",
-                        &mut pt.volumetric_fog_steps,
-                        0..=16,
-                        "",
-                    );
-                    changed |= prop_slider(
-                        ui,
-                        palette,
-                        "Shutter",
-                        &mut pt.motion_blur_shutter,
-                        0.0..=1.0,
-                        "",
-                    );
-                });
-        }
+        changed |= crate::preview_section::ui_preview(ui, palette, project, support);
+        ui.add_space(3.0);
         let mut clock = project.look.clock_source();
         let prev_clock = clock;
         egui::ComboBox::from_id_salt("clock_source")
@@ -195,9 +49,9 @@ pub(crate) fn ui_look_hdr_section(
                 ui.selectable_value(&mut clock, ClockSource::Replay, "Replay clock");
             });
         if clock != prev_clock {
+            project.look.clock = Some(clock);
             changed = true;
         }
-        project.look.clock = Some(clock);
         if clock != ClockSource::Replay {
             changed |= prop_slider(
                 ui,
@@ -301,28 +155,6 @@ pub(crate) fn ui_look_hdr_section(
                 );
             }
         }
-
-        // HDR Output Space pills
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            for mode in HdrMode::ALL {
-                let lbl = match mode {
-                    HdrMode::SdrRec709 => "SDR",
-                    HdrMode::Hdr10Pq => "HDR10 PQ",
-                    HdrMode::Hlg => "HLG",
-                };
-                let tone = if project.look.hdr_mode == mode {
-                    ButtonTone::Warn
-                } else {
-                    ButtonTone::Subtle
-                };
-                if theme::term_button_compact(ui, palette, lbl, tone).clicked() {
-                    project.look.hdr_mode = mode;
-                    project.export.hdr_mode = mode;
-                    changed = true;
-                }
-            }
-        });
 
         ui.add_enabled_ui(vibrant, |ui| {
             let is_pt = project.look.renderer == RenderMode::PathTracing;

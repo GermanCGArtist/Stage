@@ -2,8 +2,10 @@
 
 mod camera_edit;
 pub mod paths;
+mod preview;
 
 use glam::{Mat4, Vec3};
+pub use preview::{PreviewMode, PreviewSettings, TraceQuality};
 use serde::{Deserialize, Serialize};
 
 /// WGSL tone mapping functions shared by the viewport and the video encoder.
@@ -197,9 +199,13 @@ pub struct StageProject {
     pub camera_tracks: Vec<CameraTrack>,
     pub camera_cuts: Vec<CameraCut>,
     pub look_keyframes: Vec<LookKeyframe>,
+    /// Picture settings. The renderer and its quality in here are those of the export.
     pub look: LookSettings,
     #[serde(default)]
+    pub preview: PreviewSettings,
+    #[serde(default)]
     pub visibility: SceneVisibility,
+    /// Terrain distances and detail of the export.
     pub world: WorldRenderSettings,
     pub resource_packs: Vec<ResourcePackEntry>,
     pub export: ExportSettings,
@@ -223,9 +229,19 @@ impl StageProject {
 
     /// Loads a `.stage.json` project file from disk.
     pub fn load_from_file(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        #[derive(Deserialize)]
+        struct Parts {
+            preview: Option<serde::de::IgnoredAny>,
+        }
         let data = std::fs::read_to_string(path)?;
-        serde_json::from_str(&data)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        let invalid = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+        let mut project: Self = serde_json::from_str(&data).map_err(invalid)?;
+        let parts: Parts = serde_json::from_str(&data).map_err(invalid)?;
+        if parts.preview.is_none() {
+            // Saved before the preview had its own settings.
+            project.preview = PreviewSettings::like_export(&project.look, &project.world);
+        }
+        Ok(project)
     }
 
     /// Returns true if all clips in this project are synthetic demo placeholders.
@@ -840,18 +856,7 @@ impl StageProject {
 
         let look = LookSettings::from_preset(LookPresetKind::CinematicVibrant);
 
-        let world = WorldRenderSettings {
-            render_distance_chunks: 128,
-            near_detail_chunks: 32,
-            keep_unloaded_chunks: true,
-            distant_horizons_lods: true,
-            lod_quality: 3,
-            vram_budget_mb: 12_288,
-            ram_budget_mb: 16_384,
-            worker_threads: 12,
-            shadow_resolution: 4096,
-            msaa_samples: 4,
-        };
+        let world = WorldRenderSettings::default();
 
         let resource_packs = vec![
             ResourcePackEntry {
@@ -937,6 +942,7 @@ impl StageProject {
             camera_tracks: vec![cam_orbit, cam_hero, cam_detail],
             camera_cuts,
             look_keyframes,
+            preview: PreviewSettings::like_export(&look, &world),
             look,
             visibility: SceneVisibility::default(),
             world,
@@ -1741,6 +1747,23 @@ pub struct WorldRenderSettings {
     pub shadow_resolution: u32,
     /// Not used. `ExportSettings::samples` sets the anti-aliasing of exports.
     pub msaa_samples: u8,
+}
+
+impl Default for WorldRenderSettings {
+    fn default() -> Self {
+        Self {
+            render_distance_chunks: 128,
+            near_detail_chunks: 32,
+            keep_unloaded_chunks: true,
+            distant_horizons_lods: true,
+            lod_quality: 3,
+            vram_budget_mb: 12_288,
+            ram_budget_mb: 16_384,
+            worker_threads: 12,
+            shadow_resolution: 4096,
+            msaa_samples: 4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

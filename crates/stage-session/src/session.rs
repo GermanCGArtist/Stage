@@ -29,9 +29,12 @@ use stage_types::{CameraPose, SceneVisibility, StageProject, output_time_to_repl
 use stage_world::{PreparedChunk, WorldMeshManager};
 use tracing::{info, warn};
 
+use crate::live_preview::LivePreview;
 use crate::live_world::LiveWorld;
 use crate::loader::{LoadedScene, SceneAssets, SceneLoad};
 use crate::offscreen_scene::{FrameAdjustments, FrameSampling, OffscreenScene};
+use crate::still::{CachedAssets, StillJob};
+use stage_types::RenderMode;
 
 /// Converts `stage_assets::TextureAtlas` into `stage_render::AtlasUpload`.
 pub fn atlas_to_upload(atlas: &TextureAtlas) -> AtlasUpload {
@@ -350,7 +353,7 @@ pub struct SessionEngine {
     // Active real-replay async session state (None when in synthetic Demo Citadel mode)
     stream: Option<AsyncReplayStream>,
     world: Option<LiveWorld>,
-    live_pt: Option<bool>,
+    live: LivePreview,
     pending_gpu_uploads: PendingGpuUploads,
     assets: Option<SceneAssets>,
     skin_bank: PlayerSkinBank,
@@ -400,7 +403,7 @@ impl SessionEngine {
             encoder_probe_rx,
             stream: None,
             world: None,
-            live_pt: None,
+            live: LivePreview::default(),
             pending_gpu_uploads: PendingGpuUploads::default(),
             assets: None,
             skin_bank,
@@ -416,6 +419,25 @@ impl SessionEngine {
             last_upload_ms: 0.0,
             active_export: None,
         }
+    }
+
+    /// The renderer of the last viewport frame.
+    pub fn live_renderer(&self) -> RenderMode {
+        self.live.renderer()
+    }
+
+    /// The viewport has to be drawn again although nothing in it changes.
+    pub fn preview_pending(&self) -> bool {
+        let renderer = self.renderer.lock();
+        self.is_streaming()
+            || self.live.waiting()
+            || match self.live.renderer() {
+                RenderMode::PathTracing => renderer
+                    .pt_progress()
+                    .is_some_and(|(done, total)| done < total),
+                RenderMode::RayTracing => renderer.ray_build_pending(),
+                RenderMode::Raster => false,
+            }
     }
 
     pub fn is_real_replay_loaded(&self) -> bool {
@@ -770,7 +792,7 @@ impl SessionEngine {
             world.set_face_queue(queue);
         }
         self.world = Some(LiveWorld::spawn(world, anchor)?);
-        self.live_pt = None;
+        self.live.forget_terrain();
         self.pending_gpu_uploads.clear();
         let mut renderer = self.renderer.lock();
         renderer.clear_chunks();
@@ -802,7 +824,7 @@ impl SessionEngine {
             let Some(up) = self.pending_gpu_uploads.pop_nearest(cam_pos) else {
                 break;
             };
-            r.upload_live_chunk(&self.device, up, cam_pos, self.live_pt == Some(true));
+            r.upload_live_chunk(&self.device, up, cam_pos, self.live.backends());
             uploaded += 1;
             if uploaded >= max_uploads
                 || (uploaded.is_multiple_of(4) && start.elapsed().as_secs_f32() >= budget_secs)
@@ -838,7 +860,7 @@ impl SessionEngine {
         self.poll_encoder_probe();
 
         // Sync world settings changes live
-        let ws = &project.world;
+        let ws = &project.preview.world;
         let sig = (
             ws.render_distance_chunks,
             ws.near_detail_chunks,
@@ -854,7 +876,6 @@ impl SessionEngine {
             self.renderer
                 .lock()
                 .set_shadow_resolution(&self.device, ws.shadow_resolution);
-            self.renderer.lock().set_vram_budget_mb(ws.vram_budget_mb);
             if let Some(world) = &mut self.world {
                 world.edit(|w| w.update_settings(ws.clone()));
             }
@@ -898,20 +919,26 @@ impl SessionEngine {
                 }
             }
         }
+        let can_trace = self.renderer.lock().supports_path_tracing();
         if let Some(world) = &mut self.world {
-            let pt = project.look.renderer == stage_types::RenderMode::PathTracing
-                && self.renderer.lock().supports_path_tracing();
-            if self
-                .live_pt
-                .replace(pt)
-                .is_some_and(|previous| previous != pt)
-            {
-                // A renderer change invalidates only GPU geometry. Reuse the
-                // decoded columns and feed the new backend nearest-first.
-                self.renderer.lock().clear_chunks();
-                self.pending_gpu_uploads.clear();
-                world.edit(|w| w.store_mut().mark_all_dirty());
+            if let Some(change) = self.live.update_backends(&project.preview, can_trace, now) {
+                self.renderer.lock().clear_backends(change.clear);
+                if change.refill {
+                    // Reuse the decoded columns and feed the new renderer nearest-first.
+                    self.pending_gpu_uploads.clear();
+                    world.edit(|w| w.store_mut().mark_all_dirty());
+                }
             }
+            let backends = self.live.backends();
+            let budget = project.preview.world.vram_budget_mb;
+            self.renderer.lock().set_vram_budget_mb(
+                // Both renderers keep a copy of the terrain on the graphics card.
+                if backends.raster && backends.path_tracer {
+                    budget / 2
+                } else {
+                    budget
+                },
+            );
             let (stats, batches) = world.poll(camera.position);
             polled_world_stats = Some(stats);
             for updates in batches {
@@ -943,7 +970,7 @@ impl SessionEngine {
             let mut tel = stats.into_telemetry(
                 self.smoothed_fps,
                 1000.0 / self.smoothed_fps.max(1.0),
-                &project.world,
+                &project.preview.world,
             );
             tel.vram_used_mb = ((r_stats.vram_bytes / (1024 * 1024)) as u32).max(tel.vram_used_mb);
             project.telemetry = tel;
@@ -954,18 +981,30 @@ impl SessionEngine {
             project.telemetry.chunks_full = r_stats.chunks_full;
             project.telemetry.chunks_lod = r_stats.chunks_lod;
             project.telemetry.vram_used_mb = ((r_stats.vram_bytes / (1024 * 1024)) as u32).max(16);
-            project.telemetry.vram_budget_mb = project.world.vram_budget_mb;
-            project.telemetry.ram_budget_mb = project.world.ram_budget_mb;
+            project.telemetry.vram_budget_mb = project.preview.world.vram_budget_mb;
+            project.telemetry.ram_budget_mb = project.preview.world.ram_budget_mb;
         }
 
         if skins_may_have_changed {
             self.sync_entity_skins_to_gpu();
         }
 
-        let eff_look = project.effective_look_at(
+        let mut eff_look = project.effective_look_at(
             project.timeline.playhead_secs,
             self.live_world_tod_hours
                 .map(|tod| (tod, self.live_rain_level)),
+        );
+        project
+            .preview
+            .path_tracer
+            .apply_to(&mut eff_look.path_tracer);
+        let streaming = self.is_streaming();
+        eff_look.renderer = self.live.choose(
+            &project.preview,
+            can_trace,
+            (camera, project.timeline.playhead_secs),
+            streaming,
+            now,
         );
         let entities = if self.is_real_replay_loaded() {
             convert_entities(
@@ -990,13 +1029,14 @@ impl SessionEngine {
             show_frustum,
         );
 
-        let far_plane = (project.world.render_distance_chunks as f32 * 16.0 + 256.0).max(1024.0);
+        let far_plane =
+            (project.preview.world.render_distance_chunks as f32 * 16.0 + 256.0).max(1024.0);
         RenderFrameParams {
             camera,
             orthographic_height,
             look: eff_look,
             time_secs: elapsed_secs,
-            render_distance_chunks: project.world.render_distance_chunks,
+            render_distance_chunks: project.preview.world.render_distance_chunks,
             entities,
             gizmos,
             show_gizmos: show_splines || show_frustum,
@@ -1018,6 +1058,30 @@ impl SessionEngine {
         latest
     }
 
+    /// The loaded block textures, when they are the ones that `project` uses.
+    pub fn cached_assets(&self, project: &StageProject) -> CachedAssets {
+        self.assets
+            .as_ref()
+            .filter(|assets| assets.match_project(project))
+            .map(|assets| (Arc::clone(&assets.atlas), Arc::clone(&assets.visuals)))
+    }
+
+    /// Renders one frame with the export settings, without touching the viewport.
+    pub fn begin_still(
+        &self,
+        project: &StageProject,
+        time: f64,
+        size: Option<(u32, u32)>,
+    ) -> Result<StillJob> {
+        StillJob::spawn(
+            project.clone(),
+            self.cached_assets(project),
+            self.skin_bank.clone(),
+            time,
+            size,
+        )
+    }
+
     /// Launches a real offscreen headless `wgpu` + `stage-encode` FFmpeg video export job!
     pub fn start_real_export(
         &mut self,
@@ -1027,10 +1091,7 @@ impl SessionEngine {
         self.ensure_capabilities_ready();
         let project_clone = project.clone();
         let caps_clone = self.capabilities.clone();
-        let cached_assets = self
-            .assets
-            .as_ref()
-            .map(|assets| (Arc::clone(&assets.atlas), Arc::clone(&assets.visuals)));
+        let cached_assets = self.cached_assets(project);
         let skins = self.skin_bank.clone();
 
         let total_frames = (project.timeline.target_duration_secs
