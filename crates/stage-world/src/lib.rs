@@ -356,6 +356,40 @@ mod tests {
     }
 
     #[test]
+    fn radius_64_backlog_drains_without_repeated_full_scans() {
+        let settings = WorldRenderSettings {
+            render_distance_chunks: 64,
+            near_detail_chunks: 4,
+            distant_horizons_lods: true,
+            keep_unloaded_chunks: true,
+            lod_quality: 3,
+            vram_budget_mb: 4096,
+            ram_budget_mb: 4096,
+            worker_threads: 4,
+            shadow_resolution: 2048,
+            msaa_samples: 1,
+        };
+        let mut mgr = WorldMeshManager::new(synthetic_registry(), settings);
+        for cx in -64..=64 {
+            mgr.insert_chunk(flat_chunk(cx, 0, 1, 1));
+        }
+        mgr.schedule_and_poll(Vec3::ZERO, 0);
+        assert_eq!(mgr.pending_mesh_jobs(), 129);
+        let scans = mgr.full_scan_count();
+        let mut seen = std::collections::HashSet::new();
+        let start = std::time::Instant::now();
+        while mgr.has_pending_work() {
+            for up in mgr.schedule_and_poll(Vec3::ZERO, 16).uploads {
+                assert!(seen.insert((up.cx, up.cz)));
+            }
+            assert!(start.elapsed().as_secs() < 15);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(seen.len(), 129);
+        assert_eq!(mgr.full_scan_count(), scans);
+    }
+
+    #[test]
     fn background_rayon_schedule_and_poll_completes_chunks() {
         let reg = synthetic_registry();
         let settings = WorldRenderSettings {

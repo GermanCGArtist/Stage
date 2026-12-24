@@ -1068,7 +1068,12 @@ impl SessionEngine {
             }
         }
         if let Some(world) = &mut self.world {
-            let updates = world.schedule_and_poll(camera.position, 64);
+            // Match the saved-world reader's 256-column bursts. Bound queued
+            // meshes when the GPU falls behind so we don't retain a world's
+            // worth of vertex buffers on the CPU.
+            let queued = self.pending_gpu_uploads.len() + world.in_flight_jobs();
+            let dispatch = 512usize.saturating_sub(queued).min(256);
+            let updates = world.schedule_and_poll(camera.position, dispatch);
             if !updates.is_empty() {
                 if !updates.removals.is_empty() {
                     let mut r = self.renderer.lock();
@@ -1085,7 +1090,7 @@ impl SessionEngine {
             polled_world_stats = Some(world.stats());
         }
 
-        // 2. Time-budgeted GPU chunk upload drain (<= 24 uploads or <= 2.5 ms/frame)
+        // 2. Time-budgeted GPU chunk upload drain.
         self.drain_budgeted_gpu_uploads(camera.position);
 
         if let Some(stats) = polled_world_stats {
