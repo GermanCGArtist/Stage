@@ -122,11 +122,13 @@ fn build_mesh_pool() -> Arc<rayon::ThreadPool> {
     Arc::new(pool)
 }
 
+type FaceCompletion = Box<dyn FnOnce(Option<Vec<u32>>) + Send>;
+
 /// The compute worker returns compact face rows. Dropping a request
 /// (shutdown, failed map or device loss) always schedules CPU fallback.
 pub struct FaceJob {
     pub packed: Vec<u32>,
-    finish: Option<Box<dyn FnOnce(Option<Vec<u32>>) + Send>>,
+    finish: Option<FaceCompletion>,
 }
 
 impl FaceJob {
@@ -155,6 +157,7 @@ pub struct WorldMeshManager {
     settings: WorldRenderSettings,
     mesh_pool: Arc<rayon::ThreadPool>,
     uploaded: HashMap<(i32, i32), UploadedMeshRecord>,
+    mesh_totals: WorldStats,
     in_flight: HashMap<(i32, i32), MeshKind>,
     completed: Arc<Mutex<Vec<CompletedMeshJob>>>,
     pending_removals: Vec<(i32, i32, MeshKind)>,
@@ -179,6 +182,7 @@ impl WorldMeshManager {
             settings,
             mesh_pool: build_mesh_pool(),
             uploaded: HashMap::new(),
+            mesh_totals: WorldStats::default(),
             in_flight: HashMap::new(),
             completed: Arc::new(Mutex::new(Vec::new())),
             pending_removals: Vec::new(),
@@ -229,8 +233,11 @@ impl WorldMeshManager {
     /// all loaded chunks dirty for background remeshing.
     pub fn set_registry(&mut self, registry: Arc<BlockRegistryVisuals>) {
         self.registry = registry;
+        // Old pack workers may still finish after a reload. Detach their
+        // results while retaining tier records for correct GPU removal.
+        self.in_flight.clear();
+        self.completed = Arc::default();
         self.store.mark_all_dirty();
-        self.uploaded.clear();
         self.needs_full_scan = true;
     }
 
@@ -294,6 +301,7 @@ impl WorldMeshManager {
             self.pending_removals.push((cx, cz, rec.kind));
         }
         self.uploaded.clear();
+        self.mesh_totals = WorldStats::default();
         self.store.clear();
         self.store.take_evicted_chunks();
         self.in_flight.clear();
@@ -530,33 +538,26 @@ impl WorldMeshManager {
     }
 
     pub fn stats(&self) -> WorldStats {
-        let mut full_meshes = 0usize;
-        let mut lod_meshes = 0usize;
-        let mut vram_estimated_bytes = 0usize;
-        let mut total_vertices = 0usize;
-        let mut total_indices = 0usize;
-
-        for rec in self.uploaded.values() {
-            match rec.kind {
-                MeshKind::Full => full_meshes += 1,
-                MeshKind::Lod(_) => lod_meshes += 1,
-            }
-            vram_estimated_bytes += rec.vram_bytes;
-            total_vertices += rec.vertices;
-            total_indices += rec.indices;
-        }
-
         WorldStats {
             loaded_chunks: self.store.chunk_count(),
-            full_meshes,
-            lod_meshes,
             pending_jobs: self.last_pending_count,
             in_flight_jobs: self.in_flight.len(),
             ram_used_bytes: self.store.total_ram_bytes(),
-            vram_estimated_bytes,
-            total_vertices,
-            total_indices,
+            ..self.mesh_totals
         }
+    }
+
+    fn remove_record(&mut self, key: &(i32, i32)) -> Option<UploadedMeshRecord> {
+        let rec = self.uploaded.remove(key)?;
+        let totals = &mut self.mesh_totals;
+        match rec.kind {
+            MeshKind::Full => totals.full_meshes -= 1,
+            MeshKind::Lod(_) => totals.lod_meshes -= 1,
+        }
+        totals.vram_estimated_bytes -= rec.vram_bytes;
+        totals.total_vertices -= rec.vertices;
+        totals.total_indices -= rec.indices;
+        Some(rec)
     }
 
     /// Determines the desired mesh tier for chunk `(cx, cz)` relative to `camera_chunk`.
@@ -616,12 +617,17 @@ impl WorldMeshManager {
 
     fn integrate_completed(&mut self, job: CompletedMeshJob, updates: &mut WorldMeshUpdates) {
         let key = (job.cx, job.cz);
-        // Ignore stale job if chunk was evicted while in flight
-        if !self.store.contains_chunk(job.cx, job.cz) {
+        // A replay edit or an eviction followed by reinsertion can reuse
+        // the same coordinates before the old worker returns.
+        if self
+            .store
+            .get_chunk(job.cx, job.cz)
+            .is_none_or(|c| c.revision != job.revision)
+        {
             return;
         }
 
-        if let Some(prev) = self.uploaded.get(&key)
+        if let Some(prev) = self.remove_record(&key)
             && prev.kind != job.upload.kind
         {
             updates.removals.push((job.cx, job.cz, prev.kind));
@@ -634,6 +640,14 @@ impl WorldMeshManager {
             vertices: job.upload.total_vertices(),
             indices: job.upload.total_indices(),
         };
+        let totals = &mut self.mesh_totals;
+        match rec.kind {
+            MeshKind::Full => totals.full_meshes += 1,
+            MeshKind::Lod(_) => totals.lod_meshes += 1,
+        }
+        totals.vram_estimated_bytes += rec.vram_bytes;
+        totals.total_vertices += rec.vertices;
+        totals.total_indices += rec.indices;
         self.uploaded.insert(key, rec);
         updates.uploads.push(job.upload);
     }
@@ -645,7 +659,7 @@ impl WorldMeshManager {
         for (cx, cz) in self.store.take_evicted_chunks() {
             // Only remove from GPU if the chunk is truly absent (not immediately reloaded in the same delta).
             if !self.store.contains_chunk(cx, cz)
-                && let Some(prev) = self.uploaded.remove(&(cx, cz))
+                && let Some(prev) = self.remove_record(&(cx, cz))
             {
                 updates.removals.push((cx, cz, prev.kind));
             }
@@ -664,6 +678,11 @@ impl WorldMeshManager {
 
         let cam_moved = self.last_cam_chunk != Some(cam_chunk);
         let dirty_count = self.store.dirty_count();
+        if max_dispatch == 0 && !cam_moved && !self.needs_full_scan {
+            // An occupied worker pool cannot consume another candidate list.
+            self.last_pending_count = dirty_count;
+            return Vec::new();
+        }
 
         // O(1) steady-state fast path: when camera hasn't crossed a chunk boundary,
         // no settings/topology changes occurred, no pending/dirty chunks exist, and no
@@ -701,7 +720,7 @@ impl WorldMeshManager {
             let Some(kind) = desired else {
                 // Out of render distance: release GPU mesh if uploaded
                 out_of_range.push(key);
-                if let Some(prev) = self.uploaded.remove(&key) {
+                if let Some(prev) = self.remove_record(&key) {
                     updates.removals.push((cx, cz, prev.kind));
                 }
                 continue;

@@ -144,7 +144,7 @@ pub fn show_perf_monitor(
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             p.rect_filled(rect, CornerRadius::ZERO, palette.bg);
-            let scale_ms = state.max_frame_ms().max(33.3).min(200.0);
+            let scale_ms = state.max_frame_ms().clamp(33.3, 200.0);
 
             // 16.6ms (60fps) and 33.3ms (30fps) reference lines
             for (target_ms, label, col) in [

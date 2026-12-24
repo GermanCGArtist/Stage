@@ -353,6 +353,14 @@ mod tests {
         assert_eq!(stats.lod_meshes, 3);
         assert!(stats.vram_estimated_bytes > 0);
         assert!(stats.ram_used_bytes > 0);
+
+        mgr.set_registry(synthetic_registry());
+        mgr.flush_sync(Vec3::ZERO);
+        assert_eq!(mgr.stats().total_vertices, stats.total_vertices);
+        let removed = mgr.flush_sync(Vec3::new(1600.0, 0.0, 0.0));
+        assert_eq!(removed.removals.len(), 4);
+        assert_eq!(mgr.stats().vram_estimated_bytes, 0);
+        assert_eq!(mgr.stats().total_indices, 0);
     }
 
     #[test]

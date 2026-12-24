@@ -279,7 +279,7 @@ fn main() -> Result<()> {
     println!();
 
     let mut results = Vec::new();
-    let (raster, ref_rgba_opt) = run_wgpu_bench("wgpu_raster", RenderMode::Raster, &args, &report)?;
+    let (raster, _ref_rgba_opt) = run_wgpu_bench("wgpu_raster", RenderMode::Raster, &args, &report)?;
     results.push(raster);
 
     match run_wgpu_bench("wgpu_raytracing", RenderMode::RayTracing, &args, &report) {
@@ -376,7 +376,7 @@ fn main() -> Result<()> {
         let cs_mean = cs_times.iter().sum::<f64>() / cs_times.len().max(1) as f64;
         let cs_p95 = p95(&mut cs_times);
 
-        let (mae, max_diff) = if let Some(ref_nv12) = &ref_rgba_opt {
+        let (mae, max_diff) = if let Some(ref_nv12) = &_ref_rgba_opt {
             let mut sum_err = 0u64;
             let mut max_e = 0u8;
             for (&a, &b) in ref_nv12.iter().zip(cuda_nv12.iter()) {

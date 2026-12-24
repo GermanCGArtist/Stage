@@ -11,9 +11,10 @@ use std::time::Instant;
 use anyhow::Result;
 use glam::Vec3;
 use stage_render::{
-    AtlasUpload, HeadlessGpuContext, PathTracerBackend, PathTracerConfig, RenderFrameParams,
-    StageRenderer, build_demo_citadel_chunks,
+    HeadlessGpuContext, RenderFrameParams, StageRenderer, build_demo_citadel_chunks,
 };
+#[cfg(feature = "optix-cuda")]
+use stage_render::{AtlasUpload, PathTracerBackend, PathTracerConfig};
 use stage_types::{CameraPose, LookPresetKind, LookSettings, RenderMode};
 
 struct Row {
@@ -197,7 +198,7 @@ fn run_wgpu(
         ctx.device.poll(wgpu::Maintain::Wait);
         times.push(t0.elapsed().as_secs_f64() * 1000.0);
         if f + 1 == frames {
-            let hdr = read_hdr_tex(&ctx, &tex, width, height)?;
+            let hdr = read_hdr_tex(&ctx, tex, width, height)?;
             let fname = format!("{label}_{width}x{height}.png");
             save_hdr_rgba16f_png(&out_dir.join(fname), width, height, &hdr, look.exposure_ev)?;
         }

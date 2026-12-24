@@ -148,6 +148,11 @@ struct StageNvPtContext {
     size_t ias_cap = 0;
     CUdeviceptr d_ias_inst = 0;
     size_t ias_inst_cap = 0;
+    // GAS builds run serially on the context stream. Retain scratch and
+    // the compacted-size word across all layers and chunk replacements.
+    CUdeviceptr d_chunk_tmp = 0;
+    size_t chunk_tmp_cap = 0;
+    CUdeviceptr d_chunk_size = 0;
     CUdeviceptr d_ias_tmp = 0;
     size_t ias_tmp_cap = 0;
     OptixTraversableHandle ias_handle = 0;
@@ -276,6 +281,15 @@ struct StageNvPtContext {
     }
 };
 
+static int32_t ensure_cap(CUdeviceptr& ptr, size_t& cap, size_t needed, char* err_buf, size_t err_cap) {
+    if (needed <= cap) return 0;
+    size_t alloc_sz = std::max(needed, cap * 2);
+    if (ptr) { cudaFree((void*)ptr); ptr = 0; cap = 0; }
+    CHECK_CUDA(cudaMalloc((void**)&ptr, alloc_sz));
+    cap = alloc_sz;
+    return 0;
+}
+
 static int32_t build_layer_gas(
     StageNvPtContext* ctx,
     const void* verts,
@@ -320,16 +334,17 @@ static int32_t build_layer_gas(
     OptixAccelBufferSizes sizes{};
     CHECK_OPTIX(optixAccelComputeMemoryUsage(ctx->optix_ctx, &opts, &input, 1, &sizes));
 
-    CUdeviceptr d_tmp = 0;
+    if (ensure_cap(ctx->d_chunk_tmp, ctx->chunk_tmp_cap, sizes.tempSizeInBytes, err_buf, err_cap) != 0)
+        return -1;
+    if (!ctx->d_chunk_size) {
+        CHECK_CUDA(cudaMalloc((void**)&ctx->d_chunk_size, sizeof(uint64_t)));
+    }
     CUdeviceptr d_uncompacted = 0;
-    CUdeviceptr d_compacted_size = 0;
-    CHECK_CUDA(cudaMalloc((void**)&d_tmp, sizes.tempSizeInBytes));
     CHECK_CUDA(cudaMalloc((void**)&d_uncompacted, sizes.outputSizeInBytes));
-    CHECK_CUDA(cudaMalloc((void**)&d_compacted_size, sizeof(uint64_t)));
 
     OptixAccelEmitDesc emit{};
     emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
-    emit.result = d_compacted_size;
+    emit.result = ctx->d_chunk_size;
 
     OptixResult res = optixAccelBuild(
         ctx->optix_ctx,
@@ -337,28 +352,29 @@ static int32_t build_layer_gas(
         &opts,
         &input,
         1,
-        d_tmp,
+        ctx->d_chunk_tmp,
         sizes.tempSizeInBytes,
         d_uncompacted,
         sizes.outputSizeInBytes,
         &out.handle,
         &emit,
         1);
-    cudaFree((void*)d_tmp);
     if (res != OPTIX_SUCCESS) {
         cudaFree((void*)d_uncompacted);
-        cudaFree((void*)d_compacted_size);
         out.free_all();
         write_err(err_buf, err_cap, std::string("optixAccelBuild(GAS): ") + optixGetErrorString(res));
         return -1;
     }
 
     uint64_t compacted_size = 0;
-    cudaError_t cpy_err = cudaMemcpyAsync(&compacted_size, (void*)d_compacted_size, sizeof(uint64_t), cudaMemcpyDeviceToHost, ctx->stream);
-    cudaStreamSynchronize(ctx->stream);
-    cudaFree((void*)d_compacted_size);
+    // Attach the buffer before any fallible operation so cleanup on
+    // failure also owns the uncompressed GAS.
+    out.d_gas = d_uncompacted;
+    CHECK_CUDA(cudaMemcpyAsync(&compacted_size, (void*)ctx->d_chunk_size, sizeof(uint64_t),
+                               cudaMemcpyDeviceToHost, ctx->stream));
+    CHECK_CUDA(cudaStreamSynchronize(ctx->stream));
 
-    if (cpy_err == cudaSuccess && compacted_size > 0 && compacted_size < sizes.outputSizeInBytes) {
+    if (compacted_size > 0 && compacted_size < sizes.outputSizeInBytes) {
         CUdeviceptr d_compacted = 0;
         if (cudaMalloc((void**)&d_compacted, compacted_size) == cudaSuccess) {
             OptixTraversableHandle compacted_handle = 0;
@@ -370,19 +386,19 @@ static int32_t build_layer_gas(
                 compacted_size,
                 &compacted_handle);
             if (cres == OPTIX_SUCCESS) {
-                cudaStreamSynchronize(ctx->stream);
+                cudaError_t sync = cudaStreamSynchronize(ctx->stream);
+                if (sync != cudaSuccess) {
+                    cudaFree((void*)d_compacted);
+                    write_err(err_buf, err_cap, cudaGetErrorString(sync));
+                    return -1;
+                }
                 cudaFree((void*)d_uncompacted);
                 out.d_gas = d_compacted;
                 out.handle = compacted_handle;
             } else {
                 cudaFree((void*)d_compacted);
-                out.d_gas = d_uncompacted;
             }
-        } else {
-            out.d_gas = d_uncompacted;
         }
-    } else {
-        out.d_gas = d_uncompacted;
     }
     out.vertex_count = vcount;
     out.index_count = icount;
@@ -777,6 +793,8 @@ extern "C" void nv_pt_destroy(StageNvPtContext* ctx) {
 
     if (ctx->d_ias) { cudaFree((void*)ctx->d_ias); ctx->d_ias = 0; ctx->ias_cap = 0; }
     if (ctx->d_ias_inst) { cudaFree((void*)ctx->d_ias_inst); ctx->d_ias_inst = 0; ctx->ias_inst_cap = 0; }
+    if (ctx->d_chunk_tmp) cudaFree((void*)ctx->d_chunk_tmp);
+    if (ctx->d_chunk_size) cudaFree((void*)ctx->d_chunk_size);
     if (ctx->d_ias_tmp) { cudaFree((void*)ctx->d_ias_tmp); ctx->d_ias_tmp = 0; ctx->ias_tmp_cap = 0; }
     ctx->ias_handle = 0;
     for (auto& kv : ctx->chunks) kv.second.free_all();
@@ -848,15 +866,6 @@ extern "C" int32_t nv_pt_upload_atlas(
     ctx->tile_size = tile_size;
     ctx->tile_stride = tile_stride;
     ctx->atlas_cols = std::max(1u, cols);
-    return 0;
-}
-
-static int32_t ensure_cap(CUdeviceptr& ptr, size_t& cap, size_t needed, char* err_buf, size_t err_cap) {
-    if (needed <= cap) return 0;
-    size_t alloc_sz = std::max(needed, cap * 2);
-    if (ptr) { cudaFree((void*)ptr); ptr = 0; cap = 0; }
-    CHECK_CUDA(cudaMalloc((void**)&ptr, alloc_sz));
-    cap = alloc_sz;
     return 0;
 }
 
@@ -970,12 +979,14 @@ extern "C" int32_t nv_pt_upsert_chunk(
     auto& entry = ctx->chunks[{cx, cz}];
     entry.free_all();
 
-    if (build_layer_gas(ctx, opaque_verts, opaque_vcount, opaque_inds, opaque_icount, 0, entry.layers[0], err_buf, err_cap) != 0)
+    // A failed replacement must never leave the cached IAS referring to
+    // freed geometry, or retain partially allocated vertex/index buffers.
+    if (build_layer_gas(ctx, opaque_verts, opaque_vcount, opaque_inds, opaque_icount, 0, entry.layers[0], err_buf, err_cap) != 0 ||
+        build_layer_gas(ctx, cutout_verts, cutout_vcount, cutout_inds, cutout_icount, 1, entry.layers[1], err_buf, err_cap) != 0 ||
+        build_layer_gas(ctx, trans_verts, trans_vcount, trans_inds, trans_icount, 2, entry.layers[2], err_buf, err_cap) != 0) {
+        nv_pt_remove_chunk(ctx, cx, cz);
         return -1;
-    if (build_layer_gas(ctx, cutout_verts, cutout_vcount, cutout_inds, cutout_icount, 1, entry.layers[1], err_buf, err_cap) != 0)
-        return -1;
-    if (build_layer_gas(ctx, trans_verts, trans_vcount, trans_inds, trans_icount, 2, entry.layers[2], err_buf, err_cap) != 0)
-        return -1;
+    }
 
     // Extract emissive triangles from BOTH opaque and cutout layers (torches, lanterns, campfires, candles, glow lichen).
     auto extract_layer_emissives = [&](const void* verts, const uint32_t* inds, uint32_t icount) {

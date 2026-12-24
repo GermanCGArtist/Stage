@@ -262,7 +262,13 @@ pub fn mesh_with_faces(
     registry: &BlockRegistryVisuals,
     faces: Option<&[u32]>,
 ) -> ChunkMeshUpload {
-    let mut sections = faces.map(|words| words.chunks_exact(FACE_WORDS));
+    let mut sections = faces.map(|words| {
+        words
+            .as_chunks::<FACE_WORDS>()
+            .0
+            .iter()
+            .map(|row| row.as_slice())
+    });
     let center = hood.center();
     let cx = center.cx();
     let cz = center.cz();

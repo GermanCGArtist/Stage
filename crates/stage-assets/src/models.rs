@@ -2372,14 +2372,11 @@ fn is_upgradeable_cross_plant(short_name: &str) -> bool {
 /// with yaw `yaw_deg` and outward pitch tilt `tilt_deg`.
 fn make_angled_blade_quad(
     half_width: f32,
-    y_bottom: f32,
-    y_top: f32,
-    center_x: f32,
-    center_z: f32,
+    [y_bottom, y_top]: [f32; 2],
+    [center_x, center_z]: [f32; 2],
     yaw_deg: f32,
     tilt_deg: f32,
-    v_top: f32,
-    v_bottom: f32,
+    [v_top, v_bottom]: [f32; 2],
     template: &BakedQuad,
 ) -> BakedQuad {
     let yaw = yaw_deg.to_radians();
@@ -2437,7 +2434,7 @@ fn upgrade_flat_cross_to_3d(short_name: &str, quads: &mut Vec<BakedQuad>) {
         ];
         for (hw, yb, yt, cx, cz, yaw, tilt) in blades {
             quads.push(make_angled_blade_quad(
-                hw, yb, yt, cx, cz, yaw, tilt, 0.0, 1.0, &template,
+                hw, [yb, yt], [cx, cz], yaw, tilt, [0.0, 1.0], &template,
             ));
         }
     } else if is_flower_block(short_name) {
@@ -2451,7 +2448,7 @@ fn upgrade_flat_cross_to_3d(short_name: &str, quads: &mut Vec<BakedQuad>) {
         ];
         for (hw, yb, yt, cx, cz, yaw, tilt) in petals {
             quads.push(make_angled_blade_quad(
-                hw, yb, yt, cx, cz, yaw, tilt, 0.0, 0.55, &template,
+                hw, [yb, yt], [cx, cz], yaw, tilt, [0.0, 0.55], &template,
             ));
         }
     } else {
@@ -2462,7 +2459,7 @@ fn upgrade_flat_cross_to_3d(short_name: &str, quads: &mut Vec<BakedQuad>) {
         ];
         for (hw, yb, yt, cx, cz, yaw, tilt) in cards {
             quads.push(make_angled_blade_quad(
-                hw, yb, yt, cx, cz, yaw, tilt, 0.0, 1.0, &template,
+                hw, [yb, yt], [cx, cz], yaw, tilt, [0.0, 1.0], &template,
             ));
         }
     }

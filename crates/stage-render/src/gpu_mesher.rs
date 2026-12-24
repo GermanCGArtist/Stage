@@ -665,13 +665,8 @@ mod tests {
             [0, 0, 0],
             0,
             |lx, ly, lz| {
-                if ly == 0 && (0..16).contains(&lx) && (0..16).contains(&lz) {
-                    1
-                } else if lx == 1 && ly == 1 && lz == 2 {
-                    1
-                } else {
-                    0
-                }
+                let floor = ly == 0 && (0..16).contains(&lx) && (0..16).contains(&lz);
+                u32::from(floor || (lx == 1 && ly == 1 && lz == 2))
             },
             |_, _, _| 0xF0,
         );

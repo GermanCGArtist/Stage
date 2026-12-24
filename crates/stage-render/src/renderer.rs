@@ -2066,15 +2066,21 @@ impl StageRenderer {
     }
 
     pub fn upload_chunk(&mut self, device: &wgpu::Device, upload: ChunkMeshUpload, cam_pos: Vec3) {
+        // The arena stages its own writes. Transfer ownership of the original
+        // vectors to OptiX instead of copying every full-detail mesh.
+        self.arena.upload_ref(device, &upload, cam_pos);
         if matches!(upload.kind, MeshKind::Full) {
             let anchors = extract_chunk_particle_anchors(&upload);
             self.particle_anchors.insert((upload.cx, upload.cz), anchors);
             if let Some(worker) = &self.pt_worker {
-                worker.upsert_chunk(upload.clone());
+                worker.upsert_chunk(upload);
             }
             self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
-        self.arena.upload_chunk(device, upload, cam_pos);
+    }
+
+    pub fn pending_pt_bytes(&self) -> usize {
+        self.pt_worker.as_ref().map_or(0, PtWorker::pending_bytes)
     }
 
     pub fn remove_chunk(&mut self, cx: i32, cz: i32) {
@@ -2238,8 +2244,6 @@ impl StageRenderer {
         frame: &RenderFrameParams,
         config: &mut PathTracerConfig,
         generation: u64,
-        added_samples: u32,
-        progressive: bool,
     ) -> PtRenderRequest {
         let particle_ctx = self.build_particle_context(frame.camera.position);
         let particles = build_particle_mesh_with_context(
@@ -2368,8 +2372,8 @@ impl StageRenderer {
             skin_atlas_rgba,
             skin_count,
             has_entities,
-            added_samples,
-            progressive,
+            added_samples: config.spp,
+            progressive: config.accumulate,
         }
     }
 
@@ -2394,8 +2398,6 @@ impl StageRenderer {
             frame,
             config,
             req_gen,
-            config.spp,
-            config.accumulate,
         );
         let res = self
             .pt_worker
@@ -2878,7 +2880,7 @@ impl StageRenderer {
             if !self.pt_in_flight && !converged {
                 let progressive = !moved && self.pt_accum_frames >= 1;
                 let can_upscale =
-                    pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
+                    pt_cfg.upscale_2x && w >= 640 && h >= 360 && w.is_multiple_of(2) && h.is_multiple_of(2);
                 let use_denoise = if progressive {
                     pt_cfg.denoise_still && pt_cfg.denoiser
                 } else {
@@ -2894,15 +2896,12 @@ impl StageRenderer {
                     frame_index: self.pt_frame_index,
                     accumulate: progressive,
                 };
-                let added_samples = cfg.spp;
                 let req = self.build_pt_render_request(
                     w,
                     h,
                     frame,
                     &mut cfg,
                     self.pt_generation,
-                    added_samples,
-                    progressive,
                 );
                 if self.pt_worker.as_ref().is_some_and(|wk| wk.submit_render(req)) {
                     self.pt_in_flight = true;
@@ -3861,7 +3860,7 @@ impl StageRenderer {
             let spp_per_pass = pt_cfg.spp_per_pass.max(1);
             let max_bounces = pt_cfg.max_bounces.clamp(1, 8);
             let can_upscale =
-                pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
+                pt_cfg.upscale_2x && w >= 640 && h >= 360 && w.is_multiple_of(2) && h.is_multiple_of(2);
 
             let mut accumulated = 0u32;
             let mut pass = 0u32;

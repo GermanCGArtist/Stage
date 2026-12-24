@@ -86,7 +86,8 @@ impl SavedTerrain {
             self.dirty = false;
             let skip: HashSet<_> = store.chunk_coords().into_iter().collect();
             let already_loaded = skip.len();
-            self.target_chunks.store(already_loaded, Ordering::Relaxed);
+            // An obsolete search may finish its index scan after a teleport.
+            self.target_chunks = Arc::new(AtomicUsize::new(already_loaded));
             let (send, receive) = bounded(CHANNEL_CAP);
             let world = Arc::clone(&self.world);
             let states = Arc::clone(&self.states);
@@ -148,6 +149,9 @@ impl SavedTerrain {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    // Small camera moves were deferred while the reader ran.
+                    // Schedule the missing outer strip even if the UI is idle.
+                    self.dirty = self.search != Some((center, radius));
                     self.pending = None;
                     break;
                 }

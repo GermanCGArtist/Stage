@@ -67,7 +67,7 @@ fn wind_vector(wind: &WindSettings, time_secs: f32, phase: f32) -> Vec3 {
     let gust = 1.0
         + wind.gustiness.clamp(0.0, 2.0)
             * 0.5
-            * (time_secs * 1.15 + phase * 6.283_185).sin();
+            * (time_secs * 1.15 + phase * std::f32::consts::TAU).sin();
     base_dir * (wind.strength.max(0.0) * gust)
 }
 
@@ -305,7 +305,7 @@ pub fn build_particle_mesh_with_context(
         let phase = rand01(seed, 5);
         let w = wind_vector(wind, t, phase);
         let fall = 1.4 + rand01(seed, 4) * 1.6;
-        let sway = (t * (0.9 + phase * 1.1) + phase * 6.283_185).sin() * 1.2;
+        let sway = (t * (0.9 + phase * 1.1) + phase * std::f32::consts::TAU).sin() * 1.2;
         let bx = (rand01(seed, 1) - 0.5) * 56.0 + w.x * 3.8 * t + sway;
         let bz = (rand01(seed, 2) - 0.5) * 56.0 + w.z * 3.8 * t + sway * 0.6;
         let by = rand01(seed, 3) * 32.0 - fall * t;
@@ -378,7 +378,7 @@ pub fn build_particle_mesh_with_context(
             break;
         }
         let seed = splitmix64(0x0400_0000_0000_0004 ^ (i as u64));
-        let phase = rand01(seed, 5) * 6.283_185;
+        let phase = rand01(seed, 5) * std::f32::consts::TAU;
         let orbit_r = 0.6 + rand01(seed, 4) * 1.8;
         let pos = if let Some(ctx) = context {
             let pool = if !ctx.land_anchors.is_empty() {
@@ -387,7 +387,7 @@ pub fn build_particle_mesh_with_context(
                 &ctx.leaf_anchors
             };
             if !pool.is_empty() {
-                let anchor_idx = (splitmix64(seed ^ 0xF1F1_E5) as usize) % pool.len();
+                let anchor_idx = (splitmix64(seed ^ 0x00F1_F1E5) as usize) % pool.len();
                 let a = pool[anchor_idx];
                 Vec3::new(
                     a[0] + (rand01(seed, 1) - 0.5) * 4.5 + (t * 0.55 + phase).cos() * orbit_r,
@@ -435,7 +435,7 @@ pub fn build_particle_mesh_with_context(
             break;
         }
         let seed = splitmix64(0x0500_0000_0000_0005 ^ (i as u64));
-        let phase = rand01(seed, 5) * 6.283_185;
+        let phase = rand01(seed, 5) * std::f32::consts::TAU;
         let w = wind_vector(wind, t, rand01(seed, 6));
         let bx = (rand01(seed, 1) - 0.5) * 38.0 + w.x * 0.9 * t + (t * 0.35 + phase).sin() * 0.8;
         let bz = (rand01(seed, 2) - 0.5) * 38.0 + w.z * 0.9 * t + (t * 0.28 + phase).cos() * 0.8;
@@ -463,7 +463,7 @@ pub fn build_particle_mesh_with_context(
             break;
         }
         let seed = splitmix64(0x0600_0000_0000_0006 ^ (i as u64));
-        let phase = rand01(seed, 5) * 6.283_185;
+        let phase = rand01(seed, 5) * std::f32::consts::TAU;
         let w = wind_vector(wind, t, rand01(seed, 6));
         let fall = 0.9 + rand01(seed, 4) * 1.1;
         let spin = t * (1.8 + rand01(seed, 7) * 2.2) + phase;
@@ -588,8 +588,10 @@ mod tests {
         let weather = test_weather(WeatherKind::Storm, 1.0);
         let wind = WindSettings::default();
 
-        let mut disabled = ParticleSettings::default();
-        disabled.enabled = false;
+        let disabled = ParticleSettings {
+            enabled: false,
+            ..Default::default()
+        };
         assert!(
             build_particle_mesh(
                 [0.0, 64.0, 0.0],
@@ -603,8 +605,10 @@ mod tests {
             .is_empty()
         );
 
-        let mut zero_density = ParticleSettings::default();
-        zero_density.density = 0.0;
+        let zero_density = ParticleSettings {
+            density: 0.0,
+            ..Default::default()
+        };
         assert!(
             build_particle_mesh(
                 [0.0, 64.0, 0.0],
@@ -618,8 +622,10 @@ mod tests {
             .is_empty()
         );
 
-        let mut zero_cap = ParticleSettings::default();
-        zero_cap.max_particles = 0;
+        let zero_cap = ParticleSettings {
+            max_particles: 0,
+            ..Default::default()
+        };
         assert!(
             build_particle_mesh(
                 [0.0, 64.0, 0.0],
@@ -718,8 +724,8 @@ mod tests {
             &settings,
         );
         assert!(mesh.particle_count > 0);
-        assert!(mesh.emissive_flags.iter().any(|&f| f == 1));
-        assert!(mesh.emissive_flags.iter().any(|&f| f == 0));
+        assert!(mesh.emissive_flags.contains(&1));
+        assert!(mesh.emissive_flags.contains(&0));
         assert!(
             mesh.indices
                 .iter()
@@ -778,7 +784,7 @@ mod tests {
             Some(&forest),
         );
         assert!(forest_mesh.particle_count > 0);
-        assert!(forest_mesh.emissive_flags.iter().any(|&f| f == 1));
-        assert!(forest_mesh.emissive_flags.iter().any(|&f| f == 0));
+        assert!(forest_mesh.emissive_flags.contains(&1));
+        assert!(forest_mesh.emissive_flags.contains(&0));
     }
 }

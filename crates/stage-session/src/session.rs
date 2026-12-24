@@ -250,9 +250,9 @@ impl PendingGpuUploads {
 
     fn insert(&mut self, upload: ChunkMeshUpload) {
         let key = (upload.cx, upload.cz, upload.kind);
-        self.bytes += mesh_bytes(&upload);
+        self.bytes += upload.mesh_bytes();
         if let Some(old) = self.entries.insert(key, upload) {
-            self.bytes -= mesh_bytes(&old);
+            self.bytes -= old.mesh_bytes();
         } else {
             self.order.push(key);
             self.dirty = true;
@@ -261,7 +261,7 @@ impl PendingGpuUploads {
 
     fn remove(&mut self, key: &ChunkUploadKey) {
         if let Some(old) = self.entries.remove(key) {
-            self.bytes -= mesh_bytes(&old);
+            self.bytes -= old.mesh_bytes();
             // Stale keys in `order` are skipped lazily in `pop_nearest` and pruned on re-sort.
             self.dirty = true;
         }
@@ -298,19 +298,12 @@ impl PendingGpuUploads {
         self.ensure_sorted(cam_chunk);
         while let Some(key) = self.order.pop() {
             if let Some(upload) = self.entries.remove(&key) {
-                self.bytes -= mesh_bytes(&upload);
+                self.bytes -= upload.mesh_bytes();
                 return Some(upload);
             }
         }
         None
     }
-}
-
-fn mesh_bytes(upload: &ChunkMeshUpload) -> usize {
-    [&upload.opaque, &upload.cutout, &upload.translucent]
-        .into_iter()
-        .map(|b| std::mem::size_of_val(&b.vertices[..]) + std::mem::size_of_val(&b.indices[..]))
-        .sum()
 }
 
 fn pending_encoder_capabilities() -> EncoderCapabilityReport {
@@ -371,7 +364,7 @@ pub struct SessionEngine {
     live_local_player: Option<LocalPlayerPov>,
     live_world_tod_hours: Option<f32>,
     live_rain_level: f32,
-    last_world_settings_sig: (u32, u32, bool, bool, u32, u32, u32),
+    last_world_settings_sig: (u32, u32, bool, bool, u32, u32, u32, u8),
 
     // FPS tracking
     last_frame_instant: Instant,
@@ -420,7 +413,7 @@ impl SessionEngine {
             live_local_player: None,
             live_world_tod_hours: None,
             live_rain_level: 0.0,
-            last_world_settings_sig: (0, 0, false, false, 0, 0, 0),
+            last_world_settings_sig: (0, 0, false, false, 0, 0, 0, 0),
             last_frame_instant: Instant::now(),
             smoothed_fps: 120.0,
             last_upload_ms: 0.0,
@@ -877,12 +870,12 @@ impl SessionEngine {
         )
         .floor() as u64;
 
-        let delta = player
+        let mut delta = player
             .seek_to_tick(target_tick)
             .context("Failed to decode initial replay frame")?;
 
-        world.apply_frame_delta(&delta);
-        self.live_entities = delta.entities.clone();
+        world.take_frame_delta(&mut delta);
+        self.live_entities = delta.entities;
         self.live_local_player = delta.local_player;
         self.live_world_tod_hours = Some(mc_ticks_to_hours(delta.time_of_day_ticks));
         self.live_rain_level = delta.rain_level;
@@ -961,11 +954,16 @@ impl SessionEngine {
         let start = Instant::now();
         let mut uploaded = 0usize;
         let mut r = self.renderer.lock();
-        while let Some(up) = self.pending_gpu_uploads.pop_nearest(cam_pos) {
+        // The OptiX worker builds acceleration structures asynchronously.
+        // Leave excess uploads in our bounded, replaceable priority queue.
+        while r.pending_pt_bytes() < 128 << 20 {
+            let Some(up) = self.pending_gpu_uploads.pop_nearest(cam_pos) else {
+                break;
+            };
             r.upload_chunk(&self.device, up, cam_pos);
             uploaded += 1;
             if uploaded >= max_uploads
-                || (uploaded % 4 == 0 && start.elapsed().as_secs_f32() >= budget_secs)
+                || (uploaded.is_multiple_of(4) && start.elapsed().as_secs_f32() >= budget_secs)
             {
                 break;
             }
@@ -974,7 +972,7 @@ impl SessionEngine {
     }
 
     /// Per-frame studio pump: sends non-blocking coalescing seek requests to `AsyncReplayStream`,
-    /// polls completed deltas, runs O(1)/Rayon `WorldMeshManager`, drains budgeted GPU uploads,
+    /// polls completed deltas and background meshes, drains budgeted GPU uploads,
     /// updates live `RenderTelemetry`, and builds `RenderFrameParams` with sub-tick interpolation.
     pub fn prepare_viewport_frame(
         &mut self,
@@ -1007,6 +1005,7 @@ impl SessionEngine {
             ws.vram_budget_mb,
             ws.ram_budget_mb,
             ws.shadow_resolution,
+            ws.lod_quality,
         );
         if sig != self.last_world_settings_sig {
             self.last_world_settings_sig = sig;

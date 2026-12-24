@@ -7,6 +7,8 @@
 //! 3. Stale queued renders are coalesced automatically when sliders/camera move.
 //! 4. `shutdown()` cleanly flushes and joins the thread before teardown.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -54,12 +56,13 @@ enum PtCommand {
     RemoveChunk(i32, i32),
     ClearChunks,
     ClearEntities,
-    Render(PtRenderRequest),
+    Render(Box<PtRenderRequest>),
     Shutdown,
 }
 
 /// Handle to the dedicated background path-tracer worker thread.
 pub struct PtWorker {
+    queued_bytes: Arc<AtomicUsize>,
     tx: Option<Sender<PtCommand>>,
     rx: Receiver<PtRenderResult>,
     handle: Option<JoinHandle<()>>,
@@ -71,6 +74,8 @@ impl PtWorker {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PtCommand>();
         let (res_tx, res_rx) = mpsc::channel::<PtRenderResult>();
 
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let pending = Arc::clone(&queued_bytes);
         let handle = std::thread::Builder::new()
             .name("stage-pt-worker".to_string())
             .spawn(move || {
@@ -93,6 +98,7 @@ impl PtWorker {
                                 if let Err(err) = backend.upsert_chunk(&upload) {
                                     tracing::warn!("Path tracer chunk upload failed: {err:#}");
                                 }
+                                pending.fetch_sub(upload.mesh_bytes(), Ordering::Relaxed);
                             }
                             PtCommand::RemoveChunk(cx, cz) => {
                                 backend.remove_chunk(cx, cz);
@@ -110,7 +116,7 @@ impl PtWorker {
                             }
                             PtCommand::Render(req) => {
                                 // Coalesce stale queued renders so slider/camera updates stay snappy.
-                                pending_render = Some(req);
+                                pending_render = Some(*req);
                             }
                             PtCommand::Shutdown => {
                                 should_shutdown = true;
@@ -196,6 +202,7 @@ impl PtWorker {
             .expect("failed to spawn stage-pt-worker thread");
 
         Self {
+            queued_bytes,
             tx: Some(cmd_tx),
             rx: res_rx,
             handle: Some(handle),
@@ -210,8 +217,19 @@ impl PtWorker {
 
     pub fn upsert_chunk(&self, upload: ChunkMeshUpload) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(PtCommand::UpsertChunk(upload));
+            let size = upload.mesh_bytes();
+            self.queued_bytes.fetch_add(size, Ordering::Relaxed);
+            if tx.send(PtCommand::UpsertChunk(upload)).is_err() {
+                self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
+            }
         }
+    }
+
+    pub fn pending_bytes(&self) -> usize {
+        if self.handle.as_ref().is_some_and(|h| h.is_finished()) {
+            return 0;
+        }
+        self.queued_bytes.load(Ordering::Relaxed)
     }
 
     pub fn remove_chunk(&self, cx: i32, cz: i32) {
@@ -235,7 +253,7 @@ impl PtWorker {
     /// Non-blocking submission of a path-trace frame job.
     pub fn submit_render(&self, req: PtRenderRequest) -> bool {
         if let Some(tx) = &self.tx {
-            tx.send(PtCommand::Render(req)).is_ok()
+            tx.send(PtCommand::Render(Box::new(req))).is_ok()
         } else {
             false
         }

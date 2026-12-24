@@ -482,6 +482,10 @@ impl ChunkGpuArena {
 
     /// Uploads (or replaces) a chunk mesh into the GPU arena and evicts distant chunks if over VRAM budget.
     pub fn upload_chunk(&mut self, device: &wgpu::Device, upload: ChunkMeshUpload, cam_pos: Vec3) {
+        self.upload_ref(device, &upload, cam_pos);
+    }
+
+    pub(crate) fn upload_ref(&mut self, device: &wgpu::Device, upload: &ChunkMeshUpload, cam_pos: Vec3) {
         let key = (upload.cx, upload.cz);
         let tag = match upload.kind {
             MeshKind::Full => format!("chunk_{}_{}", upload.cx, upload.cz),
