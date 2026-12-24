@@ -2,7 +2,13 @@
 //! Zero-radius sharp 1px borders, monospace typography, GPU-tiled 16x16 dot-grid,
 //! semantic color roles, discrete pixel meters, and custom Stage aperture pixel emblem.
 
+pub mod icons;
+
 use std::sync::Arc;
+
+pub use icons::{
+    Icon, icon_button, icon_button_sized, icon_menu_button, icon_text_button, paint_icon,
+};
 
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, IconData, Id,
@@ -75,6 +81,8 @@ pub enum ButtonTone {
     Cta,
     Secondary,
     Subtle,
+    /// No box until hovered, for toolbars.
+    Quiet,
     Focus,
     Mr,
     Cf,
@@ -552,6 +560,99 @@ pub fn term_button_compact(
     term_button_sized(ui, palette, label, tone, 21.0, 10.5, 10.0)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ToneColors {
+    pub fill: Color32,
+    pub hover_fill: Color32,
+    pub stroke: Color32,
+    pub hover_stroke: Color32,
+    pub ink: Color32,
+    pub hover_ink: Color32,
+}
+
+pub(crate) fn tone_colors(palette: &Palette, tone: ButtonTone) -> ToneColors {
+    let accent = |color, tint, on_color| ToneColors {
+        fill: tint,
+        hover_fill: color,
+        stroke: color,
+        hover_stroke: color,
+        ink: color,
+        hover_ink: on_color,
+    };
+    let solid = palette.on_solid();
+    match tone {
+        ButtonTone::Cta => ToneColors {
+            fill: palette.cta_bg,
+            hover_fill: lerp_color(palette.cta_bg, palette.bg, 0.14),
+            stroke: palette.cta_bg,
+            hover_stroke: palette.cta_bg,
+            ink: palette.cta_fg,
+            hover_ink: palette.cta_fg,
+        },
+        ButtonTone::Secondary => ToneColors {
+            fill: palette.raised,
+            hover_fill: palette.hover,
+            stroke: palette.border_hi,
+            hover_stroke: palette.ink_dim,
+            ink: palette.ink,
+            hover_ink: palette.ink,
+        },
+        ButtonTone::Subtle => ToneColors {
+            fill: Color32::TRANSPARENT,
+            hover_fill: palette.surface,
+            stroke: palette.border,
+            hover_stroke: palette.border_hi,
+            ink: palette.ink_dim,
+            hover_ink: palette.ink,
+        },
+        ButtonTone::Quiet => ToneColors {
+            fill: Color32::TRANSPARENT,
+            hover_fill: palette.hover,
+            stroke: Color32::TRANSPARENT,
+            hover_stroke: Color32::TRANSPARENT,
+            ink: palette.ink_dim,
+            hover_ink: palette.ink,
+        },
+        ButtonTone::Focus => accent(palette.focus, palette.focus_bg, palette.on_focus),
+        ButtonTone::Mr => accent(palette.mr, palette.mr_bg, solid),
+        ButtonTone::Cf => accent(palette.cf, palette.cf_bg, solid),
+        ButtonTone::Meta => accent(palette.meta, palette.meta_bg, solid),
+        ButtonTone::Bot => accent(palette.bot, palette.bot_bg, solid),
+        ButtonTone::Player => accent(palette.player, palette.player_bg, solid),
+        ButtonTone::Warn => accent(palette.warn, palette.warn_bg, solid),
+        ButtonTone::Danger => accent(palette.danger, palette.danger_bg, solid),
+    }
+}
+
+/// Paints a button's box and returns the colour for its contents.
+pub(crate) fn paint_button_frame(
+    ui: &egui::Ui,
+    palette: &Palette,
+    rect: Rect,
+    response: &Response,
+    colors: ToneColors,
+) -> Color32 {
+    let active = ui.is_enabled() && (response.hovered() || response.is_pointer_button_down_on());
+    let (fill, stroke, ink) = if active {
+        (colors.hover_fill, colors.hover_stroke, colors.hover_ink)
+    } else {
+        (colors.fill, colors.stroke, colors.ink)
+    };
+    let stroke = if response.has_focus() {
+        palette.focus
+    } else {
+        stroke
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::ZERO,
+        fill,
+        Stroke::new(1.0_f32, stroke),
+        StrokeKind::Inside,
+    );
+    ink
+}
+
 fn term_button_sized(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -561,131 +662,19 @@ fn term_button_sized(
     font_size: f32,
     pad_x: f32,
 ) -> Response {
-    let solid_fg = palette.on_solid();
-    let (fill, hover_fill, stroke, hover_stroke, fg, hover_fg) = match tone {
-        ButtonTone::Cta => (
-            palette.cta_bg,
-            lerp_color(palette.cta_bg, palette.bg, 0.14),
-            palette.cta_bg,
-            palette.cta_bg,
-            palette.cta_fg,
-            palette.cta_fg,
-        ),
-        ButtonTone::Secondary => (
-            palette.raised,
-            palette.hover,
-            palette.border_hi,
-            palette.ink_dim,
-            palette.ink,
-            palette.ink,
-        ),
-        ButtonTone::Subtle => (
-            Color32::TRANSPARENT,
-            palette.surface,
-            palette.border,
-            palette.border_hi,
-            palette.ink_dim,
-            palette.ink,
-        ),
-        ButtonTone::Focus => (
-            palette.focus_bg,
-            palette.focus,
-            palette.focus,
-            palette.focus,
-            palette.focus,
-            palette.on_focus,
-        ),
-        ButtonTone::Mr => (
-            palette.mr_bg,
-            palette.mr,
-            palette.mr,
-            palette.mr,
-            palette.mr,
-            solid_fg,
-        ),
-        ButtonTone::Cf => (
-            palette.cf_bg,
-            palette.cf,
-            palette.cf,
-            palette.cf,
-            palette.cf,
-            solid_fg,
-        ),
-        ButtonTone::Meta => (
-            palette.meta_bg,
-            palette.meta,
-            palette.meta,
-            palette.meta,
-            palette.meta,
-            solid_fg,
-        ),
-        ButtonTone::Bot => (
-            palette.bot_bg,
-            palette.bot,
-            palette.bot,
-            palette.bot,
-            palette.bot,
-            solid_fg,
-        ),
-        ButtonTone::Player => (
-            palette.player_bg,
-            palette.player,
-            palette.player,
-            palette.player,
-            palette.player,
-            solid_fg,
-        ),
-        ButtonTone::Warn => (
-            palette.warn_bg,
-            palette.warn,
-            palette.warn,
-            palette.warn,
-            palette.warn,
-            solid_fg,
-        ),
-        ButtonTone::Danger => (
-            palette.danger_bg,
-            palette.danger,
-            palette.danger,
-            palette.danger,
-            palette.danger,
-            solid_fg,
-        ),
-    };
-
     let font_id = egui::FontId::monospace(font_size);
-    let measure = ui
+    let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font_id.clone(), fg);
-    let desired = Vec2::new((measure.size().x + pad_x).max(24.0), height);
+        .layout_no_wrap(label.to_string(), font_id, Color32::PLACEHOLDER);
+    let desired = Vec2::new((galley.size().x + pad_x).max(24.0), height);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
 
     if ui.is_rect_visible(rect) {
-        let active = resp.hovered() || resp.is_pointer_button_down_on();
-        let bg = if active { hover_fill } else { fill };
-        let brd = if active { hover_stroke } else { stroke };
-        let txt_col = if active { hover_fg } else { fg };
-
-        let p = ui.painter();
-        if bg.a() > 0 {
-            p.rect_filled(rect, CornerRadius::ZERO, bg);
-        }
-        p.rect_stroke(
-            rect,
-            CornerRadius::ZERO,
-            Stroke::new(1.0_f32, brd),
-            StrokeKind::Inside,
-        );
-
-        let galley = p.layout_no_wrap(label.to_string(), font_id, txt_col);
-        p.galley(
-            Pos2::new(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            txt_col,
-        );
+        let ink = paint_button_frame(ui, palette, rect, &resp, tone_colors(palette, tone));
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, ink);
     }
 
     resp
@@ -868,97 +857,14 @@ pub fn term_menu_button<R>(
     tone: ButtonTone,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<Option<R>> {
-    let solid_fg = palette.on_solid();
-    let (fill, hover_fill, stroke, hover_stroke, fg, hover_fg) = match tone {
-        ButtonTone::Cta => (
-            palette.cta_bg,
-            lerp_color(palette.cta_bg, palette.bg, 0.14),
-            palette.cta_bg,
-            palette.cta_bg,
-            palette.cta_fg,
-            palette.cta_fg,
-        ),
-        ButtonTone::Secondary => (
-            palette.raised,
-            palette.hover,
-            palette.border_hi,
-            palette.ink_dim,
-            palette.ink,
-            palette.ink,
-        ),
-        ButtonTone::Subtle => (
-            Color32::TRANSPARENT,
-            palette.surface,
-            palette.border,
-            palette.border_hi,
-            palette.ink_dim,
-            palette.ink,
-        ),
-        ButtonTone::Focus => (
-            palette.focus_bg,
-            palette.focus,
-            palette.focus,
-            palette.focus,
-            palette.focus,
-            palette.on_focus,
-        ),
-        ButtonTone::Mr => (
-            palette.mr_bg,
-            palette.mr,
-            palette.mr,
-            palette.mr,
-            palette.mr,
-            solid_fg,
-        ),
-        ButtonTone::Cf => (
-            palette.cf_bg,
-            palette.cf,
-            palette.cf,
-            palette.cf,
-            palette.cf,
-            solid_fg,
-        ),
-        ButtonTone::Meta => (
-            palette.meta_bg,
-            palette.meta,
-            palette.meta,
-            palette.meta,
-            palette.meta,
-            solid_fg,
-        ),
-        ButtonTone::Bot => (
-            palette.bot_bg,
-            palette.bot,
-            palette.bot,
-            palette.bot,
-            palette.bot,
-            solid_fg,
-        ),
-        ButtonTone::Player => (
-            palette.player_bg,
-            palette.player,
-            palette.player,
-            palette.player,
-            palette.player,
-            solid_fg,
-        ),
-        ButtonTone::Warn => (
-            palette.warn_bg,
-            palette.warn,
-            palette.warn,
-            palette.warn,
-            palette.warn,
-            solid_fg,
-        ),
-        ButtonTone::Danger => (
-            palette.danger_bg,
-            palette.danger,
-            palette.danger,
-            palette.danger,
-            palette.danger,
-            solid_fg,
-        ),
-    };
+    let ToneColors {
+        fill,
+        hover_fill,
+        stroke,
+        hover_stroke,
+        ink: fg,
+        hover_ink: hover_fg,
+    } = tone_colors(palette, tone);
 
     ui.scope(|ui| {
         let s = ui.style_mut();
