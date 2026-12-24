@@ -1,25 +1,42 @@
 //! Stage — Native Minecraft Flashback Timelapse Renderer & Studio UI.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod automation;
+mod autosave;
 mod benchmark;
 mod cli;
+mod editing;
+mod final_preview;
+mod layout;
+mod loading;
+mod preferences;
+mod queue;
 mod startup;
+mod toolbar;
 mod updates;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
-use cli::{CliArgs, parse_cli_args};
+use automation::Automation;
+use autosave::Autosave;
+use cli::{CaptureWhen, CliArgs, parse_cli_args};
+use final_preview::FinalPreview;
+use layout::{PanelId, Workspace};
+use loading::{Loading, SceneInputs};
+use preferences::PreferenceStore;
+use queue::QueueView;
+use toolbar::side_strip;
 
-use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke, Vec2};
-use stage_encode::ExportStatus;
-use stage_session::session::SessionEngine;
+use eframe::egui::{self, Margin, Stroke, Vec2};
+use stage_session::{SceneAssets, SessionEngine};
 use stage_types::{
-    ClipSourceKind, FlashbackClipRef, MubSessionSummary, ResourcePackEntry, StageProject,
+    ClipSourceKind, FlashbackClipRef, MubSessionSummary, PreviewMode, RenderMode,
+    ResourcePackEntry, StageProject,
 };
 use stage_ui::{self as theme, ButtonTone, Palette, ThemePreset};
-use stage_ui_inspector::{InspectorAction, InspectorTab, show_inspector};
+use stage_ui_inspector::{InspectorAction, InspectorTab, RendererSupport, show_inspector};
 use stage_ui_left_rail::{LeftRailAction, LeftTab, show_left_rail};
 use stage_ui_modals::export_modal::{self, ExportModalAction, ExportModalState, show_export_modal};
 use stage_ui_modals::minimap::{MinimapAction, MinimapSnapshot, MinimapState, show_minimap_window};
@@ -30,19 +47,29 @@ use stage_ui_modals::perf_overlay::{PerfMonitorState, PerfSnapshot, show_perf_mo
 use stage_ui_timeline::{TimelineAction, TimelineSelection, TimelineUiState, show_timeline_dock};
 use stage_ui_viewport::{ViewportAction, ViewportState, show_viewport};
 
+const PROBING_NOTICE: &str = "Checking FFmpeg…";
+
 struct StageApp {
     project: StageProject,
     project_file_path: Option<PathBuf>,
+    /// The state of that file when it was read or saved here.
+    file_seen: Option<(u64, SystemTime)>,
     session: Option<SessionEngine>,
     started_at: Instant,
     theme: ThemePreset,
     theme_applied: Option<ThemePreset>,
+    /// Theme from the command line, which is not saved unless the user picks it again.
+    theme_override: Option<ThemePreset>,
 
-    // Layout toggles
-    show_left_rail: bool,
-    show_right_inspector: bool,
+    workspace: Workspace,
+    preferences: PreferenceStore,
+    /// Scripted runs read preferences but never change them.
+    keep_preferences: bool,
+    show_preferences: bool,
     left_tab: LeftTab,
     inspector_tab: InspectorTab,
+    /// Selection the inspector last switched its tab for.
+    inspected: Option<TimelineSelection>,
 
     // Selection & playback
     playing: bool,
@@ -57,6 +84,9 @@ struct StageApp {
     updater: updates::Updater,
     show_export_modal: bool,
     export_state: ExportModalState,
+    render: QueueView,
+    automation: Automation,
+    autosave: Autosave,
     show_mub_modal: bool,
     mub_modal_state: MubImportModalState,
     show_minimap: bool,
@@ -71,11 +101,19 @@ struct StageApp {
 
     // Background non-blocking task receivers
     mub_scan_rx: Option<mpsc::Receiver<Result<Vec<MubSessionSummary>, String>>>,
-    pack_reload_rx: Option<mpsc::Receiver<(SessionEngine, Result<String, String>)>>,
+    pack_reload_rx: Option<crossbeam_channel::Receiver<anyhow::Result<SceneAssets>>>,
+    pack_reload_again: bool,
+    loading: Option<Loading>,
+    final_preview: FinalPreview,
+    scene_inputs: SceneInputs,
+    jump_player_when_loaded: bool,
 
     // Automated screenshot capture state
     benchmark: Option<benchmark::ViewportBench>,
     screenshot_path: Option<PathBuf>,
+    capture_when: CaptureWhen,
+    preview_override: Option<(PreviewMode, RenderMode)>,
+    final_preview_on_start: bool,
     frames_rendered: u32,
     screenshot_requested: bool,
     screenshot_saved: bool,
@@ -119,22 +157,31 @@ impl StageApp {
             }
         }
 
-        let mut export_state = ExportModalState::default();
-        if cli.open_export_modal {
-            export_state.preview_progress = 0.64;
-        }
-
+        let preferences = PreferenceStore::load();
+        let theme = cli.theme.unwrap_or_else(|| preferences.saved().theme());
+        let automation = Automation::new(preferences.saved().automation, cli.automation);
+        // Scripted runs neither leave nor offer copies.
+        let interactive = cli.screenshot_path.is_none() && cli.benchmark.is_none();
+        let autosave = Autosave::start(
+            (stage_types::paths::config_dir().filter(|_| interactive))
+                .map(|folder| folder.join("autosave")),
+        );
         let mut app = Self {
             project: StageProject::demo_citadel(),
             project_file_path: None,
+            file_seen: None,
             session,
             started_at: Instant::now(),
-            theme: cli.theme,
-            theme_applied: Some(cli.theme),
-            show_left_rail: true,
-            show_right_inspector: true,
-            left_tab: LeftTab::Clips,
-            inspector_tab: InspectorTab::All,
+            theme,
+            theme_applied: Some(theme),
+            theme_override: cli.theme,
+            workspace: Workspace::new(preferences.saved().layout),
+            keep_preferences: cli.screenshot_path.is_none() && cli.benchmark.is_none(),
+            preferences,
+            show_preferences: cli.open_preferences,
+            left_tab: cli.left_tab.unwrap_or(LeftTab::Clips),
+            inspector_tab: cli.inspector_tab.unwrap_or(InspectorTab::Camera),
+            inspected: None,
             playing: false,
             selected_clip_idx: 0,
             selected_camera_idx: 0,
@@ -144,7 +191,10 @@ impl StageApp {
             timeline: TimelineUiState::default(),
             updater: updates::Updater::default(),
             show_export_modal: cli.open_export_modal,
-            export_state,
+            export_state: ExportModalState::default(),
+            render: QueueView::new(cli.open_render_queue),
+            automation,
+            autosave,
             show_mub_modal: cli.open_mub_modal,
             mub_modal_state: MubImportModalState::default(),
             show_minimap: false,
@@ -158,39 +208,41 @@ impl StageApp {
             status_notice: None,
             mub_scan_rx: None,
             pack_reload_rx: None,
+            pack_reload_again: false,
+            loading: None,
+            final_preview: FinalPreview::default(),
+            scene_inputs: SceneInputs::default(),
+            jump_player_when_loaded: false,
             benchmark: None,
             screenshot_path: cli.screenshot_path,
+            capture_when: cli.capture_when,
+            preview_override: cli.preview,
+            final_preview_on_start: cli.final_preview,
             frames_rendered: 0,
             screenshot_requested: false,
             screenshot_saved: false,
         };
 
         app.timeline.history.reset(&app.project);
+        app.scene_inputs = SceneInputs::of(&app.project);
         if cli.open_mub_modal {
             progress("Finding recorded sessions");
             app.rescan_mub_sessions();
         }
 
-        if cli.open_project.is_some() || cli.open_zip.is_some() || cli.open_dir.is_some() {
-            progress("Opening replay and preparing terrain");
-        }
         if let Some(proj_path) = cli.open_project {
             app.load_stage_project_file(&proj_path);
         } else if let Some(zip_path) = cli.open_zip {
-            app.open_clip_paths(&[zip_path]);
+            app.open_clip_paths(&[zip_path], None);
         } else if let Some(dir_path) = cli.open_dir {
             app.open_session_dir(&dir_path);
         }
         if let Some(world_path) = cli.open_world {
-            progress("Opening Minecraft world");
             let attach = app.project_file_path.is_some() || !app.project.is_demo_project();
             app.benchmark = cli
                 .benchmark
                 .map(|path| benchmark::ViewportBench::new(path, cli.benchmark_radius));
             app.open_world_folder(world_path, attach);
-            if let Some(bench) = &mut app.benchmark {
-                bench.opened();
-            }
         }
 
         if let Some(codec) = cli.export_codec {
@@ -201,7 +253,11 @@ impl StageApp {
             );
         }
         if cli.jump_player {
-            app.jump_to_next_player();
+            if app.is_loading() {
+                app.jump_player_when_loaded = true;
+            } else {
+                app.jump_to_next_player();
+            }
         }
 
         app
@@ -209,14 +265,7 @@ impl StageApp {
 
     fn load_stage_project_file(&mut self, path: &Path) {
         match StageProject::load_from_file(path) {
-            Ok(loaded) => {
-                if self.switch_project(loaded, Some(path.to_path_buf()), false) {
-                    self.status_notice = Some(format!(
-                        "Opened {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                }
-            }
+            Ok(loaded) => self.open_project(loaded, Some(path.to_path_buf()), false),
             Err(e) => {
                 tracing::error!("Failed to load project {}: {e}", path.display());
                 self.status_notice = Some(format!("Open failed: {e}"));
@@ -231,6 +280,11 @@ impl StageApp {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
+        if attach && self.benchmark.is_none() {
+            self.project.saved_world = Some(folder);
+            self.refresh_scene();
+            return;
+        }
         let (mut project, save_path) = if attach {
             (self.project.clone(), self.project_file_path.clone())
         } else {
@@ -241,11 +295,11 @@ impl StageApp {
         };
         project.saved_world = Some(folder);
         if let Some(bench) = &self.benchmark {
-            project.world.render_distance_chunks = bench.radius;
-            project.world.near_detail_chunks = 16.min(bench.radius);
-            project.look.renderer = stage_types::RenderMode::PathTracing;
+            project.preview.world.render_distance_chunks = bench.radius;
+            project.preview.world.near_detail_chunks = 16.min(bench.radius);
+            project.preview.mode = stage_types::PreviewMode::PathTracing;
         }
-        self.switch_project(project, save_path, !attach);
+        self.open_project(project, save_path, !attach);
     }
 
     fn browse_world_folder(&mut self, attach: bool) {
@@ -257,6 +311,16 @@ impl StageApp {
         }
     }
 
+    fn open_new_project(&mut self) {
+        self.rescan_mub_sessions();
+        self.show_mub_modal = true;
+    }
+
+    fn remove_saved_world(&mut self) {
+        self.project.saved_world = None;
+        self.refresh_scene();
+    }
+
     fn open_project_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Open Stage Project (.stage.json)")
@@ -265,6 +329,21 @@ impl StageApp {
         {
             self.load_stage_project_file(&path);
         }
+    }
+
+    /// Saves the project and continues with that file.
+    fn write_project(&mut self, path: &Path) -> std::io::Result<()> {
+        self.project.save_to_file(path)?;
+        self.project_file_path = Some(path.to_owned());
+        self.file_seen = self.file_state();
+        self.autosave_now();
+        Ok(())
+    }
+
+    /// Size and time of the project file, to notice when another program writes it.
+    fn file_state(&self) -> Option<(u64, SystemTime)> {
+        let file = std::fs::metadata(self.project_file_path.as_ref()?).ok()?;
+        Some((file.len(), file.modified().ok()?))
     }
 
     fn save_project_dialog(&mut self, force_prompt: bool) {
@@ -303,9 +382,8 @@ impl StageApp {
             if !fname.to_ascii_lowercase().ends_with(".stage.json") {
                 path.set_extension("stage.json");
             }
-            match self.project.save_to_file(&path) {
+            match self.write_project(&path) {
                 Ok(()) => {
-                    self.project_file_path = Some(path.clone());
                     let short = path
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
@@ -327,7 +405,6 @@ impl StageApp {
         let (tx, rx) = mpsc::channel();
         self.mub_scan_rx = Some(rx);
         self.mub_modal_state.scan_error = None;
-        self.status_notice = Some("Scanning MUB sessions...".into());
         let spawned = std::thread::Builder::new()
             .name("stage-mub-scan".into())
             .spawn(move || {
@@ -345,32 +422,17 @@ impl StageApp {
         if let Some(eng) = &mut self.session {
             eng.reprobe_encoders_async(custom_ffmpeg_path);
             self.export_state.invalidate_cache();
-            self.status_notice = Some("Probing FFmpeg encoders...".into());
+            self.status_notice = Some(PROBING_NOTICE.into());
         }
     }
 
     fn reload_resource_packs_async(&mut self) {
         if self.pack_reload_rx.is_some() {
+            self.pack_reload_again = true;
             return;
         }
-        let Some(mut eng) = self.session.take() else {
-            return;
-        };
-        let project_clone = self.project.clone();
-        let (tx, rx) = mpsc::channel();
-        self.pack_reload_rx = Some(rx);
-        self.status_notice = Some("Reloading resource packs...".into());
-        let spawned = std::thread::Builder::new()
-            .name("stage-pack-reload".into())
-            .spawn(move || {
-                let res = eng
-                    .reload_resource_packs(&project_clone)
-                    .map_err(|e| format!("Pack reload failed: {e}"));
-                let _ = tx.send((eng, res));
-            });
-        if let Err(e) = spawned {
-            self.pack_reload_rx = None;
-            self.status_notice = Some(format!("Pack reload thread failed: {e}"));
+        if let Some(engine) = &self.session {
+            self.pack_reload_rx = Some(engine.begin_pack_reload(&self.project));
         }
     }
 
@@ -381,9 +443,6 @@ impl StageApp {
                     self.mub_modal_state.sessions = sessions;
                     self.mub_modal_state.scan_error = None;
                     self.mub_scan_rx = None;
-                    if self.status_notice.as_deref() == Some("Scanning MUB sessions...") {
-                        self.status_notice = None;
-                    }
                     ctx.request_repaint();
                 }
                 Ok(Err(err)) => {
@@ -403,82 +462,44 @@ impl StageApp {
         if let Some(eng) = &mut self.session {
             if eng.poll_encoder_probe() {
                 self.export_state.invalidate_cache();
-                self.status_notice =
-                    Some(format!("Probed FFmpeg: {}", eng.capabilities.ffmpeg_path));
+                // Finding FFmpeg at startup is not news; a check the user asked for is.
+                if self.status_notice.as_deref() == Some(PROBING_NOTICE) {
+                    self.status_notice =
+                        Some(format!("FFmpeg found: {}", eng.capabilities.ffmpeg_path));
+                }
                 ctx.request_repaint();
             } else if eng.is_probing_encoders() {
                 ctx.request_repaint();
             }
         }
 
-        if let Some(rx) = &self.pack_reload_rx {
-            match rx.try_recv() {
-                Ok((eng, res)) => {
-                    self.session = Some(eng);
-                    self.pack_reload_rx = None;
-                    self.status_notice = Some(match res {
-                        Ok(msg) => msg,
-                        Err(err) => err,
-                    });
-                    ctx.request_repaint();
+        if let Some(result) = self
+            .pack_reload_rx
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
+            self.pack_reload_rx = None;
+            self.status_notice = Some(match (result, &mut self.session) {
+                (Ok(assets), Some(engine)) => {
+                    engine.finish_pack_reload(assets);
+                    "Resource packs reloaded".into()
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint();
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pack_reload_rx = None;
-                }
+                (Err(error), _) => format!("Resource packs could not be loaded: {error:#}"),
+                (Ok(_), None) => return,
+            });
+            if std::mem::take(&mut self.pack_reload_again) {
+                self.reload_resource_packs_async();
             }
+            ctx.request_repaint();
         }
+        self.poll_loading(ctx);
     }
 
-    fn switch_project(
-        &mut self,
-        project: StageProject,
-        save_path: Option<PathBuf>,
-        initialize_cameras: bool,
-    ) -> bool {
-        let previous = std::mem::replace(&mut self.project, project);
-        if self.activate_loaded_project(initialize_cameras).is_err() {
-            self.project = previous;
-            return false;
-        }
-        self.project_file_path = save_path;
-        self.selected_clip_idx = 0;
-        self.selected_camera_idx = 0;
-        self.selected_keyframe_idx = 0;
-        self.playing = false;
-        self.timeline = TimelineUiState::default();
-        self.timeline.history.reset(&self.project);
-        true
-    }
-
-    fn activate_loaded_project(&mut self, initialize_cameras: bool) -> Result<(), String> {
-        if let Some(eng) = &mut self.session {
-            match eng.load_project_clips(&mut self.project, initialize_cameras) {
-                Ok(msg) => {
-                    let anchor = eng.world_spawn_or_center();
-                    self.viewport.focus_world_anchor(anchor, &self.project);
-                    self.minimap_state.invalidate();
-                    self.minimap_regions_cache.clear();
-                    self.minimap_chunks_cache.clear();
-                    self.minimap_last_refresh = Instant::now() - std::time::Duration::from_secs(10);
-                    self.player_jump_idx = 0;
-                    self.mub_modal_state.load_error = None;
-                    self.status_notice = Some(msg);
-                    Ok(())
-                }
-                Err(e) => {
-                    let err_msg = format!("Load error: {e:#}");
-                    tracing::error!("{err_msg}");
-                    self.mub_modal_state.load_error = Some(err_msg.clone());
-                    self.status_notice = Some(format!("Load error: {e}"));
-                    Err(err_msg)
-                }
-            }
-        } else {
-            Ok(())
-        }
+    fn forget_map(&mut self) {
+        self.minimap_state.invalidate();
+        self.minimap_regions_cache.clear();
+        self.minimap_chunks_cache.clear();
+        self.minimap_last_refresh = Instant::now() - std::time::Duration::from_secs(10);
     }
 
     fn jump_to_next_player(&mut self) {
@@ -505,7 +526,7 @@ impl StageApp {
         }
     }
 
-    fn open_clip_paths(&mut self, paths: &[PathBuf]) {
+    fn open_clip_paths(&mut self, paths: &[PathBuf], name: Option<String>) {
         let mut clips = Vec::new();
         for (i, path) in paths.iter().enumerate() {
             let name = path
@@ -519,6 +540,7 @@ impl StageApp {
                 ClipSourceKind::FlashbackZip
             };
             clips.push(FlashbackClipRef {
+                markers: Vec::new(),
                 id: format!("clip_{:02}", i + 1),
                 name,
                 path: std::path::absolute(path)
@@ -541,7 +563,7 @@ impl StageApp {
         if clips.is_empty() {
             return;
         }
-        let proj_name = clips[0].name.clone();
+        let proj_name = name.unwrap_or_else(|| clips[0].name.clone());
         let mut project = StageProject::from_real_clips(
             proj_name,
             "26.3".into(),
@@ -549,7 +571,7 @@ impl StageApp {
             glam::Vec3::new(0.0, 64.0, 0.0),
         );
         project.saved_world = self.project.saved_world.clone();
-        self.switch_project(project, None, true);
+        self.open_project(project, None, true);
     }
 
     fn open_session_dir(&mut self, dir: &Path) {
@@ -569,12 +591,10 @@ impl StageApp {
             .collect();
         zips.sort();
         if !zips.is_empty() {
-            self.open_clip_paths(&zips);
-            if let Some(folder_name) = dir.file_name().map(|s| s.to_string_lossy().to_string()) {
-                self.project.name = folder_name;
-            }
+            let name = dir.file_name().map(|s| s.to_string_lossy().to_string());
+            self.open_clip_paths(&zips, name);
         } else {
-            self.open_clip_paths(&[dir.to_path_buf()]);
+            self.open_clip_paths(&[dir.to_path_buf()], None);
         }
     }
 
@@ -584,6 +604,7 @@ impl StageApp {
             .iter()
             .enumerate()
             .map(|(i, c)| FlashbackClipRef {
+                markers: Vec::new(),
                 id: format!("clip_{:02}", i + 1),
                 name: c.name.clone(),
                 path: c.path.clone(),
@@ -616,9 +637,8 @@ impl StageApp {
             clips,
             glam::Vec3::new(0.0, 64.0, 0.0),
         );
-        if self.switch_project(project, None, true) {
-            self.show_mub_modal = false;
-        }
+        self.show_mub_modal = false;
+        self.open_project(project, None, true);
     }
 
     fn browse_add_clip_dialog(&mut self) {
@@ -628,7 +648,7 @@ impl StageApp {
             .pick_files()
         {
             if self.project.is_demo_project() && !self.project.clips.is_empty() {
-                self.open_clip_paths(&files);
+                self.open_clip_paths(&files, None);
             } else {
                 for path in files {
                     let idx = self.project.clips.len();
@@ -638,6 +658,7 @@ impl StageApp {
                         .unwrap_or_else(|| format!("clip_{:02}", idx + 1));
                     let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     self.project.clips.push(FlashbackClipRef {
+                        markers: Vec::new(),
                         id: format!("clip_{:02}", idx + 1),
                         name,
                         path: path.display().to_string(),
@@ -655,7 +676,7 @@ impl StageApp {
                     });
                     self.selected_clip_idx = idx;
                 }
-                let _ = self.activate_loaded_project(false);
+                self.refresh_scene();
             }
         }
     }
@@ -698,17 +719,29 @@ impl StageApp {
         }
     }
 
-    fn add_camera(&mut self) {
-        self.playing = false;
-        let pose = self.viewport.current_camera_pose(&self.project);
-        let index = self.project.create_camera(pose);
-        self.select_camera(index, 0, true);
-        self.timeline.selection = Some(TimelineSelection::Camera(index));
-        self.timeline.reveal_camera = Some(index);
-        self.status_notice = Some(format!(
-            "Created {}",
-            self.project.camera_tracks[index].name
-        ));
+    /// Shows the settings of whatever was just selected.
+    fn inspect_selection(&mut self) {
+        let selection = self.timeline.selection;
+        if selection == self.inspected {
+            return;
+        }
+        self.inspected = selection;
+        let tab = match selection {
+            Some(
+                TimelineSelection::Camera(_)
+                | TimelineSelection::Key(..)
+                | TimelineSelection::Cut(_),
+            ) => InspectorTab::Camera,
+            Some(TimelineSelection::Sky(_)) => InspectorTab::LookHdr,
+            Some(TimelineSelection::Clip(_)) => {
+                self.left_tab = LeftTab::Clips;
+                return;
+            }
+            Some(TimelineSelection::Remap(_)) | None => return,
+        };
+        if self.inspector_tab != InspectorTab::All {
+            self.inspector_tab = tab;
+        }
     }
 
     fn select_camera(&mut self, track: usize, key: usize, preview: bool) {
@@ -718,208 +751,6 @@ impl StageApp {
             if preview {
                 self.viewport.preview_camera(&camera.id);
             }
-        }
-    }
-
-    fn add_keyframe_at_playhead(&mut self) {
-        self.playing = false;
-        let pose = self.viewport.current_camera_pose(&self.project);
-        if let Some(index) = self
-            .project
-            .capture_camera_key(self.selected_camera_idx, pose)
-        {
-            self.selected_keyframe_idx = index;
-            self.timeline.selection = Some(TimelineSelection::Key(self.selected_camera_idx, index));
-            self.timeline.reveal_camera = Some(self.selected_camera_idx);
-            self.status_notice = Some(format!(
-                "Captured keyframe at {:.2}s",
-                self.project.camera_tracks[self.selected_camera_idx].keyframes[index].time_secs
-            ));
-        } else {
-            self.status_notice = Some("Select an unlocked camera to capture a keyframe".into());
-        }
-    }
-
-    fn add_cut_at_playhead(&mut self) {
-        self.playing = false;
-        if let Some(index) = self
-            .project
-            .assign_director_camera(self.selected_camera_idx)
-        {
-            self.timeline.selection = Some(TimelineSelection::Cut(index));
-            self.viewport.follow_director();
-            self.status_notice = Some("Assigned the selected camera at the playhead".into());
-        } else {
-            self.status_notice =
-                Some("Choose a camera and move the playhead before the end".into());
-        }
-    }
-
-    fn delete_timeline_item(&mut self, item: TimelineSelection) {
-        use TimelineSelection::*;
-        let changed = match item {
-            Clip(index) if index < self.project.clips.len() => {
-                let previous = self.project.clips.clone();
-                self.project.clips.remove(index);
-                if self.update_replay_clips() {
-                    self.selected_clip_idx = index.min(self.project.clips.len().saturating_sub(1));
-                    true
-                } else {
-                    self.project.clips = previous;
-                    return;
-                }
-            }
-            Camera(track) => {
-                if !self.project.delete_camera(track) {
-                    false
-                } else {
-                    self.selected_camera_idx =
-                        track.min(self.project.camera_tracks.len().saturating_sub(1));
-                    self.selected_keyframe_idx = 0;
-                    self.viewport.follow_director();
-                    true
-                }
-            }
-            Key(track, key) => {
-                let changed = self.project.delete_camera_key(track, key);
-                if changed {
-                    self.select_camera(track, key, true);
-                }
-                changed
-            }
-            Cut(index) => {
-                let changed = self.project.delete_director_cut(index);
-                if changed {
-                    self.viewport.follow_director();
-                }
-                changed
-            }
-            Sky(index) if index < self.project.look_keyframes.len() => {
-                self.project.look_keyframes.remove(index);
-                true
-            }
-            Remap(index) if index > 0 && index + 1 < self.project.timeline.time_remap.len() => {
-                self.project.timeline.time_remap.remove(index);
-                true
-            }
-            _ => false,
-        };
-        if changed {
-            self.timeline.clear_selection();
-            self.playing = false;
-        } else {
-            self.status_notice = Some("This item is locked or is a required remap endpoint".into());
-        }
-    }
-
-    fn move_timeline_item(&mut self, item: TimelineSelection, time: f64, duplicate: bool) {
-        use TimelineSelection::*;
-        let result = match item {
-            Key(track, index) => {
-                let index = if duplicate {
-                    self.project.duplicate_camera_key(track, index, time)
-                } else {
-                    let Some(key) = self
-                        .project
-                        .camera_tracks
-                        .get(track)
-                        .and_then(|track| track.keyframes.get(index))
-                    else {
-                        return;
-                    };
-                    self.project.move_camera_key(track, &key.id.clone(), time)
-                };
-                index.map(|index| {
-                    (
-                        Key(track, index),
-                        self.project.camera_tracks[track].keyframes[index].time_secs,
-                    )
-                })
-            }
-            Cut(index) => self
-                .project
-                .move_director_boundary(index, time)
-                .map(|time| (item, time)),
-            Sky(index) if index < self.project.look_keyframes.len() => {
-                let frame = self.project.timeline.frame_duration();
-                let cues = &mut self.project.look_keyframes;
-                if cues.iter().enumerate().any(|(other, cue)| {
-                    other != index && (cue.time_secs - time).abs() < frame * 0.5
-                }) {
-                    None
-                } else {
-                    let mut cue = cues.remove(index);
-                    cue.time_secs = time;
-                    let index = cues.partition_point(|other| other.time_secs < time);
-                    cues.insert(index, cue);
-                    Some((Sky(index), time))
-                }
-            }
-            Remap(index) if index > 0 && index + 1 < self.project.timeline.time_remap.len() => {
-                let duration = self.project.timeline.target_duration_secs;
-                let gap = self.project.timeline.frame_duration() / duration;
-                let points = &mut self.project.timeline.time_remap;
-                let min = points[index - 1].output_norm + gap;
-                let max = points[index + 1].output_norm - gap;
-                if min <= max {
-                    points[index].output_norm = (time / duration).clamp(min, max);
-                    Some((item, points[index].output_norm * duration))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some((selected, time)) = result {
-            self.timeline.selection = Some(selected);
-            self.project.timeline.playhead_secs = time;
-            self.playing = false;
-            match selected {
-                Key(track, index) => self.select_camera(track, index, true),
-                Cut(_) => self.viewport.follow_director(),
-                _ => {}
-            }
-        } else {
-            self.status_notice = Some("Choose an unoccupied frame inside the item's range".into());
-        }
-    }
-
-    fn update_replay_clips(&mut self) -> bool {
-        self.playing = false;
-        self.activate_loaded_project(false).is_ok()
-    }
-
-    fn restore_timeline_edit(&mut self, redo: bool) {
-        let clips = self.project.clips.clone();
-        let changed = if redo {
-            self.timeline.history.redo(&mut self.project)
-        } else {
-            self.timeline.history.undo(&mut self.project)
-        };
-        if changed {
-            self.playing = false;
-            self.timeline.clear_selection();
-            if self.project.clips != clips {
-                if !self.update_replay_clips() {
-                    if redo {
-                        self.timeline.history.undo(&mut self.project);
-                    } else {
-                        self.timeline.history.redo(&mut self.project);
-                    }
-                    self.project.clips = clips;
-                    return;
-                }
-                self.selected_clip_idx = self
-                    .selected_clip_idx
-                    .min(self.project.clips.len().saturating_sub(1));
-            }
-            self.select_camera(
-                self.selected_camera_idx
-                    .min(self.project.camera_tracks.len().saturating_sub(1)),
-                self.selected_keyframe_idx,
-                false,
-            );
-            self.viewport.follow_director();
         }
     }
 
@@ -938,6 +769,7 @@ impl StageApp {
         if ctx.wants_keyboard_input()
             || self.viewport.walk_active()
             || self.updater.open
+            || self.show_preferences
             || self.timeline.is_grabbing()
         {
             return;
@@ -948,7 +780,7 @@ impl StageApp {
                 && !self.show_export_modal
                 && !self.show_mub_modal
             {
-                self.restore_timeline_edit(i.modifiers.shift);
+                self.restore_edit(i.modifiers.shift);
                 return;
             }
             if i.modifiers.command && i.key_pressed(egui::Key::O) {
@@ -959,7 +791,32 @@ impl StageApp {
                 self.save_project_dialog(i.modifiers.shift);
                 return;
             }
+            if i.modifiers.command {
+                for (key, id) in [
+                    (egui::Key::Num1, PanelId::Rail),
+                    (egui::Key::Num2, PanelId::Timeline),
+                    (egui::Key::Num3, PanelId::Inspector),
+                ] {
+                    if i.key_pressed(key) && !self.viewport.pointer_over_viewport {
+                        self.workspace.toggle(id);
+                    }
+                }
+                if i.key_pressed(egui::Key::N) {
+                    self.open_new_project();
+                }
+                if i.key_pressed(egui::Key::E) {
+                    self.show_export_modal = true;
+                }
+                if i.key_pressed(egui::Key::R) {
+                    self.render.open = !self.render.open;
+                }
+                if i.key_pressed(egui::Key::Comma) {
+                    self.show_preferences = true;
+                }
+                return;
+            }
             if i.key_pressed(egui::Key::Escape) {
+                self.final_preview.close();
                 self.show_export_modal = false;
                 self.show_mub_modal = false;
             }
@@ -969,6 +826,9 @@ impl StageApp {
             if i.key_pressed(egui::Key::Space) {
                 self.toggle_play();
             }
+            if i.key_pressed(egui::Key::P) {
+                self.start_final_preview();
+            }
             if i.key_pressed(egui::Key::K) {
                 self.add_keyframe_at_playhead();
             }
@@ -977,6 +837,9 @@ impl StageApp {
             }
             if i.key_pressed(egui::Key::F) {
                 self.jump_to_next_player();
+            }
+            if i.key_pressed(egui::Key::M) {
+                self.toggle_map();
             }
         });
     }
@@ -1006,12 +869,28 @@ impl StageApp {
         });
         if let Some(tab) = tab {
             self.left_tab = tab;
-            self.show_left_rail = true;
+            self.workspace.show(PanelId::Rail);
             ctx.request_repaint();
         }
     }
 
+    /// Applies `--preview` and `--final-preview` once the project is there.
+    fn apply_preview_arguments(&mut self) {
+        if self.scene_pending() || self.is_loading() {
+            return;
+        }
+        if let Some((mode, renderer)) = self.preview_override.take() {
+            self.project.preview.mode = mode;
+            self.project.preview.renderer = renderer;
+            self.timeline.history.absorb(&self.project);
+        }
+        if std::mem::take(&mut self.final_preview_on_start) {
+            self.start_final_preview();
+        }
+    }
+
     fn process_screenshot_lifecycle(&mut self, ctx: &egui::Context) {
+        self.apply_preview_arguments();
         let Some(ref target_path) = self.screenshot_path else {
             return;
         };
@@ -1052,6 +931,25 @@ impl StageApp {
             return;
         }
 
+        let waiting = match self.capture_when {
+            CaptureWhen::Loading => !self.scene_pending(),
+            CaptureWhen::Ready => self.is_loading(),
+            CaptureWhen::Settled => {
+                self.is_loading()
+                    || self
+                        .session
+                        .as_ref()
+                        .is_some_and(SessionEngine::preview_pending)
+            }
+        };
+        // A window that never gets there is still captured, so a script cannot hang.
+        if (waiting || self.final_preview.is_rendering())
+            && self.started_at.elapsed().as_secs() < 90
+        {
+            self.frames_rendered = 0;
+            ctx.request_repaint();
+            return;
+        }
         self.frames_rendered = self.frames_rendered.saturating_add(1);
         if !self.screenshot_requested && self.frames_rendered >= 8 {
             self.screenshot_requested = true;
@@ -1063,6 +961,8 @@ impl StageApp {
     }
 
     fn shutdown(&mut self) {
+        self.automation.stop();
+        self.render.queue.shut_down();
         if let Some(eng) = &mut self.session {
             eng.renderer.lock().detach_path_tracer();
         }
@@ -1081,6 +981,11 @@ impl eframe::App for StageApp {
     }
 
     fn on_exit(&mut self) {
+        if self.keep_preferences {
+            let current = self.current_preferences();
+            self.preferences.flush(&current);
+        }
+        self.autosave_now();
         self.shutdown();
     }
 
@@ -1098,30 +1003,9 @@ impl eframe::App for StageApp {
         // Poll non-blocking background UI tasks (MUB scan, encoder probe, pack reload)
         self.poll_background_tasks(ctx);
 
-        // Poll background video export progress + live preview frames
-        if let Some(eng) = &mut self.session {
-            if let Some(prog) = eng.poll_export() {
-                if let Some((pw, ph, ref rgba)) = prog.preview_rgba {
-                    self.export_state
-                        .update_preview_frame(ctx, pw, ph, rgba, prog.frame);
-                }
-                if matches!(
-                    prog.status,
-                    ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
-                ) {
-                    ctx.request_repaint();
-                } else if prog.status == ExportStatus::Completed {
-                    self.status_notice = Some("Video export completed!".into());
-                }
-            } else if eng.active_export.as_ref().is_some_and(|j| {
-                matches!(
-                    j.last_progress.status,
-                    ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
-                )
-            }) {
-                ctx.request_repaint();
-            }
-        }
+        self.poll_automation(ctx);
+        self.poll_render_queue(ctx);
+        self.autosave(ctx);
 
         let palette = Palette::for_preset(self.theme);
         theme::paint_dot_grid_backdrop(ctx, &palette);
@@ -1131,11 +1015,7 @@ impl eframe::App for StageApp {
         }
         self.handle_shortcuts(ctx);
 
-        let exporting = self
-            .session
-            .as_ref()
-            .is_some_and(SessionEngine::is_exporting);
-        if self.playing && !exporting {
+        if self.playing {
             let dt = f64::from(ctx.input(|i| i.stable_dt).clamp(0.0, 0.25));
             let next = self.project.timeline.playhead_secs + dt;
             let dur = self.project.timeline.target_duration_secs.max(1.0);
@@ -1152,346 +1032,7 @@ impl eframe::App for StageApp {
             ctx.request_repaint();
         }
 
-        // 1. Top Studio Bar
-        egui::TopBottomPanel::top("stage_top_bar")
-            .exact_height(42.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.panel)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::ZERO)
-                    .inner_margin(Margin::symmetric(10, 6)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    // Allocate right-to-left controls first so `project.name` truncates cleanly
-                    // in whatever left-side space remains.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-
-                        if theme::term_button(ui, &palette, "EXPORT VIDEO", ButtonTone::Cta)
-                            .clicked()
-                        {
-                            self.show_export_modal = true;
-                        }
-
-                        theme::term_badge(
-                            ui,
-                            self.project.look.hdr_mode.short_badge(),
-                            palette.warn,
-                            palette.warn_bg,
-                        );
-
-                        ui.add_space(2.0);
-                        theme::term_menu_button(
-                            ui,
-                            &palette,
-                            &format!("THEME: {}", self.theme.short_label()),
-                            ButtonTone::Secondary,
-                            |ui| {
-                                for preset in ThemePreset::ALL {
-                                    if ui
-                                        .selectable_value(&mut self.theme, preset, preset.name())
-                                        .clicked()
-                                    {
-                                        ui.close_menu();
-                                    }
-                                }
-                            },
-                        )
-                        .response
-                        .on_hover_text("Switch terminal color theme");
-
-                        ui.add_space(2.0);
-                        let r_tone = if self.show_right_inspector {
-                            ButtonTone::Secondary
-                        } else {
-                            ButtonTone::Subtle
-                        };
-                        if theme::term_button_compact(ui, &palette, "INSP", r_tone).clicked() {
-                            self.show_right_inspector = !self.show_right_inspector;
-                        }
-                        let l_tone = if self.show_left_rail {
-                            ButtonTone::Secondary
-                        } else {
-                            ButtonTone::Subtle
-                        };
-                        if theme::term_button_compact(ui, &palette, "RAIL", l_tone).clicked() {
-                            self.show_left_rail = !self.show_left_rail;
-                        }
-                        let perf_tone = if self.show_perf_monitor {
-                            ButtonTone::Mr
-                        } else {
-                            ButtonTone::Subtle
-                        };
-                        if theme::term_button_compact(ui, &palette, "PERF", perf_tone)
-                            .on_hover_text("Toggle live Performance Monitor overlay")
-                            .clicked()
-                        {
-                            self.show_perf_monitor = !self.show_perf_monitor;
-                        }
-                        let map_tone = if self.show_minimap {
-                            ButtonTone::Player
-                        } else {
-                            ButtonTone::Subtle
-                        };
-                        if theme::term_button_compact(ui, &palette, "MAP", map_tone)
-                            .on_hover_text("Toggle interactive World Minimap (click to teleport)")
-                            .clicked()
-                        {
-                            self.show_minimap = !self.show_minimap;
-                            if self.show_minimap {
-                                self.minimap_last_refresh =
-                                    Instant::now() - std::time::Duration::from_secs(10);
-                            }
-                        }
-
-                        ui.add_space(2.0);
-                        theme::term_menu_button(
-                            ui,
-                            &palette,
-                            "VISIBILITY",
-                            ButtonTone::Secondary,
-                            |ui| {
-                                ui.checkbox(&mut self.project.visibility.players, "Players");
-                                ui.checkbox(&mut self.project.visibility.mobs, "Mobs");
-                                ui.checkbox(
-                                    &mut self.project.visibility.other_entities,
-                                    "Items, vehicles and other entities",
-                                );
-                            },
-                        )
-                        .response
-                        .on_hover_text("Applies to the viewport and video export");
-                        let (update_label, update_tone) = if self.updater.available() {
-                            ("UPDATE", ButtonTone::Focus)
-                        } else {
-                            ("UPDATES", ButtonTone::Secondary)
-                        };
-                        if theme::term_button_compact(ui, &palette, update_label, update_tone)
-                            .on_hover_text("Check GitHub for a new version of Stage")
-                            .clicked()
-                        {
-                            self.updater.open = true;
-                        }
-                        if theme::term_button_compact(ui, &palette, "SAVE", ButtonTone::Secondary)
-                            .on_hover_text("Save Stage project (.stage.json) [Ctrl+S]")
-                            .clicked()
-                        {
-                            self.save_project_dialog(false);
-                        }
-                        if theme::term_button_compact(ui, &palette, "NEW", ButtonTone::Focus)
-                            .on_hover_text("Start a new project from a Flashback replay")
-                            .clicked()
-                        {
-                            self.rescan_mub_sessions();
-                            self.show_mub_modal = true;
-                        }
-                        if theme::term_button_compact(ui, &palette, "OPEN", ButtonTone::Secondary)
-                            .on_hover_text("Open Stage project (.stage.json) [Ctrl+O]")
-                            .clicked()
-                        {
-                            self.open_project_dialog();
-                        }
-                        theme::term_menu_button(
-                            ui,
-                            &palette,
-                            "WORLD",
-                            ButtonTone::Secondary,
-                            |ui| {
-                                if ui.button("Open world as new project…").clicked() {
-                                    ui.close_menu();
-                                    self.browse_world_folder(false);
-                                }
-                                let can_attach = !self.project.is_demo_project();
-                                if ui
-                                    .add_enabled(
-                                        can_attach,
-                                        egui::Button::new("Attach saved terrain…"),
-                                    )
-                                    .clicked()
-                                {
-                                    ui.close_menu();
-                                    self.browse_world_folder(true);
-                                }
-                                if let Some(path) = self.project.saved_world.as_ref() {
-                                    ui.label(
-                                        path.file_name()
-                                            .unwrap_or(path.as_os_str())
-                                            .to_string_lossy(),
-                                    )
-                                    .on_hover_text(path.display().to_string());
-                                    if ui.button("Remove saved terrain").clicked() {
-                                        ui.close_menu();
-                                        let mut project = self.project.clone();
-                                        project.saved_world = None;
-                                        self.switch_project(
-                                            project,
-                                            self.project_file_path.clone(),
-                                            false,
-                                        );
-                                    }
-                                }
-                            },
-                        );
-
-                        // Remaining left-to-right space: logo, version, truncated project name, status badges
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            theme::paint_stage_emblem(ui, &palette, 24.0);
-                            ui.label(
-                                RichText::new("STAGE")
-                                    .monospace()
-                                    .size(15.0)
-                                    .strong()
-                                    .color(palette.ink),
-                            );
-                            theme::term_badge_bordered(
-                                ui,
-                                concat!(
-                                    "v",
-                                    env!("CARGO_PKG_VERSION"),
-                                    " ",
-                                    env!("STAGE_REVISION")
-                                ),
-                                palette.ink_muted,
-                                palette.bg,
-                                palette.border,
-                            );
-                            ui.label(
-                                RichText::new("/")
-                                    .monospace()
-                                    .size(13.0)
-                                    .color(palette.border_hi),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&self.project.name)
-                                        .monospace()
-                                        .size(12.5)
-                                        .strong()
-                                        .color(palette.ink_dim),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&self.project.name);
-                            theme::term_badge(
-                                ui,
-                                &format!("MC {}", self.project.mc_version),
-                                palette.mr,
-                                palette.mr_bg,
-                            );
-
-                            if let Some(eng) = &self.session {
-                                let (loaded, target) = eng.world_loading_progress();
-                                let streaming = eng.is_streaming();
-                                if streaming && target > 0 {
-                                    let frac =
-                                        (loaded as f32 / target.max(1) as f32).clamp(0.0, 1.0);
-                                    theme::progress_bar(
-                                        ui,
-                                        &palette,
-                                        Some(frac),
-                                        &format!("CH {loaded}/{target}"),
-                                        palette.player,
-                                        112.0,
-                                        18.0,
-                                    );
-                                    ctx.request_repaint();
-                                } else if streaming {
-                                    theme::progress_bar(
-                                        ui,
-                                        &palette,
-                                        None,
-                                        "STREAMING",
-                                        palette.player,
-                                        96.0,
-                                        18.0,
-                                    );
-                                    ctx.request_repaint();
-                                }
-
-                                // Background tasks (pack reload / MUB scan / encoder probe)
-                                let bg_label = if self.pack_reload_rx.is_some() {
-                                    Some("PACKS")
-                                } else if self.mub_scan_rx.is_some() {
-                                    Some("SCANNING")
-                                } else if eng.is_probing_encoders() {
-                                    Some("FFMPEG")
-                                } else {
-                                    None
-                                };
-                                if let Some(lbl) = bg_label {
-                                    theme::progress_bar(
-                                        ui,
-                                        &palette,
-                                        None,
-                                        lbl,
-                                        palette.meta,
-                                        84.0,
-                                        18.0,
-                                    );
-                                    ctx.request_repaint();
-                                }
-
-                                // Active video export progress
-                                if let Some(job) = &eng.active_export
-                                    && matches!(
-                                        job.last_progress.status,
-                                        ExportStatus::Preparing
-                                            | ExportStatus::Encoding
-                                            | ExportStatus::Finalizing
-                                    )
-                                {
-                                    let total = job.last_progress.total_frames.max(1);
-                                    let cur = job.last_progress.frame.min(total);
-                                    let frac = (cur as f32 / total as f32).clamp(0.0, 1.0);
-                                    theme::progress_bar(
-                                        ui,
-                                        &palette,
-                                        Some(frac),
-                                        &format!("EXP {:.0}%", frac * 100.0),
-                                        palette.warn,
-                                        88.0,
-                                        18.0,
-                                    );
-                                }
-                            }
-                            if self.project.look.renderer == stage_types::RenderMode::PathTracing
-                                && let Some((cur, total)) = self
-                                    .session
-                                    .as_ref()
-                                    .and_then(|s| s.renderer.lock().pt_progress())
-                            {
-                                let pct = (cur as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-                                let label = if cur >= total {
-                                    format!("PT {cur}/{total} · Done")
-                                } else {
-                                    format!("PT {cur}/{total} · {:.0}%", pct * 100.0)
-                                };
-                                theme::progress_bar(
-                                    ui,
-                                    &palette,
-                                    Some(pct),
-                                    &label,
-                                    if cur >= total {
-                                        palette.mr
-                                    } else {
-                                        palette.focus
-                                    },
-                                    122.0,
-                                    18.0,
-                                );
-                                if cur < total {
-                                    ctx.request_repaint();
-                                }
-                            }
-                        });
-                    });
-                });
-            });
+        self.show_toolbar(ctx, &palette);
 
         if let Some(msg) = self.status_notice.clone() {
             let mut dismiss = false;
@@ -1535,19 +1076,17 @@ impl eframe::App for StageApp {
             }
         }
 
-        // 2. Bottom NLE Timeline Dock
-        let dock_max_h = (ctx.screen_rect().height() - 260.0).max(300.0);
+        // 2. Panels: the viewport has priority, see `layout`.
+        let solved = self.workspace.solve(ctx.available_rect().size());
+        let panel_frame = |margin| {
+            egui::Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .inner_margin(margin)
+        };
         egui::TopBottomPanel::bottom("stage_timeline_dock")
-            .resizable(true)
-            .default_height(344.0_f32.min(dock_max_h))
-            .height_range(300.0..=dock_max_h)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.panel)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::ZERO)
-                    .inner_margin(Margin::symmetric(10, 8)),
-            )
+            .exact_height(solved.timeline.size)
+            .frame(panel_frame(Margin::symmetric(10, 8)))
             .show(ctx, |ui| {
                 let actions = show_timeline_dock(
                     ui,
@@ -1560,8 +1099,15 @@ impl eframe::App for StageApp {
                     !self.show_export_modal
                         && !self.show_mub_modal
                         && !self.updater.open
+                        && !self.show_preferences
                         && !self.viewport.walk_active(),
+                    !solved.timeline.open,
                 );
+                if solved.timeline.open {
+                    let panel = ui.max_rect().expand2(Vec2::new(10.0, 8.0));
+                    self.workspace
+                        .splitter(ui, panel, PanelId::Timeline, solved.timeline);
+                }
                 for act in actions {
                     match act {
                         TimelineAction::TogglePlay => self.toggle_play(),
@@ -1582,8 +1128,8 @@ impl eframe::App for StageApp {
                             );
                         }
                         TimelineAction::Scrub => self.playing = false,
-                        TimelineAction::Undo => self.restore_timeline_edit(false),
-                        TimelineAction::Redo => self.restore_timeline_edit(true),
+                        TimelineAction::Undo => drop(self.restore_edit(false)),
+                        TimelineAction::Redo => drop(self.restore_edit(true)),
                         TimelineAction::AddCamera => self.add_camera(),
                         TimelineAction::AddKeyframe => self.add_keyframe_at_playhead(),
                         TimelineAction::Delete(item) => self.delete_timeline_item(item),
@@ -1596,10 +1142,6 @@ impl eframe::App for StageApp {
                         }
                         TimelineAction::AddCut => self.add_cut_at_playhead(),
                         TimelineAction::AddClip => self.browse_add_clip_dialog(),
-                        TimelineAction::ImportMub => {
-                            self.rescan_mub_sessions();
-                            self.show_mub_modal = true;
-                        }
                         TimelineAction::SelectClip(i) => {
                             self.selected_clip_idx = i;
                             self.left_tab = LeftTab::Clips;
@@ -1612,18 +1154,24 @@ impl eframe::App for StageApp {
                 }
             });
 
-        // 3. Collapsible Left Rail
-        if self.show_left_rail {
+        // 3. Left rail, or its icon strip
+        if !solved.rail.open {
+            let picked = side_strip(
+                ctx,
+                &palette,
+                PanelId::Rail,
+                LeftTab::ALL,
+                panel_frame(Margin::same(8)),
+            );
+            if let Some(tab) = picked {
+                self.left_tab = tab;
+                self.workspace.show(PanelId::Rail);
+            }
+        } else {
             egui::SidePanel::left("stage_left_rail")
-                .exact_width(276.0)
+                .exact_width(solved.rail.size)
                 .resizable(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(palette.panel)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::ZERO)
-                        .inner_margin(Margin::same(8)),
-                )
+                .frame(panel_frame(Margin::same(8)))
                 .show(ctx, |ui| {
                     let actions = show_left_rail(
                         ui,
@@ -1633,20 +1181,18 @@ impl eframe::App for StageApp {
                         &mut self.selected_clip_idx,
                         &mut self.selected_camera_idx,
                     );
+                    let panel = ui.max_rect().expand(8.0);
+                    self.workspace
+                        .splitter(ui, panel, PanelId::Rail, solved.rail);
                     for act in actions {
                         match act {
                             LeftRailAction::AddClip => self.browse_add_clip_dialog(),
-                            LeftRailAction::ImportFromMub => {
-                                self.rescan_mub_sessions();
-                                self.show_mub_modal = true;
-                            }
+                            LeftRailAction::ImportFromMub => self.open_new_project(),
                             LeftRailAction::AddResourcePackZip => {
                                 self.browse_add_resource_pack_dialog();
                             }
                             LeftRailAction::AddCamera => self.add_camera(),
-                            LeftRailAction::ClipsChanged => {
-                                self.update_replay_clips();
-                            }
+                            LeftRailAction::ClipsChanged => self.refresh_scene(),
                             LeftRailAction::AddCameraKeyframe => self.add_keyframe_at_playhead(),
                             LeftRailAction::SelectClip(i) => {
                                 self.selected_clip_idx = i;
@@ -1664,18 +1210,25 @@ impl eframe::App for StageApp {
                 });
         }
 
-        // 4. Collapsible Right Inspector
-        if self.show_right_inspector {
+        // 4. Inspector, or its icon strip
+        self.inspect_selection();
+        if !solved.inspector.open {
+            let picked = side_strip(
+                ctx,
+                &palette,
+                PanelId::Inspector,
+                InspectorTab::ALL_TABS,
+                panel_frame(Margin::same(8)),
+            );
+            if let Some(tab) = picked {
+                self.inspector_tab = tab;
+                self.workspace.show(PanelId::Inspector);
+            }
+        } else {
             egui::SidePanel::right("stage_right_inspector")
-                .exact_width(296.0)
+                .exact_width(solved.inspector.size)
                 .resizable(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(palette.panel)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::ZERO)
-                        .inner_margin(Margin::same(8)),
-                )
+                .frame(panel_frame(Margin::same(8)))
                 .show(ctx, |ui| {
                     let insp_acts = show_inspector(
                         ui,
@@ -1684,22 +1237,26 @@ impl eframe::App for StageApp {
                         &mut self.inspector_tab,
                         self.selected_camera_idx,
                         &mut self.selected_keyframe_idx,
-                        self.session.as_ref().is_some_and(|session| {
-                            let r = session.renderer.lock();
-                            r.supports_ray_tracing() || r.supports_path_tracing()
-                        }),
+                        self.session
+                            .as_ref()
+                            .map_or_else(RendererSupport::default, |session| {
+                                let renderer = session.renderer.lock();
+                                RendererSupport {
+                                    ray_tracing: renderer.supports_ray_tracing(),
+                                    path_tracing: renderer.supports_path_tracing(),
+                                }
+                            }),
                     );
+                    let panel = ui.max_rect().expand(8.0);
+                    self.workspace
+                        .splitter(ui, panel, PanelId::Inspector, solved.inspector);
                     for act in insp_acts {
                         match act {
                             InspectorAction::JumpToPlayer => self.jump_to_next_player(),
                             InspectorAction::FrameWorld => self.frame_loaded_world(),
                             InspectorAction::OpenWorld => self.browse_world_folder(false),
                             InspectorAction::AttachWorld => self.browse_world_folder(true),
-                            InspectorAction::RemoveWorld => {
-                                let mut project = self.project.clone();
-                                project.saved_world = None;
-                                self.switch_project(project, self.project_file_path.clone(), false);
-                            }
+                            InspectorAction::RemoveWorld => self.remove_saved_world(),
                         }
                     }
                 });
@@ -1708,37 +1265,49 @@ impl eframe::App for StageApp {
         // 5. Central 3D wgpu HDR Viewport Canvas
         let elapsed_secs = self.started_at.elapsed().as_secs_f32();
         let mut vp_actions = Vec::new();
+        let mut viewport_rect = egui::Rect::ZERO;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.inner_margin(Margin::same(8)))
             .show(ctx, |ui| {
+                viewport_rect = ui.max_rect();
+                // The loaded scene still belongs to the previous project while one opens.
+                let session = if self.scene_pending() {
+                    None
+                } else {
+                    self.session.as_mut()
+                };
                 vp_actions = show_viewport(
                     ui,
                     &palette,
                     &mut self.project,
                     &mut self.viewport,
-                    self.session.as_mut(),
-                    self.playing,
+                    session,
                     elapsed_secs,
                     !self.show_export_modal
                         && !self.show_mub_modal
                         && !self.updater.open
+                        && !self.show_preferences
+                        && !self.final_preview.covers_viewport()
                         && !self.timeline.is_grabbing(),
                 );
             });
+        self.show_loading_card(ctx, &palette, viewport_rect);
+        self.show_final_preview(ctx, &palette, viewport_rect);
         self.handle_panel_shortcuts(ctx);
         for act in vp_actions {
             match act {
                 ViewportAction::JumpToPlayer => self.jump_to_next_player(),
                 ViewportAction::FrameWorld => self.frame_loaded_world(),
+                ViewportAction::FinalPreview => self.start_final_preview(),
             }
         }
 
         // 6. Export Video Modal
-        let caps = self.session.as_ref().map(|s| &s.capabilities);
-        let live_prog = self
+        let caps = self
             .session
             .as_ref()
-            .and_then(|s| s.active_export.as_ref().map(|j| &j.last_progress));
+            .filter(|session| !session.is_probing_encoders())
+            .map(|session| &session.capabilities);
         if let Some(exp_act) = show_export_modal(
             ctx,
             &palette,
@@ -1746,28 +1315,9 @@ impl eframe::App for StageApp {
             &mut self.show_export_modal,
             &mut self.export_state,
             caps,
-            live_prog,
         ) {
             match exp_act {
-                ExportModalAction::StartRender => {
-                    if let Some(eng) = &mut self.session {
-                        let custom_ff = self.export_state.custom_ffmpeg_path.clone();
-                        match eng.start_real_export(&self.project, custom_ff) {
-                            Ok(()) => {
-                                self.status_notice = Some("Video export started".into());
-                                ctx.request_repaint();
-                            }
-                            Err(e) => {
-                                self.status_notice = Some(format!("Export failed: {e}"));
-                            }
-                        }
-                    }
-                }
-                ExportModalAction::CancelRender => {
-                    if let Some(eng) = &mut self.session {
-                        eng.cancel_export();
-                    }
-                }
+                ExportModalAction::Add => self.queue_export(),
                 ExportModalAction::ReprobeEncoders(custom_path) => {
                     self.reprobe_encoders_async(custom_path);
                 }
@@ -1795,7 +1345,7 @@ impl eframe::App for StageApp {
                         .pick_files()
                     {
                         self.show_mub_modal = false;
-                        self.open_clip_paths(&files);
+                        self.open_clip_paths(&files, None);
                     }
                 }
                 MubImportAction::BrowseSessionDir => {
@@ -1820,33 +1370,20 @@ impl eframe::App for StageApp {
                 .session
                 .as_ref()
                 .is_some_and(SessionEngine::is_probing_encoders);
-        let pt_converging = !exporting
-            && self.project.look.renderer == stage_types::RenderMode::PathTracing
-            && self.session.as_ref().is_some_and(|session| {
-                session
-                    .renderer
-                    .lock()
-                    .pt_progress()
-                    .is_some_and(|(cur, total)| cur < total)
-            });
-        let streaming_or_rt_pending = !exporting
-            && self.session.as_ref().is_some_and(|session| {
-                session.is_streaming()
-                    || self.project.look.renderer == stage_types::RenderMode::RayTracing
-                        && session.renderer.lock().ray_build_pending()
-            });
-        if bg_active || pt_converging || streaming_or_rt_pending {
+        let preview_pending = self
+            .session
+            .as_ref()
+            .is_some_and(SessionEngine::preview_pending);
+        if bg_active || preview_pending {
             ctx.request_repaint();
         }
 
-        if self
-            .timeline
-            .history
-            .observe(&self.project, ctx.input(|i| i.pointer.primary_down()))
-        {
-            ctx.request_repaint();
-        }
+        self.observe_edits(ctx);
         self.updater.show(ctx);
+        self.show_render_queue(ctx, &palette);
+        self.show_preferences_window(ctx, &palette);
+        self.show_recovery(ctx, &palette);
+        self.sync_preferences(ctx);
 
         // 8. Interactive World Minimap (click-to-teleport)
         if self.show_minimap {
@@ -1929,7 +1466,10 @@ impl eframe::App for StageApp {
                 vram_budget_mb: tel.vram_budget_mb,
                 ram_used_mb: tel.ram_used_mb,
                 ram_budget_mb: tel.ram_budget_mb,
-                is_path_tracing: self.project.look.renderer == stage_types::RenderMode::PathTracing,
+                is_path_tracing: self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.live_renderer() == stage_types::RenderMode::PathTracing),
                 pt_progress,
                 pt_ias_ms,
                 pt_trace_ms,
@@ -1945,8 +1485,11 @@ impl eframe::App for StageApp {
         }
 
         // 10. Automated Screenshot Capture Lifecycle
+        let loading = self.is_loading();
         if let Some(benchmark) = &mut self.benchmark {
-            benchmark.tick(ctx, self.session.as_ref(), &self.project);
+            if !loading {
+                benchmark.tick(ctx, self.session.as_ref(), &self.project);
+            }
         } else {
             self.process_screenshot_lifecycle(ctx);
         }
@@ -2036,10 +1579,15 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let scripted = cli.screenshot_path.is_some() || cli.window_size.is_some();
     let options = eframe::NativeOptions {
+        // Scripted windows must not change the size a user gets next time.
+        persist_window: !scripted,
+        persistence_path: std::env::var_os(stage_types::paths::CONFIG_DIR_ENV)
+            .map(|dir| PathBuf::from(dir).join("window.ron")),
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size(Vec2::new(1600.0, 960.0))
-            .with_min_inner_size(Vec2::new(1180.0, 720.0))
+            .with_inner_size(cli.window_size.unwrap_or([1600.0, 960.0]))
+            .with_min_inner_size(Vec2::new(960.0, 600.0))
             .with_title("Stage — Native Flashback Timelapse Studio")
             .with_icon(theme::build_window_icon()),
         wgpu_options,

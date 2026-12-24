@@ -1,5 +1,4 @@
-//! Collapsible terminal left rail with 4 studio tabs:
-//! `01 CLIPS`, `02 CAMERAS`, `03 PACKS`, and `04 LOOKS`.
+//! Left rail with the clips, cameras, resource packs and look presets of a project.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
@@ -7,7 +6,7 @@ use eframe::egui::{
 };
 use stage_types::{LookPresetKind, LookSettings, StageProject, format_bytes, format_replay_hms};
 
-use stage_ui::{self as theme, ButtonTone, Palette};
+use stage_ui::{self as theme, ButtonTone, Icon, Palette, icons::hint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
@@ -18,11 +17,12 @@ pub enum LeftTab {
 }
 
 impl LeftTab {
-    pub const ALL: [(Self, &'static str); 4] = [
-        (Self::Clips, "01 CLIPS"),
-        (Self::Cameras, "02 CAMS"),
-        (Self::Packs, "03 PACKS"),
-        (Self::Looks, "04 LOOKS"),
+    /// Tab, name and icon, in shortcut order from 1.
+    pub const ALL: [(Self, &'static str, Icon); 4] = [
+        (Self::Clips, "Clips", Icon::Film),
+        (Self::Cameras, "Cameras", Icon::Camera),
+        (Self::Packs, "Packs", Icon::Package),
+        (Self::Looks, "Looks", Icon::Sun),
     ];
 }
 
@@ -51,8 +51,11 @@ pub fn show_left_rail(
     // 4-tab terminal strip
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        for (tab, label) in LeftTab::ALL {
-            if theme::term_tab(ui, palette, label, *active_tab == tab).clicked() {
+        for (index, (tab, label, _)) in LeftTab::ALL.into_iter().enumerate() {
+            if theme::term_tab(ui, palette, label, *active_tab == tab)
+                .on_hover_text(hint(label, &(index + 1).to_string()))
+                .clicked()
+            {
                 *active_tab = tab;
             }
         }
@@ -88,10 +91,10 @@ fn ui_clips_tab(
     actions: &mut Vec<LeftRailAction>,
 ) {
     ui.horizontal(|ui| {
-        theme::section_header(ui, "FLASHBACK CLIPS", palette.player);
+        theme::section_header(ui, "Replay clips", palette.player);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
-                RichText::new(format!("{} STITCHED", project.clips.len()))
+                RichText::new(format!("{}", project.clips.len()))
                     .monospace()
                     .size(10.0)
                     .color(palette.ink_muted),
@@ -101,10 +104,19 @@ fn ui_clips_tab(
     ui.add_space(3.0);
 
     ui.horizontal(|ui| {
-        if theme::term_button_compact(ui, palette, "+ ADD CLIP", ButtonTone::Focus).clicked() {
+        if theme::icon_text_button(ui, palette, Icon::Plus, "Add clip", ButtonTone::Focus).clicked()
+        {
             actions.push(LeftRailAction::AddClip);
         }
-        if theme::term_button_compact(ui, palette, "IMPORT MUB", ButtonTone::Bot).clicked() {
+        if theme::icon_text_button(
+            ui,
+            palette,
+            Icon::Folder,
+            "Import session",
+            ButtonTone::Secondary,
+        )
+        .clicked()
+        {
             actions.push(LeftRailAction::ImportFromMub);
         }
     });
@@ -181,13 +193,10 @@ fn ui_clips_tab(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let on_lbl = if clip.enabled { "ON" } else { "OFF" };
-                    let on_tone = if clip.enabled {
-                        ButtonTone::Mr
-                    } else {
-                        ButtonTone::Subtle
-                    };
-                    if theme::term_button_compact(ui, palette, on_lbl, on_tone).clicked()
+                    let mut enabled = clip.enabled;
+                    if theme::term_toggle(ui, palette, &mut enabled, "Use", palette.mr)
+                        .on_hover_text("Include this clip in the timeline")
+                        .clicked()
                         && (!clip.enabled || enabled_count > 1)
                     {
                         clip.enabled = !clip.enabled;
@@ -199,14 +208,30 @@ fn ui_clips_tab(
                         clips_changed = true;
                     }
                     if idx + 1 < total_clips
-                        && theme::term_button_compact(ui, palette, "v", ButtonTone::Subtle)
-                            .clicked()
+                        && theme::icon_button_sized(
+                            ui,
+                            palette,
+                            Icon::ChevronDown,
+                            "Move down",
+                            "",
+                            ButtonTone::Quiet,
+                            21.0,
+                        )
+                        .clicked()
                     {
                         swap_req = Some((idx, idx + 1));
                     }
                     if idx > 0
-                        && theme::term_button_compact(ui, palette, "^", ButtonTone::Subtle)
-                            .clicked()
+                        && theme::icon_button_sized(
+                            ui,
+                            palette,
+                            Icon::ChevronUp,
+                            "Move up",
+                            "",
+                            ButtonTone::Quiet,
+                            21.0,
+                        )
+                        .clicked()
                     {
                         swap_req = Some((idx, idx - 1));
                     }
@@ -235,13 +260,13 @@ fn ui_clips_tab(
     if let Some(clip) = project.clips.get_mut(*selected_clip_idx) {
         ui.add_space(4.0);
         theme::term_divider(ui, palette);
-        theme::section_header(ui, "CLIP TRIM", palette.meta);
+        theme::section_header(ui, "Trim", palette.meta);
         ui.add_space(3.0);
         theme::term_box(ui, palette.bg, palette.border, Margin::same(7), |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("IN TICK ")
+                    RichText::new("Start")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
@@ -250,6 +275,7 @@ fn ui_clips_tab(
                 let response = ui.add(
                     egui::DragValue::new(&mut clip.trim_in_ticks)
                         .range(0..=max_in)
+                        .clamp_existing_to_range(false)
                         .speed(20),
                 );
                 clips_changed |=
@@ -257,7 +283,7 @@ fn ui_clips_tab(
             });
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("OUT TICK")
+                    RichText::new("End")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
@@ -266,6 +292,7 @@ fn ui_clips_tab(
                 let response = ui.add(
                     egui::DragValue::new(&mut clip.trim_out_ticks)
                         .range(min_out..=clip.total_ticks)
+                        .clamp_existing_to_range(false)
                         .speed(20),
                 );
                 clips_changed |=
@@ -273,7 +300,7 @@ fn ui_clips_tab(
             });
             ui.label(
                 RichText::new(format!(
-                    "DATA VER {} · {} CHUNKS",
+                    "Data version {} · {} chunks",
                     clip.data_version, clip.chunk_count
                 ))
                 .monospace()
@@ -294,13 +321,18 @@ fn ui_cameras_tab(
     selected_camera_idx: &mut usize,
     actions: &mut Vec<LeftRailAction>,
 ) {
-    theme::section_header(ui, "CAMERA TRACKS", palette.bot);
+    theme::section_header(ui, "Cameras", palette.bot);
     ui.add_space(3.0);
     ui.horizontal(|ui| {
-        if theme::term_button_compact(ui, palette, "+ ADD CAM", ButtonTone::Focus).clicked() {
+        if theme::icon_text_button(ui, palette, Icon::Plus, "Add camera", ButtonTone::Focus)
+            .clicked()
+        {
             actions.push(LeftRailAction::AddCamera);
         }
-        if theme::term_button_compact(ui, palette, "+ KEYFRAME (K)", ButtonTone::Player).clicked() {
+        if theme::icon_text_button(ui, palette, Icon::Key, "Keyframe", ButtonTone::Secondary)
+            .on_hover_text(hint("Add a keyframe at the playhead", "K"))
+            .clicked()
+        {
             actions.push(LeftRailAction::AddCameraKeyframe);
         }
     });
@@ -321,13 +353,17 @@ fn ui_cameras_tab(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let vis_lbl = if track.visible { "VIS" } else { "HID" };
-                    let vis_tone = if track.visible {
-                        ButtonTone::Mr
+                    let (name, tone) = if track.visible {
+                        ("Hide the camera path", ButtonTone::Quiet)
                     } else {
-                        ButtonTone::Subtle
+                        ("Show the camera path", ButtonTone::Subtle)
                     };
-                    if theme::term_button_compact(ui, palette, vis_lbl, vis_tone).clicked() {
+                    let icon = if track.visible {
+                        Icon::Eye
+                    } else {
+                        Icon::EyeOff
+                    };
+                    if theme::icon_button_sized(ui, palette, icon, name, "", tone, 21.0).clicked() {
                         track.visible = !track.visible;
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -355,7 +391,7 @@ fn ui_cameras_tab(
             ui.horizontal(|ui| {
                 theme::term_badge(ui, track.interpolation.label(), fg, bg_tint);
                 ui.label(
-                    RichText::new(format!("{} KFs", track.keyframes.len()))
+                    RichText::new(format!("{} keys", track.keyframes.len()))
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_dim),
@@ -372,7 +408,7 @@ fn ui_cameras_tab(
 
     ui.add_space(4.0);
     theme::term_divider(ui, palette);
-    theme::section_header(ui, "DIRECTOR CUTS", palette.warn);
+    theme::section_header(ui, "Director cuts", palette.warn);
     ui.add_space(3.0);
     for cut in &project.camera_cuts {
         theme::term_box(
@@ -415,14 +451,15 @@ fn ui_packs_tab(
     project: &mut StageProject,
     actions: &mut Vec<LeftRailAction>,
 ) {
-    theme::section_header(ui, "RESOURCE PACK STACK", palette.mr);
+    theme::section_header(ui, "Resource packs", palette.mr);
     ui.add_space(3.0);
     ui.horizontal(|ui| {
-        if theme::term_button_compact(ui, palette, "+ ADD .ZIP PACK", ButtonTone::Mr).clicked() {
+        if theme::icon_text_button(ui, palette, Icon::Plus, "Add pack", ButtonTone::Focus).clicked()
+        {
             actions.push(LeftRailAction::AddResourcePackZip);
         }
         ui.label(
-            RichText::new("TOP = PRIORITY")
+            RichText::new("First pack wins")
                 .monospace()
                 .size(9.5)
                 .color(palette.ink_muted),
@@ -477,11 +514,11 @@ fn ui_packs_tab(
                     theme::term_badge(ui, "LabPBR", palette.mr, palette.mr_bg);
                 }
                 if pack.is_vanilla {
-                    theme::term_badge(ui, "BASE 1.21.4", palette.meta, palette.meta_bg);
+                    theme::term_badge(ui, "Base", palette.meta, palette.meta_bg);
                 }
                 theme::term_badge_bordered(
                     ui,
-                    &format!("{}x · {:.1}MB", pack.resolution_px, pack.size_mb),
+                    &format!("{} px · {:.1} MB", pack.resolution_px, pack.size_mb),
                     palette.ink_dim,
                     palette.bg,
                     palette.border,
@@ -491,28 +528,43 @@ fn ui_packs_tab(
             ui.horizontal(|ui| {
                 if !pack.is_vanilla {
                     let mut on = pack.enabled;
-                    let lbl = if on { "ACTIVE" } else { "MUTED" };
-                    if theme::term_toggle(ui, palette, &mut on, lbl, palette.mr).clicked() {
+                    if theme::term_toggle(ui, palette, &mut on, "Use", palette.mr).clicked() {
                         pack.enabled = on;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         if idx + 1 < pack_count
-                            && theme::term_button_compact(ui, palette, "v", ButtonTone::Subtle)
-                                .clicked()
+                            && theme::icon_button_sized(
+                                ui,
+                                palette,
+                                Icon::ChevronDown,
+                                "Move down",
+                                "",
+                                ButtonTone::Quiet,
+                                21.0,
+                            )
+                            .clicked()
                         {
                             swap_req = Some((idx, idx + 1));
                         }
                         if idx > 0
-                            && theme::term_button_compact(ui, palette, "^", ButtonTone::Subtle)
-                                .clicked()
+                            && theme::icon_button_sized(
+                                ui,
+                                palette,
+                                Icon::ChevronUp,
+                                "Move up",
+                                "",
+                                ButtonTone::Quiet,
+                                21.0,
+                            )
+                            .clicked()
                         {
                             swap_req = Some((idx, idx - 1));
                         }
                     });
                 } else {
                     ui.label(
-                        RichText::new("LOCKED BASE ASSETS")
+                        RichText::new("Built-in textures")
                             .monospace()
                             .size(9.5)
                             .color(palette.ink_muted),
@@ -577,7 +629,7 @@ fn ui_looks_tab(
     project: &mut StageProject,
     actions: &mut Vec<LeftRailAction>,
 ) {
-    theme::section_header(ui, "VIBRANT HDR LOOK PRESETS", palette.warn);
+    theme::section_header(ui, "Looks", palette.warn);
     ui.add_space(4.0);
 
     for preset in LookPresetKind::PRESETS {
@@ -636,9 +688,9 @@ fn ui_looks_tab(
             );
 
             let right_tag = if selected {
-                "[x] ACTIVE".to_string()
+                "Active".to_string()
             } else {
-                format!("{:.0}N", sample.peak_nits)
+                format!("{:.0} nits", sample.peak_nits)
             };
             let right_col = if selected {
                 palette.focus
@@ -670,6 +722,7 @@ fn ui_looks_tab(
                 lens: project.look.lens,
                 lights: project.look.lights,
                 renderer: project.look.renderer,
+                sky: project.look.sky,
                 ..sample
             };
             actions.push(LeftRailAction::StatusNotice(format!(

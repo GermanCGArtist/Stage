@@ -2,12 +2,14 @@
 resolver = "2"
 members = [
     "crates/stage-types",
+    "crates/stage-edit",
     "crates/stage-replay",
     "crates/stage-assets",
     "crates/stage-world",
     "crates/stage-render",
     "crates/stage-encode",
     "crates/stage-session",
+    "crates/stage-automation",
     "crates/stage-ui",
     "crates/stage-ui-timeline",
     "crates/stage-ui-viewport",
@@ -22,7 +24,7 @@ members = [
 [workspace.package]
 # The release number, used only by the binaries (stage-gui, stage-resolve-worker).
 # Library crates stay at 0.0.0 so a new release does not rebuild them.
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 

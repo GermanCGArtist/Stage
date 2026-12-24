@@ -11,9 +11,9 @@ use stage_render::{
 };
 use stage_replay::{EntitySnapshot, VirtualTimelinePlayer};
 use stage_types::{
-    CameraPose, ClipSourceKind, ExportSettings, LensEffects, LookPresetKind, LookSettings,
-    RenderMode, SceneVisibility, StageProject, TonemapperKind, VisualStyle, evaluate_camera_track,
-    output_time_to_replay_tick,
+    CameraPose, CameraTrack, ClipSourceKind, EvaluatedCamera, ExportSettings, LensEffects,
+    LookPresetKind, LookSettings, RenderMode, SceneVisibility, SkyPreset, StageProject,
+    TonemapperKind, VisualStyle, evaluate_camera_shot, output_time_to_replay_tick,
 };
 use stage_world::{SavedWorld, WorldMeshManager};
 
@@ -50,10 +50,69 @@ pub struct FrameAdjustments {
     pub sun: Option<[f32; 2]>,
     /// Streaks, streak angle, flares, vignette, and chromatic fringing.
     pub lens: Option<[f32; 5]>,
+    pub sky_preset: Option<SkyPreset>,
+    pub sky: Option<SkyOverride>,
+    /// Focus distance in blocks and aperture as an f-number.
+    pub focus: Option<[f32; 2]>,
     /// Multipliers indexed by `SceneLight` discriminant, like `SceneLightMix::strength`.
     pub lights: [f32; 12],
     /// Players, mobs, and other entities. Each is combined with the project setting.
     pub visibility: [bool; 3],
+}
+
+/// Sky effects that replace those of the project.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkyOverride {
+    pub stars: f32,
+    pub milky_way: f32,
+    pub meteors: f32,
+    pub star_rotation: f32,
+    pub moon_brightness: f32,
+    pub moon_size: f32,
+    pub moon_phase: f32,
+    pub moonlight: f32,
+    pub aurora: f32,
+    pub aurora_coverage: f32,
+    pub aurora_speed: f32,
+    pub sun_size: f32,
+    pub eclipse: f32,
+    pub halo: f32,
+    pub rainbow: f32,
+    pub lightning: f32,
+    pub cirrus: f32,
+    pub cloud_height: f32,
+    pub cloud_speed: f32,
+}
+
+impl SkyOverride {
+    pub fn apply(&self, sky: &mut stage_types::SkySettings) {
+        for (value, target) in [
+            (self.stars, &mut sky.stars),
+            (self.milky_way, &mut sky.milky_way),
+            (self.meteors, &mut sky.meteors),
+            (self.star_rotation, &mut sky.star_rotation_deg),
+            (self.moon_brightness, &mut sky.moon),
+            (self.moon_size, &mut sky.moon_size),
+            (self.moon_phase, &mut sky.moon_phase),
+            (self.moonlight, &mut sky.moonlight),
+            (self.aurora, &mut sky.aurora),
+            (self.aurora_coverage, &mut sky.aurora_coverage),
+            (self.aurora_speed, &mut sky.aurora_speed),
+            (self.sun_size, &mut sky.sun_size),
+            (self.eclipse, &mut sky.eclipse),
+            (self.halo, &mut sky.halo),
+            (self.rainbow, &mut sky.rainbow),
+            (self.lightning, &mut sky.lightning),
+            (self.cirrus, &mut sky.cirrus),
+            (self.cloud_height, &mut sky.cloud_height),
+            (self.cloud_speed, &mut sky.cloud_speed),
+        ] {
+            if value.is_finite() {
+                *target = value;
+            }
+        }
+    }
 }
 
 /// Anti-aliasing and motion blur of one frame.
@@ -116,6 +175,9 @@ impl Default for FrameAdjustments {
             water: 1.0,
             sun: None,
             lens: None,
+            sky_preset: None,
+            sky: None,
+            focus: None,
             lights: [1.0; 12],
             visibility: [true; 3],
         }
@@ -123,13 +185,21 @@ impl Default for FrameAdjustments {
 }
 
 impl FrameAdjustments {
-    /// The camera at `time` with these adjustments, and the track it belongs to.
-    fn camera_at(&self, project: &StageProject, time: f64) -> (CameraPose, Option<usize>) {
+    fn active_camera<'a>(
+        &self,
+        project: &'a StageProject,
+        time: f64,
+    ) -> Option<(&'a CameraTrack, EvaluatedCamera)> {
         let chosen = self.camera.and_then(|index| {
             let track = project.camera_tracks.get(index)?;
-            Some((track, evaluate_camera_track(track, time)?))
+            Some((track, evaluate_camera_shot(track, time)?))
         });
-        let active = chosen.or_else(|| project.active_camera_at(time));
+        chosen.or_else(|| project.active_camera_at(time))
+    }
+
+    /// The camera at `time` with these adjustments, and the track it belongs to.
+    fn camera_at(&self, project: &StageProject, time: f64) -> (CameraPose, Option<usize>) {
+        let active = self.active_camera(project, time);
         let track = active.as_ref().and_then(|(track, _)| {
             project
                 .camera_tracks
@@ -213,6 +283,17 @@ impl FrameAdjustments {
             look.water_caustics = graded.water_caustics;
             look.bloom_intensity = graded.bloom_intensity;
             look.tonemapper = graded.tonemapper;
+        }
+        if let Some(preset) = self.sky_preset {
+            look.apply_sky_preset(preset);
+        }
+        if let Some(sky) = &self.sky {
+            sky.apply(&mut look.sky);
+        }
+        if let Some([distance, f_stop]) = self.focus {
+            look.path_tracer.dof_enabled = true;
+            look.path_tracer.dof_focal_distance = distance.max(0.1);
+            look.path_tracer.dof_f_stop = f_stop.max(0.3);
         }
         if let Some(style) = self.style {
             look.style = style;
@@ -391,6 +472,31 @@ impl OffscreenScene {
         })
     }
 
+    /// Collects terrain that an export has seen by the time it reaches `time`.
+    ///
+    /// Terrain of earlier recordings stays visible, so a frame that is rendered on its own needs
+    /// it too. Returns whether it finished before a cancellation.
+    pub fn catch_up(
+        &mut self,
+        project: &StageProject,
+        time: f64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        if !project.world.keep_unloaded_chunks {
+            return Ok(true);
+        }
+        let Some(replay) = &mut self.replay else {
+            return Ok(true);
+        };
+        let Some(feed) = &mut replay.feed else {
+            return Ok(true);
+        };
+        let ticks = earlier_ticks(project, time, feed.total_ticks());
+        feed.visit(&ticks, cancelled, |step| {
+            replay.world.apply_prepared_delta(&step.delta, step.chunks);
+        })
+    }
+
     pub fn prepare_frame(
         &mut self,
         project: &StageProject,
@@ -475,6 +581,12 @@ impl OffscreenScene {
         };
 
         let mut look = project.effective_look_at(time, sky);
+        look.focus_with(
+            adjustments
+                .active_camera(project, time)
+                .map(|(_, camera)| camera)
+                .as_ref(),
+        );
         adjustments.apply_to_look(&mut look);
         let shutter = adjustments.shutter_path(project, time, &sampling);
         Ok(Some(RenderFrameParams {
@@ -482,6 +594,7 @@ impl OffscreenScene {
             orthographic_height: None,
             look,
             time_secs: time as f32,
+            sky_time: time as f32,
             render_distance_chunks: project.world.render_distance_chunks,
             entities,
             gizmos: Vec::new(),
@@ -492,6 +605,43 @@ impl OffscreenScene {
             shutter,
         }))
     }
+}
+
+/// Reading one recording can take a second, so long projects are sampled.
+const EARLIER_CLIPS: usize = 12;
+
+/// A clip has received the terrain around its player by then. Later ticks take longer to reach.
+const SETTLED_TICKS: u64 = 200;
+
+/// One early replay tick of each clip that an export shows before it reaches `time`. With many
+/// clips only some are chosen, spread evenly and including the first and the latest one.
+fn earlier_ticks(project: &StageProject, time: f64, total_ticks: u64) -> Vec<u64> {
+    let fps = f64::from(project.export.fps.max(1));
+    let mut end = 0;
+    let ends: Vec<u64> = (project.clips.iter().filter(|clip| clip.enabled))
+        .map(|clip| {
+            end += clip.effective_ticks();
+            end
+        })
+        .collect();
+    let mut ticks: Vec<(usize, u64)> = Vec::new();
+    for frame in 0..(time * fps - 1e-6).ceil().max(0.0) as u64 {
+        let tick = output_time_to_replay_tick(frame as f64 / fps, &project.timeline, total_ticks)
+            .floor()
+            .max(0.0) as u64;
+        let clip = ends.partition_point(|&end| end <= tick);
+        let start = clip.checked_sub(1).map_or(0, |previous| ends[previous]);
+        match ticks.last_mut() {
+            Some(last) if last.0 != clip => ticks.push((clip, tick)),
+            None => ticks.push((clip, tick)),
+            Some(last) if last.1 < start + SETTLED_TICKS => last.1 = tick,
+            Some(_) => {}
+        }
+    }
+    let count = ticks.len().min(EARLIER_CLIPS);
+    (0..count)
+        .map(|index| ticks[index * (ticks.len() - 1) / (count - 1).max(1)].1)
+        .collect()
 }
 
 #[cfg(test)]
@@ -505,6 +655,57 @@ mod tests {
             shutter_secs: 0.5,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_single_frame_knows_the_clips_before_it() {
+        let mut project = StageProject::demo_citadel();
+        project.clips.truncate(1);
+        let clip = project.clips.remove(0);
+        project.clips = vec![clip; 100];
+        // Constant speed.
+        project.timeline.time_remap.clear();
+        let length = project.clips[0].effective_ticks();
+        let total = length * 100;
+        assert!(earlier_ticks(&project, 0.0, total).is_empty());
+
+        let duration = project.timeline.target_duration_secs;
+        let clips = |time| -> Vec<u64> {
+            let ticks = earlier_ticks(&project, time, total);
+            assert!(ticks.is_sorted());
+            ticks.iter().map(|tick| tick / length).collect()
+        };
+        assert_eq!(clips(duration * 0.035), [0, 1, 2, 3]);
+        let sampled = clips(duration * 0.995);
+        assert_eq!(sampled.len(), EARLIER_CLIPS);
+        assert_eq!((sampled[0], sampled[EARLIER_CLIPS - 1]), (0, 99));
+        assert!(sampled.windows(2).all(|pair| pair[1] - pair[0] == 9));
+    }
+
+    #[test]
+    fn focus_follows_the_camera_that_is_shown() {
+        let mut project = StageProject::demo_citadel();
+        for (index, track) in project.camera_tracks.iter_mut().enumerate() {
+            for key in &mut track.keyframes {
+                key.focus_distance = 10.0 + index as f32;
+            }
+        }
+        let shown = |project: &StageProject, camera| {
+            let adjustments = FrameAdjustments {
+                camera: Some(camera),
+                ..Default::default()
+            };
+            let mut look = project.look.clone();
+            let lens = adjustments.active_camera(project, 0.0).map(|(_, c)| c);
+            look.focus_with(lens.as_ref());
+            look.path_tracer.dof_focal_distance
+        };
+        assert_eq!((shown(&project, 0), shown(&project, 1)), (10.0, 11.0));
+        // Projects from before the setting existed keep their fixed focus.
+        let mut saved = serde_json::to_value(project.look.path_tracer).unwrap();
+        saved.as_object_mut().unwrap().remove("dof_from_camera");
+        project.look.path_tracer = serde_json::from_value(saved).unwrap();
+        assert_eq!(shown(&project, 1), 18.0);
     }
 
     #[test]

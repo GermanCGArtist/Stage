@@ -2,7 +2,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Align2, Margin, RichText, Vec2};
 
-use crate::{CliArgs, StageApp};
+use crate::{CliArgs, StageApp, preferences::PreferenceStore};
 use stage_ui::{self as theme, Palette, ThemePreset};
 
 struct StartupJob {
@@ -35,9 +35,15 @@ pub(crate) struct StartupApp {
 
 impl StartupApp {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>, cli: CliArgs) -> Self {
-        theme::apply_theme(&cc.egui_ctx, cli.theme);
+        let preset = cli
+            .theme
+            .unwrap_or_else(|| PreferenceStore::load().saved().theme());
+        theme::apply_theme(&cc.egui_ctx, preset);
+        if let Some(scale) = cli.ui_scale {
+            cc.egui_ctx.set_zoom_factor(scale);
+        }
         Self {
-            theme: cli.theme,
+            theme: preset,
             state: State::Waiting {
                 job: Some(Box::new(StartupJob {
                     render_state: cc.wgpu_render_state.clone(),

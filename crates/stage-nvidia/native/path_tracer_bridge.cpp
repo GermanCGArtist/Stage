@@ -1403,6 +1403,8 @@ extern "C" int32_t nv_pt_render(
     lp.wind_direction_deg = frame->wind_direction_deg;
     lp.wind_gustiness = frame->wind_gustiness;
     std::memcpy(lp.light_mix, frame->light_mix, sizeof(lp.light_mix));
+    static_assert(sizeof(lp.sky) == sizeof(frame->sky), "both hold every sky row");
+    std::memcpy(lp.sky, frame->sky, sizeof(lp.sky));
     lp.render_width = ctx->render_w;
     lp.render_height = ctx->render_h;
     lp.spp = std::max(1u, cfg->spp);

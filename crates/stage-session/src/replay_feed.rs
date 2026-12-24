@@ -72,6 +72,37 @@ impl ReplayFeed {
         Ok(steps)
     }
 
+    /// Applies one step per tick, for ticks that are far apart. Returns whether it reached the
+    /// last one.
+    pub fn visit(
+        &mut self,
+        ticks: &[u64],
+        cancelled: impl Fn() -> bool,
+        mut apply: impl FnMut(ReplayStep),
+    ) -> Result<bool> {
+        /// Recordings held in memory at once.
+        const TOGETHER: usize = 4;
+        let set_prediction = |feed: &mut Self, enabled| {
+            if let Some(player) = &mut feed.player {
+                player.predict_playback(enabled);
+            }
+        };
+        set_prediction(self, false);
+        for group in ticks.chunks(TOGETHER) {
+            if cancelled() {
+                return Ok(false);
+            }
+            if let Some(player) = &self.player {
+                player.load_together(group);
+            }
+            for &tick in group {
+                self.read(tick)?.into_iter().for_each(&mut apply);
+            }
+        }
+        set_prediction(self, true);
+        Ok(true)
+    }
+
     /// Starts decoding the next frame once two equal time steps show steady playback.
     pub fn look_ahead(&mut self, time: f64, current_tick: u64, tick_at: impl Fn(f64) -> u64) {
         let step = self.last_time.replace(time).map(|last| time - last);

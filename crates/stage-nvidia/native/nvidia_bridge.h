@@ -212,6 +212,7 @@ typedef struct StageNvPtFrameParams {
     float wind_gustiness;
     uint32_t pad0;
     float light_mix[12];
+    float sky[80];
 } StageNvPtFrameParams;
 
 typedef struct StageNvPtConfig {

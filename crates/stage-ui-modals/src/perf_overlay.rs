@@ -81,7 +81,7 @@ pub fn show_perf_monitor(
 
     let mut keep_open = *open;
     egui::Window::new(
-        RichText::new("PERF MONITOR")
+        RichText::new("Performance")
             .monospace()
             .size(11.0)
             .strong()
@@ -97,7 +97,7 @@ pub fn show_perf_monitor(
         egui::Frame::window(ctx.style().as_ref())
             .fill(with_alpha(palette.panel, 238))
             .stroke(Stroke::new(1.0_f32, palette.border_hi))
-            .corner_radius(CornerRadius::ZERO)
+            .corner_radius(ctx.style().visuals.window_corner_radius)
             .inner_margin(egui::Margin::same(8)),
     )
     .show(ctx, |ui| {
@@ -218,7 +218,7 @@ pub fn show_perf_monitor(
                 stat_row(
                     ui,
                     palette,
-                    "GPU Upload",
+                    "GPU upload",
                     &format!("{:.2} ms", snap.upload_ms),
                     palette.meta,
                 );
@@ -226,21 +226,21 @@ pub fn show_perf_monitor(
                     stat_row(
                         ui,
                         palette,
-                        "PT Trace",
+                        "Path trace",
                         &format!("{:.2} ms", snap.pt_trace_ms),
                         palette.focus,
                     );
                     stat_row(
                         ui,
                         palette,
-                        "PT Denoise",
+                        "Denoise",
                         &format!("{:.2} ms", snap.pt_denoise_ms),
                         palette.focus,
                     );
                     stat_row(
                         ui,
                         palette,
-                        "PT IAS",
+                        "Acceleration",
                         &format!("{:.2} ms", snap.pt_ias_ms),
                         palette.ink_dim,
                     );
@@ -258,21 +258,21 @@ pub fn show_perf_monitor(
                 stat_row(
                     ui,
                     palette,
-                    "Chunks Full",
+                    "Full chunks",
                     &format!("{}", snap.chunks_full),
                     palette.mr,
                 );
                 stat_row(
                     ui,
                     palette,
-                    "Chunks LOD",
+                    "Distant chunks",
                     &format!("{}", snap.chunks_lod),
                     palette.player,
                 );
                 stat_row(
                     ui,
                     palette,
-                    "Pending Mesh",
+                    "Waiting to mesh",
                     &format!("{}", snap.pending_mesh),
                     if snap.pending_mesh > 0 {
                         palette.warn
@@ -283,7 +283,7 @@ pub fn show_perf_monitor(
                 stat_row(
                     ui,
                     palette,
-                    "Pending Upload",
+                    "Waiting to upload",
                     &format!("{}", snap.pending_upload),
                     if snap.pending_upload > 0 {
                         palette.warn
@@ -318,7 +318,7 @@ pub fn show_perf_monitor(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!(
-                    "RAM  {:.2}/{:.1}G",
+                    "RAM {:.2}/{:.1}G",
                     snap.ram_used_mb as f32 / 1024.0,
                     snap.ram_budget_mb as f32 / 1024.0
                 ))

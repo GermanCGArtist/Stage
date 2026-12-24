@@ -117,7 +117,7 @@ pub fn show_minimap_window(
     let mut keep_open = *open;
 
     egui::Window::new(
-        RichText::new("WORLD MINIMAP")
+        RichText::new("World map")
             .monospace()
             .size(11.5)
             .strong()
@@ -133,28 +133,28 @@ pub fn show_minimap_window(
         egui::Frame::window(ctx.style().as_ref())
             .fill(palette.panel)
             .stroke(Stroke::new(1.0_f32, palette.border_hi))
-            .corner_radius(CornerRadius::ZERO)
+            .corner_radius(ctx.style().visuals.window_corner_radius)
             .inner_margin(egui::Margin::same(8)),
     )
     .show(ctx, |ui| {
         // Toolbar
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if theme::term_button_compact(ui, palette, "CAM", ButtonTone::Player)
+            if theme::term_button_compact(ui, palette, "Camera", ButtonTone::Player)
                 .on_hover_text("Center map on camera")
                 .clicked()
             {
                 state.center_x = snap.cam_pos[0];
                 state.center_z = snap.cam_pos[2];
             }
-            if theme::term_button_compact(ui, palette, "SPAWN", ButtonTone::Meta)
+            if theme::term_button_compact(ui, palette, "Spawn", ButtonTone::Meta)
                 .on_hover_text("Center map on world spawn")
                 .clicked()
             {
                 state.center_x = snap.spawn_xz.0;
                 state.center_z = snap.spawn_xz.1;
             }
-            if theme::term_button_compact(ui, palette, "FIT", ButtonTone::Secondary)
+            if theme::term_button_compact(ui, palette, "Fit all", ButtonTone::Secondary)
                 .on_hover_text("Fit all saved regions into view")
                 .clicked()
                 && !snap.saved_regions.is_empty()

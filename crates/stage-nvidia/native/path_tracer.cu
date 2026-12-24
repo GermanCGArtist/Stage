@@ -523,94 +523,22 @@ __device__ __forceinline__ float3 decode_vertex_normal(uint32_t packed) {
 // ---------------------------------------------------------------------------
 // Physical Rayleigh/Mie Sky + Procedural/Vanilla Clouds + Sun Disk
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ float sample_cloud_density(float2 cloud_uv, bool vanilla) {
-    float cov = clampf(pt_params.cloud_coverage + clampf(pt_params.weather_rain, 0.0f, 1.0f) * 0.30f, 0.0f, 1.0f);
-    if (cov <= 0.01f || pt_params.cloud_density <= 0.001f) return 0.0f;
-    if (vanilla) {
-        // Blocky Minecraft-style flat cloud plane
-        float bx = floorf(cloud_uv.x * 2.2f);
-        float bz = floorf(cloud_uv.y * 2.2f);
-        float n = hash21_f(bx, bz) * 0.7f + value_noise2(bx * 0.25f, bz * 0.25f) * 0.3f;
-        float thresh = 1.0f - cov * 0.75f;
-        return (n > thresh) ? clampf(pt_params.cloud_density * 0.9f, 0.0f, 1.0f) : 0.0f;
-    }
-    float low = fbm_cloud(cloud_uv.x * 0.65f, cloud_uv.y * 0.65f);
-    float high = fbm_cloud(cloud_uv.x * 1.45f + 23.1f, cloud_uv.y * 1.45f - 11.7f) * 0.35f;
-    float base = low * 0.75f + high;
-    float thresh = 1.0f - cov * 0.88f;
-    float shape = smoothstepf(thresh - 0.14f, thresh + 0.18f, base);
-    return clampf(shape * pt_params.cloud_density, 0.0f, 1.0f);
+#include "sky_types.h"
+namespace sky {
+#include "sky_generated.h"
 }
 
-__device__ __forceinline__ float eval_cloud_transmittance(float3 pos, float3 sun_dir) {
-    if (sun_dir.y <= 0.02f || pt_params.cloud_coverage <= 0.01f || pt_params.cloud_density <= 0.001f) {
-        return 1.0f;
-    }
-    float cloud_alt = pt_params.vanilla ? 192.0f : 260.0f;
-    float t_hit = (cloud_alt - pos.y) / fmaxf(sun_dir.y, 0.08f);
-    if (t_hit <= 0.0f) return 1.0f;
-    float wind_rad = pt_params.wind_direction_deg * (PT_PI / 180.0f);
-    float drift = pt_params.time_secs * (0.012f + pt_params.wind_strength * 0.018f);
-    float2 uv = make_float2(
-        (pos.x + sun_dir.x * t_hit) * 0.0022f + cosf(wind_rad) * drift,
-        (pos.z + sun_dir.z * t_hit) * 0.0022f + sinf(wind_rad) * drift);
-    float d = sample_cloud_density(uv, pt_params.vanilla != 0u);
-    return expf(-d * (pt_params.vanilla ? 0.85f : 1.15f));
+__device__ __forceinline__ float eval_cloud_transmittance(float3 pos, float3 light_dir) {
+    return sky::cloud_shadow(sky::v3(pos), sky::v3(light_dir));
 }
 
-__device__ __forceinline__ float3 eval_sky(float3 dir, bool include_sun_disk) {
-    float3 d = normalize3(dir);
-    float3 sun = normalize3(f3(pt_params.sun_dir[0], pt_params.sun_dir[1], pt_params.sun_dir[2]));
-    float3 zenith = f3(pt_params.sky_zenith[0], pt_params.sky_zenith[1], pt_params.sky_zenith[2]);
-    float3 horizon = f3(pt_params.sky_horizon[0], pt_params.sky_horizon[1], pt_params.sky_horizon[2]);
-    float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
-
-    float elev = clampf(d.y, 0.0f, 1.0f);
-    float3 sky = lerp3(horizon, zenith, powf(elev, 0.52f)) * fmaxf(pt_params.light_mix[1], 0.0f);
-
-    // Slightly darken ground hemisphere bounce so below-horizon rays stay physically grounded
-    if (d.y < 0.0f) {
-        sky = horizon * (0.28f + 0.12f * (1.0f + clampf(d.y, -1.0f, 0.0f))) * fmaxf(pt_params.light_mix[1], 0.0f);
-    }
-
-    // Subtle Mie glow around the sun
-    float cos_sun = clampf(dot3(d, sun), 0.0f, 1.0f);
-    float rain = clampf(pt_params.weather_rain, 0.0f, 1.0f);
-    float day_vis = smoothstepf(-0.12f, 0.12f, sun.y);
-    float mie = powf(cos_sun, 16.0f) * 0.45f * day_vis * (1.0f - 0.7f * rain);
-    sky = sky + sun_col * (mie * pt_params.sun_intensity * 0.25f * fmaxf(pt_params.light_mix[0], 0.0f));
-
-    if (include_sun_disk && sun.y > -0.08f) {
-        float disk = smoothstepf(0.99935f, 0.99975f, cos_sun);
-        sky = sky + sun_col * (disk * pt_params.sun_intensity * 9.0f * (1.0f - 0.85f * rain) * fmaxf(pt_params.light_mix[0], 0.0f));
-    }
-
-    // Multi-layer procedural / blocky Vanilla clouds
-    if (d.y > 0.03f && pt_params.cloud_coverage > 0.01f && pt_params.cloud_density > 0.001f) {
-        float wind_rad = pt_params.wind_direction_deg * (PT_PI / 180.0f);
-        float drift = pt_params.time_secs * (0.012f + pt_params.wind_strength * 0.018f);
-        float dist = 1.0f / fmaxf(d.y, 0.06f);
-        float2 uv = make_float2(
-            d.x * dist * 0.42f + cosf(wind_rad) * drift,
-            d.z * dist * 0.42f + sinf(wind_rad) * drift);
-        float c_dens = sample_cloud_density(uv, pt_params.vanilla != 0u);
-        if (c_dens > 0.001f) {
-            float horizon_fade = smoothstepf(0.03f, 0.22f, d.y);
-            float alpha = clampf(c_dens * horizon_fade * 0.88f, 0.0f, 0.94f);
-            float sun_lit = 0.35f + 0.65f * day_vis;
-            float silver = powf(cos_sun, 8.0f) * 0.45f * day_vis * (1.0f - rain);
-            float3 cloud_col = lerp3(
-                horizon * (0.65f - 0.25f * rain),
-                lerp3(f3(0.92f, 0.94f, 0.98f), sun_col, 0.28f),
-                sun_lit) + sun_col * silver;
-            if (pt_params.vanilla != 0u) {
-                cloud_col = lerp3(f3(0.28f, 0.30f, 0.36f), f3(0.98f, 0.98f, 0.98f), sun_lit * (1.0f - 0.45f * rain));
-            }
-            sky = lerp3(sky, cloud_col, alpha);
-        }
-    }
-
-    return sky;
+// Rays that carry diffuse light skip small details. The sun and the moon are sampled directly.
+__device__ __forceinline__ float3 eval_sky(float3 dir, bool detail) {
+    const sky::v3 d(normalize3(dir));
+    const float jitter = hash21_f(dir.x * 917.0f + dir.y * 331.0f, dir.z * 773.0f + float(pt_params.frame_index & 1023u));
+    const sky::v3 c = sky::full_sky(d, 0.0008f, detail ? 1.0f : 0.0f, detail, jitter);
+    const float gain = fmaxf(pt_params.light_mix[1], 0.0f);
+    return f3(c.x, c.y, c.z) * gain;
 }
 
 // ---------------------------------------------------------------------------
@@ -722,6 +650,8 @@ extern "C" __global__ void __raygen__pathtrace() {
     float3 first_normal = f3(0.0f, 1.0f, 0.0f);
     float2 first_flow = make_float2(0.0f, 0.0f);
     bool got_primary_hit = false;
+    float3 sky_sum = f3(0.0f, 0.0f, 0.0f);
+    uint32_t sky_samples = 0u;
 
     for (uint32_t s = 0; s < spp; ++s) {
         float jx = (spp > 1) ? randf(rng) : 0.5f;
@@ -833,8 +763,11 @@ extern "C" __global__ void __raygen__pathtrace() {
                     sky = clamp3(sky, 0.0f, 6.0f);
                 }
                 sample_rad = sample_rad + throughput * sky;
+                if (step == 0u) {
+                    sky_sum = sky_sum + sky;
+                    ++sky_samples;
+                }
                 if (step == 0u && s == 0u) {
-                    first_albedo = clamp3(sky, 0.0f, 1.0f);
                     first_normal = -ray_dir;
                     if (!pt_params.reset_history) {
                         float3 far_pt = cam_origin + ray_dir * 500.0f;
@@ -1177,8 +1110,9 @@ extern "C" __global__ void __raygen__pathtrace() {
 
     float3 final_rad = accum_radiance / float(spp);
     if (!got_primary_hit && spp > 0) {
-        // Keep sky albedo sane
-        first_albedo = clamp3(first_albedo, 0.0f, 1.0f);
+        // The guide has to show stars clearly in a dark sky, or the denoiser takes them for noise.
+        const float3 mean = sky_sum / float(max(1u, sky_samples));
+        first_albedo = f3(1.0f - expf(-4.0f * mean.x), 1.0f - expf(-4.0f * mean.y), 1.0f - expf(-4.0f * mean.z));
     }
     pt_params.beauty_out[pixel_idx] = make_float4(final_rad.x, final_rad.y, final_rad.z, 1.0f);
     pt_params.albedo_out[pixel_idx] = make_float4(first_albedo.x, first_albedo.y, first_albedo.z, 1.0f);

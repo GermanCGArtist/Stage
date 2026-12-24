@@ -2,10 +2,17 @@
 //! and bundled FFmpeg helper shared by `stage-gui` and `stage-resolve-worker`.
 
 mod live_faces;
+mod live_preview;
 mod live_world;
+mod loader;
 pub mod offscreen_scene;
+pub mod render_queue;
 mod replay_feed;
 pub mod session;
+pub mod still;
+pub mod video_export;
 pub mod video_tools;
 
+pub use loader::{LoadEvent, LoadPhase, LoadedScene, SceneAssets, SceneLoad};
 pub use session::{SessionEngine, enabled_extra_pack_paths};
+pub use still::{CachedAssets, StillEvent, StillImage, StillJob, StillPhase, render_still};

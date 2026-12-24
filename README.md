@@ -16,13 +16,25 @@ Install the corresponding Minecraft client version through your launcher to give
 
 Stage for DaVinci Resolve puts Flashback replays, Minecraft worlds, and Stage projects on the Resolve Edit timeline as a generator, with Stage's looks, lighting, and camera controls in the Inspector. Download `Install-Stage-for-Resolve.exe` from the newest **Stage for DaVinci Resolve** release and run it. See [the Resolve guide](integrations/resolve/README.md).
 
+## Let agents and scripts edit
+
+Claude Code, other MCP clients, and Python scripts can edit the open project, look at frames, and queue exports. See [the automation guide](integrations/python/README.md).
+
+## Workspace
+
+The panels make room for the viewport. When the window gets small they fold into icon strips, and they return with their last size when there is space again. Drag their edges to resize them. Fold them with the toolbar buttons or **Ctrl+1**, **Ctrl+2**, and **Ctrl+3**. Right-click a button and choose **Keep open** to stop a panel from folding on its own.
+
+Open **Preferences** with **Ctrl+,** to choose a theme. Graphite is the default. Synth Terminal, Gruvbox Pixel, Tokyo Night, and Drafting Paper are available too.
+
+A project opens as soon as its cameras and timeline are read. You can edit while clips, textures, and terrain load. If the scene cannot be loaded, choose **Try again** or **Return to the previous project**.
+
 ## Edit a timelapse
 
 1. Click **New** and browse for a Flashback replay ZIP or a folder of clips. Use **Ctrl+S** (Command+S on macOS) to save the resulting `.stage.json` project. Keep the replay files available at their original paths.
 2. Scrub or drag the timeline ruler. Use **Space** to play or pause and the transport buttons to step by one frame. Zoom around the playhead with **+** and **−**, then use **Pan** to move through the timeline.
-3. Position the viewport and click **+ Camera**. Stage captures the current pose as the camera's first keyframe. Scrub to a different time, position the viewport again, and press **K** or **Capture Key**.
+3. Position the viewport and click **New camera**. Stage captures the current pose as the camera's first keyframe. Scrub to a different time, position the viewport again, and press **K** or **Keyframe**.
 4. Click a camera lane to preview that camera. Drag its diamonds to change keyframe times. Select a keyframe to edit its transform, lens, or easing in the inspector.
-5. To switch cameras in the exported video, select the camera, move the playhead, and use **Set Cut** or **C**. Drag the boundary between two shots to retime it. Click **Director** to preview the sequence that will export. Use **Undo** and **Redo** to revert timeline edits.
+5. To switch cameras in the exported video, select the camera, move the playhead, and use **Cut here** or **C**. Drag the boundary between two shots to retime it. Click **Director** to preview the sequence that will export. Use **Undo** and **Redo** to revert timeline edits.
 
 Hover the timeline to use **I** to capture a key, **G** to move the selected key, cut boundary, remap point, or sky cue, and **Shift+D** to duplicate and move a camera key. Click or press **Enter** to place it, or press **Esc** to cancel. **X** or **Delete** removes the selected timeline item. **Home** fits the timeline, **Numpad 0** centers the playhead, and the left and right arrows step frames.
 
@@ -64,22 +76,36 @@ This opens a real window at radius 256 with a 16-chunk full-detail ring. Omittin
 
 The viewport keeps terrain geometry on the active rendering backend. Switching between path tracing and raster or hybrid ray tracing rebuilds meshes from resident columns in the background. The version badge and `stage --version --verbose` include a Git revision when built from a checkout.
 
-## Export quality
+## Preview
 
-**Export Video** has two quality settings besides the codec and bitrate:
+The viewport and the export have separate settings. The **Preview renderer** menu in the viewport and **Look** in the inspector offer three ways to work:
 
-- **Anti-aliasing** renders each frame several times and averages the results, which smooths edges and stops distant terrain from flickering. The default is 8 samples. The viewport always uses a faster filter.
+- **Automatic** draws in raster while the camera moves or the timeline plays, and path traces when it stops. This is the default. Without OptiX it stays in raster.
+- **Always path trace** keeps the path tracer on.
+- **Manual** keeps the renderer you choose.
+
+**Final preview** (**P**) renders the current frame like the export does, at full size. It leaves the preview settings alone. In projects with many clips it collects terrain from up to 12 earlier clips, so distant parts can differ slightly from the video. Press **Esc** to return to the viewport.
+
+Projects from earlier versions start with the same settings for both.
+
+## Export videos
+
+Choose the settings in **Export** and click **Add to render queue**. The queue keeps a copy of the project, so you can go on editing or add more exports. They render one after the other. Open the queue with **Ctrl+R** to follow, cancel, restart, or remove them.
+
+The queue is kept when Stage closes. Waiting exports come back paused. An export that was rendering is marked as interrupted and can be restarted from its first frame. Stage writes to a temporary file next to the destination and never replaces an existing video.
+
+**Export** has two quality settings besides the codec and bitrate:
+
+- **Anti-aliasing** renders each frame several times and averages the results, which smooths edges and stops distant terrain from flickering. The default is 8 samples. The viewport uses a faster filter in raster.
 - **Motion blur** is a shutter angle for camera movement. 180° looks like film and 0° is off. Blocks and players are not blurred by their own movement.
-
-During video export, the editing viewport holds its last frame. The export preview and progress continue to update while the video renders.
 
 ## Lighting and visibility
 
-In **Look/HDR**, select **Vibrant Visuals** or **Vanilla**. Choose **Manual clock** to set the time and rain directly, **Replay clock** to follow the recording, or **Sky cues** to animate the sky. To add or update a cue, set the time and rain and click **Set Sky Cue** at the playhead.
+In **Look**, select **Vibrant Visuals** or **Vanilla**. Choose **Manual clock** to set the time and rain directly, **Replay clock** to follow the recording, or **Sky cues** to animate the sky. To add or update a cue, set the time and rain and click **Set Sky Cue** at the playhead.
 
-Open **Block lights** in **Look/HDR** to adjust torch, lantern, sea lantern, and other block light levels independently. **Full-detail distance** in **World** sets the radius in chunks before Stage switches to lower-detail meshes.
+Open **Block lights** in **Look** to adjust torch, lantern, sea lantern, and other block light levels independently. **Full-detail distance** in **World** sets the radius in chunks before Stage switches to lower-detail meshes.
 
-Select **Look/HDR → Renderer → Ray tracing** on a GPU backend with hardware ray queries. Stage rasterizes the replay materials and traces nearby opaque terrain for additional sunlight shadows and contact shading. The preview and SDR/HDR exports use the same renderer choice and block light levels. **Raster** is the default and is used automatically on unsupported devices.
+**Ray tracing** needs a GPU backend with hardware ray queries. Stage rasterizes the replay materials and traces nearby opaque terrain for additional sunlight shadows and contact shading. Choose it for the viewport under **Preview** and for videos under **Export → Lighting**. Both use the same block light levels. **Raster** is used automatically on unsupported devices.
 
 **Shadow detail** in **World** sets the sharpness of sun shadows. Higher values need more GPU memory.
 
@@ -91,11 +117,11 @@ Stage checks GitHub Releases on startup. Open **Updates** to check again or inst
 
 ## Architecture
 
-Stage is organized as 16 Rust crates in one workspace.
+Stage is organized as 18 Rust crates in one workspace.
 
-- **Core libraries** include `stage-types`, `stage-replay`, `stage-assets`, `stage-world`, `stage-render`, `stage-nvidia`, `stage-encode`, and `stage-session`.
+- **Core libraries** include `stage-types`, `stage-edit` (shared editing commands and undo), `stage-replay`, `stage-assets`, `stage-world`, `stage-render`, `stage-nvidia`, `stage-encode`, `stage-session`, and `stage-automation`.
 - **UI libraries (`version = "0.0.0"`):** `stage-ui` (theme & shared widgets), `stage-ui-timeline`, `stage-ui-viewport`, `stage-ui-inspector`, `stage-ui-left-rail`, `stage-ui-modals`.
-- **Binaries (`version.workspace = true`):** `stage-gui` (`stage`) and `stage-resolve-worker`.
+- **Binaries (`version.workspace = true`):** `stage-gui` (`stage`) and `stage-resolve-worker`. `stage-automation` also builds `stage-mcp`.
 
 ## Build from source
 

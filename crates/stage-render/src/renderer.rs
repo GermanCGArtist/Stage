@@ -16,7 +16,7 @@ use anyhow::{Context as _, Result};
 use glam::{Mat4, Quat, Vec3};
 use hashbrown::HashMap;
 use parking_lot::Mutex;
-use stage_types::{CameraPose, LookSettings, RenderMode, TonemapperKind};
+use stage_types::{CameraPose, RenderMode, TonemapperKind};
 use wgpu::util::DeviceExt;
 
 use crate::arena::ChunkGpuArena;
@@ -34,10 +34,10 @@ use crate::shaders::{
     FrameUniforms, PostBlurUniforms, ShadowPassUniforms, entity_shadow_wgsl, entity_wgsl,
     gizmo_wgsl, post_wgsl, ray_mask_wgsl, shadow_wgsl, sky_wgsl, terrain_wgsl,
 };
+use crate::sky::sky_frame;
 use crate::types::{
-    AtlasUpload, ChunkMeshUpload, Frustum, GizmoVertex, MeshKind, PlayerSkinUpload,
-    RenderFrameParams, RendererStats, TerrainVertex, compute_sun_direction,
-    reversed_camera_projection,
+    AtlasUpload, ChunkMeshUpload, Frustum, GizmoVertex, LiveBackends, MeshKind, PlayerSkinUpload,
+    RenderFrameParams, RendererStats, TerrainVertex, reversed_camera_projection,
 };
 
 const DEFAULT_SHADOW_MAP_SIZE: u32 = 2048;
@@ -46,6 +46,8 @@ const SHADOW_CASCADE_COUNT: usize = SHADOW_EXTENTS.len();
 const ATLAS_MIP_LEVELS: u32 = 5;
 /// Most samples per pixel that offscreen rendering accepts.
 pub const MAX_FRAME_SAMPLES: u32 = 64;
+/// Depth of field may need more than that.
+const MAX_LENS_SAMPLES: u32 = 160;
 const BLOOM_LEVELS: usize = 8;
 /// The coarsest bloom level is about this many pixels high at every output size.
 const BLOOM_COARSEST_HEIGHT: u32 = 16;
@@ -228,12 +230,70 @@ fn halton(mut index: u32, base: u32) -> f32 {
     result
 }
 
+/// Evenly spread points in a round lens opening.
+fn lens_point(index: u32, radius: f32) -> [f32; 2] {
+    let distance = radius * halton(index + 1, 5).sqrt();
+    let (sin, cos) = (std::f32::consts::TAU * halton(index + 1, 7)).sin_cos();
+    [distance * cos, distance * sin]
+}
+
+/// Samples for a blur without separate ghosts of the far distance. `spread` is how far the lens
+/// moves it, as the tangent of the angle.
+fn lens_samples(spread: f32, fov_deg: f32, height: u32) -> u32 {
+    let radius = spread * height as f32 * 0.5 / (fov_deg.to_radians() * 0.5).tan();
+    // About three pixels between two samples.
+    let wanted = std::f32::consts::PI * radius * radius / 9.0;
+    (wanted as u32).clamp(8, MAX_LENS_SAMPLES)
+}
+
+/// Moves the camera to a point of the lens opening while the focus plane stays where it is.
+fn lens_shift([right, up]: [f32; 2], focus: f32) -> Mat4 {
+    let mut shift = Mat4::from_translation(Vec3::new(-right, -up, 0.0));
+    shift.z_axis.x = -right / focus;
+    shift.z_axis.y = -up / focus;
+    shift
+}
+
+#[cfg(test)]
+mod lens_tests {
+    use super::*;
+
+    #[test]
+    fn a_stronger_blur_gets_more_samples() {
+        assert_eq!(lens_samples(0.0001, 68.0, 1080), 8);
+        let medium = lens_samples(0.35 / 2.8 / 18.0, 68.0, 1080);
+        assert!((9..MAX_LENS_SAMPLES).contains(&medium), "{medium}");
+        assert!(lens_samples(0.35 / 2.8 / 18.0, 68.0, 2160) > medium);
+        assert_eq!(lens_samples(0.1, 68.0, 1080), MAX_LENS_SAMPLES);
+    }
+
+    #[test]
+    fn only_the_focus_plane_stays_sharp() {
+        let mut blur = [0.0f32; 3];
+        for index in 0..64 {
+            let point = lens_point(index, 0.2);
+            assert!(point[0].hypot(point[1]) <= 0.2001);
+            let shift = lens_shift(point, 10.0);
+            for (blur, depth) in blur.iter_mut().zip([10.0, 2.0, 200.0]) {
+                let start = Vec3::new(1.0, -2.0, -depth);
+                let seen = shift.transform_point3(start);
+                let moved = (seen - start).truncate().length() / depth;
+                *blur = blur.max(moved);
+            }
+        }
+        assert!(blur[0] < 1e-5, "{blur:?}");
+        assert!(blur[1] > 0.05 && blur[2] > 0.01, "{blur:?}");
+    }
+}
+
 /// One camera sample of a frame.
 struct SceneSample {
     camera: CameraPose,
     time_secs: f32,
     /// Offset in pixels, from -0.5 to 0.5.
     jitter: [f32; 2],
+    /// Position in the lens opening, in blocks to the right and up.
+    lens: [f32; 2],
     texture_footprint: f32,
     /// The first sample also draws the shadows and builds per-frame geometry.
     first: bool,
@@ -664,6 +724,8 @@ pub struct StageRenderer {
     pt_accum_size: (u32, u32),
     pt_scene_rev: u64,
     pt_displayed: Option<u64>,
+    /// The last viewport frame was path traced.
+    pt_on_screen: bool,
     pt_submitted: u64,
     pt_generation: u64,
     pt_in_flight: bool,
@@ -1662,6 +1724,7 @@ impl StageRenderer {
             pt_accum_size: (0, 0),
             pt_scene_rev: 0,
             pt_displayed: None,
+            pt_on_screen: false,
             pt_submitted: 0,
             pt_generation: 0,
             pt_in_flight: false,
@@ -2074,20 +2137,22 @@ impl StageRenderer {
         self.upload_traced_chunk(upload);
     }
 
-    /// The live viewport keeps geometry only in its active renderer. Offline
-    /// callers can still use upload_chunk when they need both representations.
+    /// Uploads to the renderers that the live viewport uses.
     pub fn upload_live_chunk(
         &mut self,
         device: &wgpu::Device,
         upload: ChunkMeshUpload,
         cam_pos: Vec3,
-        path_tracing: bool,
+        backends: LiveBackends,
     ) {
-        if path_tracing && self.pt_worker.is_some() {
+        let traced = backends.path_tracer && self.pt_worker.is_some();
+        if backends.raster || !traced {
+            self.arena.upload_ref(device, &upload, cam_pos);
+        }
+        if traced {
             self.upload_traced_chunk(upload);
         } else {
             self.update_anchors(&upload);
-            self.arena.upload_ref(device, &upload, cam_pos);
         }
     }
 
@@ -2145,11 +2210,24 @@ impl StageRenderer {
     }
 
     pub fn clear_chunks(&mut self) {
-        self.arena.clear();
         self.particle_anchors.clear();
-        if let Some(renderer) = &mut self.ray_renderer {
-            renderer.scene = None;
-            renderer.cached_trace_bg = None;
+        self.clear_backends(LiveBackends {
+            raster: true,
+            path_tracer: true,
+        });
+    }
+
+    /// Frees the terrain of one or both renderers.
+    pub fn clear_backends(&mut self, backends: LiveBackends) {
+        if backends.raster {
+            self.arena.clear();
+            if let Some(renderer) = &mut self.ray_renderer {
+                renderer.scene = None;
+                renderer.cached_trace_bg = None;
+            }
+        }
+        if !backends.path_tracer {
+            return;
         }
         if let Some(worker) = &self.pt_worker {
             worker.clear_chunks();
@@ -2343,9 +2421,7 @@ impl StageRenderer {
         }
         config.frame_index = self.pt_frame_index;
 
-        let sun_dir = compute_sun_direction(&frame.look);
-        let (sky_zenith, sky_horizon, sun_color, sun_intensity) =
-            Self::compute_sky_palette(&frame.look, sun_dir);
+        let sky = sky_frame(&frame.look, frame.sky_time);
         let pt_cfg = &frame.look.path_tracer;
         let weather_kind = match frame.look.weather.kind {
             stage_types::WeatherKind::Clear => 0u32,
@@ -2361,13 +2437,14 @@ impl StageRenderer {
             camera_pos: frame.camera.position.to_array(),
             prev_camera_pos: prev_cam_pos.to_array(),
             time_secs: frame.time_secs,
-            sun_dir: sun_dir.to_array(),
-            sun_intensity,
-            sun_color,
+            sun_dir: sky.light_dir.to_array(),
+            sun_intensity: sky.light_intensity,
+            sun_color: sky.light_color,
+            sky: sky.rows,
             weather_rain: frame.look.weather_rain,
-            sky_zenith,
+            sky_zenith: sky.zenith,
             fog_density: frame.look.fog_density,
-            sky_horizon,
+            sky_horizon: sky.horizon,
             exposure_ev: frame.look.exposure_ev,
             water_reflection: frame.look.water_reflection,
             water_caustics: frame.look.water_caustics,
@@ -2694,57 +2771,6 @@ impl StageRenderer {
         });
     }
 
-    fn compute_sky_palette(
-        look: &LookSettings,
-        sun_dir: Vec3,
-    ) -> ([f32; 3], [f32; 3], [f32; 3], f32) {
-        let elev = sun_dir.y.clamp(-1.0, 1.0);
-        let rain = look.weather_rain.clamp(0.0, 1.0);
-        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
-            let t = t.clamp(0.0, 1.0);
-            [
-                a[0] + (b[0] - a[0]) * t,
-                a[1] + (b[1] - a[1]) * t,
-                a[2] + (b[2] - a[2]) * t,
-            ]
-        };
-
-        let (zen, hor, sun_col, sun_int) = if elev < -0.08 {
-            (
-                [0.005, 0.011, 0.036],
-                [0.016, 0.026, 0.066],
-                [0.55, 0.72, 1.0],
-                0.32,
-            )
-        } else if elev < 0.24 {
-            let t = ((elev + 0.08) / 0.32).clamp(0.0, 1.0);
-            (
-                lerp3([0.012, 0.024, 0.078], [0.055, 0.23, 0.68], t),
-                lerp3([0.52, 0.15, 0.05], [0.92, 0.46, 0.18], t),
-                lerp3([1.0, 0.36, 0.12], [1.0, 0.78, 0.44], t),
-                1.5 + t * 1.4,
-            )
-        } else {
-            let t = ((elev - 0.24) / 0.65).clamp(0.0, 1.0);
-            (
-                lerp3([0.055, 0.23, 0.68], [0.038, 0.20, 0.74], t),
-                lerp3([0.72, 0.64, 0.58], [0.42, 0.70, 0.94], t),
-                lerp3([1.0, 0.86, 0.66], [1.0, 0.96, 0.88], t),
-                2.85 + t * 0.65,
-            )
-        };
-
-        let ov_zen = [0.13, 0.15, 0.20];
-        let ov_hor = [0.28, 0.32, 0.37];
-        let r = rain * 0.78;
-        (
-            lerp3(zen, ov_zen, r),
-            lerp3(hor, ov_hor, r),
-            lerp3(sun_col, [0.78, 0.82, 0.88], r * 0.7),
-            sun_int * (1.0 - r * 0.5),
-        )
-    }
-
     /// Encodes one frame for the viewport: shadows, the HDR scene, bloom, and SDR tone mapping.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_viewport(
@@ -2761,6 +2787,7 @@ impl StageRenderer {
             camera: frame.camera,
             time_secs: frame.time_secs,
             jitter: [0.0; 2],
+            lens: [0.0; 2],
             texture_footprint: 1.0,
             first: true,
         };
@@ -2812,7 +2839,7 @@ impl StageRenderer {
             // 2. Hash EVERY camera, look, PT, weather, wave, wind, particle, and entity parameter
             //    so any Inspector slider change immediately cancels stale accumulation.
             let pt_cfg = frame.look.path_tracer;
-            let sun_dir = compute_sun_direction(&frame.look);
+            let sky = sky_frame(&frame.look, frame.sky_time);
             let max_samples = pt_cfg.max_samples.clamp(4, 512);
             let spp_per_pass = pt_cfg.spp_per_pass.clamp(1, 16);
             let max_bounces = pt_cfg.max_bounces.clamp(1, 8);
@@ -2844,9 +2871,6 @@ impl StageRenderer {
                 frame.look.cloud_density,
                 frame.look.water_reflection,
                 frame.look.water_caustics,
-                sun_dir.x,
-                sun_dir.y,
-                sun_dir.z,
                 pt_cfg.dof_f_stop,
                 pt_cfg.dof_focal_distance,
                 pt_cfg.adaptive_threshold,
@@ -2873,6 +2897,9 @@ impl StageRenderer {
                 frame.look.particles.splashes,
             ] {
                 mix(&mut key, v.to_bits() as u64);
+            }
+            for value in sky.rows.iter().flatten().chain(&sky.zenith) {
+                mix(&mut key, value.to_bits() as u64);
             }
             for &s in &frame.look.lights.strength {
                 mix(&mut key, s.to_bits() as u64);
@@ -2902,7 +2929,12 @@ impl StageRenderer {
                 mix(&mut key, ent.pitch_rad.to_bits() as u64);
             }
 
-            let view_changed = key != self.pt_accum_key || self.pt_accum_size != (w, h);
+            // After raster frames the picture on screen is not a path-traced one.
+            let resumed = !std::mem::replace(&mut self.pt_on_screen, true);
+            if resumed {
+                self.pt_displayed = None;
+            }
+            let view_changed = resumed || key != self.pt_accum_key || self.pt_accum_size != (w, h);
             let moved = view_changed || self.pt_submitted != self.pt_scene_rev;
             if view_changed {
                 self.pt_accum_key = key;
@@ -2964,6 +2996,7 @@ impl StageRenderer {
             self.encode_sdr_tonemap(encoder);
             return;
         }
+        self.pt_on_screen = false;
         let raster_t0 = std::time::Instant::now();
         self.encode_scene(
             device,
@@ -2993,9 +3026,15 @@ impl StageRenderer {
         fxaa_convert_to_linear: bool,
     ) {
         let aspect = w as f32 / h.max(1) as f32;
-        let sun_dir = compute_sun_direction(&frame.look);
+        let sky = sky_frame(&frame.look, frame.sky_time);
         let vanilla = frame.look.style == stage_types::VisualStyle::Vanilla;
-        let (zen, hor, sun_col, sun_int) = Self::compute_sky_palette(&frame.look, sun_dir);
+        let (zen, hor, sun_col, sun_int) = (
+            sky.zenith,
+            sky.horizon,
+            sky.light_color,
+            sky.light_intensity,
+        );
+        let sun_dir = sky.light_dir;
         let lens = frame.look.lens;
         let (streak_y, streak_x) = lens.streak_angle_deg.to_radians().sin_cos();
         let tm_id = match frame.look.tonemapper {
@@ -3055,7 +3094,11 @@ impl StageRenderer {
         height: u32,
         frame: &RenderFrameParams,
     ) {
-        let count = frame.samples.clamp(1, MAX_FRAME_SAMPLES);
+        let lens = frame.look.path_tracer.lens_radius();
+        let count = (frame.samples.clamp(1, MAX_FRAME_SAMPLES)).max(lens.map_or(1, |radius| {
+            let focus = frame.look.path_tracer.dof_focal_distance;
+            lens_samples(radius / focus, frame.camera.fov_deg, height)
+        }));
         for index in 0..count {
             let (camera, time_secs) = frame
                 .shutter
@@ -3069,6 +3112,10 @@ impl StageRenderer {
                     [0.0; 2]
                 } else {
                     [halton(index + 1, 2) - 0.5, halton(index + 1, 3) - 0.5]
+                },
+                lens: match lens {
+                    Some(radius) if count > 1 => lens_point(index, radius),
+                    _ => [0.0; 2],
                 },
                 texture_footprint: (1.0 / (count as f32).sqrt()).max(0.3),
                 first: index == 0,
@@ -3244,25 +3291,20 @@ impl StageRenderer {
             sample.jitter[1] * 2.0 / h as f32,
             0.0,
         )) * proj;
-        let view_proj = proj * view;
+        let focus = frame.look.path_tracer.dof_focal_distance.max(0.1);
+        let view_proj = proj * lens_shift(sample.lens, focus) * view;
         let inv_view_proj = view_proj.inverse();
         let frustum = Frustum::from_view_proj(view_proj);
 
-        let sun_dir = compute_sun_direction(&frame.look);
+        let sky = sky_frame(&frame.look, frame.sky_time);
         let vanilla = frame.look.style == stage_types::VisualStyle::Vanilla;
-        let (mut zen, mut hor, sun_col, sun_int) = Self::compute_sky_palette(&frame.look, sun_dir);
-        if vanilla {
-            let daylight = ((sun_dir.y + 0.13) / 0.24).clamp(0.0, 1.0);
-            let rain = frame.look.weather_rain.clamp(0.0, 1.0);
-            zen = Vec3::new(0.004, 0.008, 0.02)
-                .lerp(Vec3::new(0.22, 0.46, 0.95), daylight)
-                .lerp(Vec3::splat(0.20 * daylight), rain * 0.65)
-                .to_array();
-            hor = Vec3::new(0.009, 0.014, 0.032)
-                .lerp(Vec3::new(0.56, 0.72, 0.95), daylight)
-                .lerp(Vec3::splat(0.32 * daylight), rain * 0.65)
-                .to_array();
-        }
+        let (zen, hor, sun_col, sun_int) = (
+            sky.zenith,
+            sky.horizon,
+            sky.light_color,
+            sky.light_intensity,
+        );
+        let sun_dir = sky.light_dir;
         let lens = frame.look.lens;
         let (streak_y, streak_x) = lens.streak_angle_deg.to_radians().sin_cos();
 
@@ -3373,8 +3415,9 @@ impl StageRenderer {
                     }
                     _ => frame.look.weather_rain * 0.65,
                 },
-                0.0,
+                sample.jitter[0] + 0.5,
             ],
+            sky: sky.rows,
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -4034,7 +4077,7 @@ impl StageRenderer {
 pub struct StageViewportCallback {
     pub renderer: Arc<Mutex<StageRenderer>>,
     pub rect: egui::Rect,
-    frame: Option<RenderFrameParams>,
+    frame: RenderFrameParams,
 }
 
 impl egui_wgpu::CallbackTrait for StageViewportCallback {
@@ -4046,9 +4089,6 @@ impl egui_wgpu::CallbackTrait for StageViewportCallback {
         egui_encoder: &mut wgpu::CommandEncoder,
         _callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        let Some(frame) = &self.frame else {
-            return Vec::new();
-        };
         let ppp = screen_descriptor.pixels_per_point.max(0.5);
         let max_w = screen_descriptor.size_in_pixels[0].max(16);
         let max_h = screen_descriptor.size_in_pixels[1].max(16);
@@ -4059,7 +4099,15 @@ impl egui_wgpu::CallbackTrait for StageViewportCallback {
         // When writing into a hardware sRGB surface, FXAA converts its sRGB output to linear
         // so the swapchain hardware encodes exact sRGB without double-gamma!
         let fxaa_to_linear = renderer.sdr_surface_format.is_srgb();
-        renderer.prepare_viewport(device, queue, egui_encoder, w, h, frame, fxaa_to_linear);
+        renderer.prepare_viewport(
+            device,
+            queue,
+            egui_encoder,
+            w,
+            h,
+            &self.frame,
+            fxaa_to_linear,
+        );
         Vec::new()
     }
 
@@ -4079,21 +4127,6 @@ pub fn paint_callback(
     rect: egui::Rect,
     renderer: Arc<Mutex<StageRenderer>>,
     frame: RenderFrameParams,
-) -> egui::PaintCallback {
-    viewport_callback(rect, renderer, Some(frame))
-}
-
-pub fn paint_frozen_callback(
-    rect: egui::Rect,
-    renderer: Arc<Mutex<StageRenderer>>,
-) -> egui::PaintCallback {
-    viewport_callback(rect, renderer, None)
-}
-
-fn viewport_callback(
-    rect: egui::Rect,
-    renderer: Arc<Mutex<StageRenderer>>,
-    frame: Option<RenderFrameParams>,
 ) -> egui::PaintCallback {
     egui_wgpu::Callback::new_paint_callback(
         rect,

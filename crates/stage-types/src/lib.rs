@@ -1,9 +1,14 @@
 //! Core data model, deterministic time-remap math, and camera spline evaluation for Stage.
 
 mod camera_edit;
+pub mod paths;
+mod preview;
+mod sky;
 
 use glam::{Mat4, Vec3};
+pub use preview::{PreviewMode, PreviewSettings, TraceQuality};
 use serde::{Deserialize, Serialize};
+pub use sky::{SkyPreset, SkySettings};
 
 /// WGSL tone mapping functions shared by the viewport and the video encoder.
 pub const TONEMAP_WGSL: &str = include_str!("tonemap.wgsl");
@@ -185,7 +190,7 @@ pub struct MubSessionSummary {
     pub clips: Vec<MubClipSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StageProject {
     pub name: String,
     pub mc_version: String,
@@ -196,9 +201,13 @@ pub struct StageProject {
     pub camera_tracks: Vec<CameraTrack>,
     pub camera_cuts: Vec<CameraCut>,
     pub look_keyframes: Vec<LookKeyframe>,
+    /// Picture settings. The renderer and its quality in here are those of the export.
     pub look: LookSettings,
     #[serde(default)]
+    pub preview: PreviewSettings,
+    #[serde(default)]
     pub visibility: SceneVisibility,
+    /// Terrain distances and detail of the export.
     pub world: WorldRenderSettings,
     pub resource_packs: Vec<ResourcePackEntry>,
     pub export: ExportSettings,
@@ -210,21 +219,26 @@ impl StageProject {
     /// world budgets, resource packs, export settings) as pretty-printed `.stage.json`.
     pub fn save_to_file(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, json)
+        paths::write_atomic(path, json.as_bytes())
     }
 
     /// Loads a `.stage.json` project file from disk.
     pub fn load_from_file(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        #[derive(Deserialize)]
+        struct Parts {
+            preview: Option<serde::de::IgnoredAny>,
+        }
         let data = std::fs::read_to_string(path)?;
-        serde_json::from_str(&data)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        let invalid = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+        let mut project: Self = serde_json::from_str(&data).map_err(invalid)?;
+        let parts: Parts = serde_json::from_str(&data).map_err(invalid)?;
+        if parts.preview.is_none() {
+            // Saved before the preview had its own settings.
+            project.preview = PreviewSettings::like_export(&project.look, &project.world);
+        }
+        Ok(project)
     }
 
     /// Returns true if all clips in this project are synthetic demo placeholders.
@@ -248,6 +262,8 @@ impl StageProject {
         proj.name = name;
         proj.mc_version = mc_version;
         proj.clips = clips;
+        // The demo's other packs are samples that exist on nobody's disk.
+        proj.resource_packs.retain(|pack| pack.is_vanilla);
 
         let total_secs = proj.total_replay_secs();
         let target = if total_secs <= 30.0 {
@@ -318,6 +334,7 @@ impl StageProject {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
+            motion: CameraMotion::default(),
             keyframes: vec![k1, k2, k3],
         }];
         proj.camera_cuts = vec![CameraCut {
@@ -335,6 +352,7 @@ impl StageProject {
                 preset: LookPresetKind::CinematicVibrant,
                 time_of_day: 10.2,
                 weather_rain: 0.0,
+                look: None,
             },
             LookKeyframe {
                 id: "lk_02".into(),
@@ -343,6 +361,7 @@ impl StageProject {
                 preset: LookPresetKind::GoldenHourHdr,
                 time_of_day: 17.4,
                 weather_rain: 0.0,
+                look: None,
             },
         ];
         proj
@@ -380,7 +399,7 @@ impl StageProject {
 
     /// Rescale target video duration while preserving relative keyframe, cut, and playhead timing.
     pub fn set_target_duration(&mut self, new_duration_secs: f64) {
-        let clamped = new_duration_secs.clamp(5.0, 3600.0);
+        let clamped = new_duration_secs.clamp(0.1, 86_400.0);
         let old = self.timeline.target_duration_secs.max(1e-6);
         let scale = clamped / old;
         self.timeline.target_duration_secs = clamped;
@@ -410,7 +429,7 @@ impl StageProject {
                     .find(|t| &t.id == id && !t.keyframes.is_empty())
             })
             .or_else(|| self.camera_tracks.iter().find(|t| !t.keyframes.is_empty()))?;
-        Some((track, evaluate_camera_track(track, time_secs)?))
+        Some((track, evaluate_camera_shot(track, time_secs)?))
     }
 
     /// Evaluates interpolated time-of-day and weather from look keyframes if not manually overridden.
@@ -454,6 +473,30 @@ impl StageProject {
         )
     }
 
+    /// The look between the two nearest cues that hold one.
+    pub fn cue_look_at(&self, time_secs: f64) -> Option<CueLook> {
+        let mut before: Option<(f64, CueLook)> = None;
+        let mut after: Option<(f64, CueLook)> = None;
+        for cue in &self.look_keyframes {
+            let Some(look) = cue.look else { continue };
+            let time = cue.time_secs;
+            if time <= time_secs {
+                if before.is_none_or(|(best, _)| time >= best) {
+                    before = Some((time, look));
+                }
+            } else if after.is_none_or(|(best, _)| time < best) {
+                after = Some((time, look));
+            }
+        }
+        match (before, after) {
+            (Some((start, a)), Some((end, b))) => {
+                let t = ((time_secs - start) / (end - start).max(1e-6)) as f32;
+                Some(a.blend(&b, t * t * (3.0 - 2.0 * t)))
+            }
+            (one, other) => one.or(other).map(|(_, look)| look),
+        }
+    }
+
     pub fn effective_look_at(&self, time: f64, replay_sky: Option<(f32, f32)>) -> LookSettings {
         let mut look = self.look.clone();
         let timeline_sky = || {
@@ -465,6 +508,11 @@ impl StageProject {
             ClockSource::Replay => replay_sky.unwrap_or_else(timeline_sky),
             ClockSource::Timeline => timeline_sky(),
         };
+        if look.clock_source() != ClockSource::Manual
+            && let Some(cue) = self.cue_look_at(time)
+        {
+            cue.apply(&mut look);
+        }
         look.time_of_day = clock.rem_euclid(24.0);
         look.weather_rain = rain;
         look
@@ -510,6 +558,7 @@ impl StageProject {
                 preset: self.look.preset,
                 time_of_day,
                 weather_rain: rain,
+                look: None,
             },
         );
         index
@@ -519,6 +568,7 @@ impl StageProject {
     pub fn demo_citadel() -> Self {
         let clips = vec![
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "clip_01".into(),
                 name: "clip_01_foundation".into(),
                 path: "replays/citadel/clip_01_foundation.zip".into(),
@@ -535,6 +585,7 @@ impl StageProject {
                 source_kind: ClipSourceKind::Demo,
             },
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "clip_02".into(),
                 name: "clip_02_walls".into(),
                 path: "replays/citadel/clip_02_walls.zip".into(),
@@ -551,6 +602,7 @@ impl StageProject {
                 source_kind: ClipSourceKind::Demo,
             },
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "clip_03".into(),
                 name: "clip_03_spires".into(),
                 path: "replays/citadel/clip_03_spires.zip".into(),
@@ -567,6 +619,7 @@ impl StageProject {
                 source_kind: ClipSourceKind::Demo,
             },
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "clip_04".into(),
                 name: "clip_04_finishing".into(),
                 path: "replays/citadel/clip_04_finishing.zip".into(),
@@ -625,6 +678,7 @@ impl StageProject {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
+            motion: CameraMotion::default(),
             keyframes: vec![
                 CameraKeyframe {
                     id: "kf_101".into(),
@@ -688,6 +742,7 @@ impl StageProject {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CubicBezier,
+            motion: CameraMotion::default(),
             keyframes: vec![
                 CameraKeyframe {
                     id: "kf_201".into(),
@@ -725,6 +780,7 @@ impl StageProject {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
+            motion: CameraMotion::default(),
             keyframes: vec![
                 CameraKeyframe {
                     id: "kf_301".into(),
@@ -808,6 +864,7 @@ impl StageProject {
                 preset: LookPresetKind::GoldenHourHdr,
                 time_of_day: 6.4,
                 weather_rain: 0.0,
+                look: None,
             },
             LookKeyframe {
                 id: "lk_02".into(),
@@ -816,6 +873,7 @@ impl StageProject {
                 preset: LookPresetKind::CinematicVibrant,
                 time_of_day: 11.2,
                 weather_rain: 0.0,
+                look: None,
             },
             LookKeyframe {
                 id: "lk_03".into(),
@@ -824,6 +882,7 @@ impl StageProject {
                 preset: LookPresetKind::GoldenHourHdr,
                 time_of_day: 17.8,
                 weather_rain: 0.0,
+                look: None,
             },
             LookKeyframe {
                 id: "lk_04".into(),
@@ -832,23 +891,13 @@ impl StageProject {
                 preset: LookPresetKind::NeonNight,
                 time_of_day: 20.6,
                 weather_rain: 0.15,
+                look: None,
             },
         ];
 
         let look = LookSettings::from_preset(LookPresetKind::CinematicVibrant);
 
-        let world = WorldRenderSettings {
-            render_distance_chunks: 128,
-            near_detail_chunks: 32,
-            keep_unloaded_chunks: true,
-            distant_horizons_lods: true,
-            lod_quality: 3,
-            vram_budget_mb: 12_288,
-            ram_budget_mb: 16_384,
-            worker_threads: 12,
-            shadow_resolution: 4096,
-            msaa_samples: 4,
-        };
+        let world = WorldRenderSettings::default();
 
         let resource_packs = vec![
             ResourcePackEntry {
@@ -934,6 +983,7 @@ impl StageProject {
             camera_tracks: vec![cam_orbit, cam_hero, cam_detail],
             camera_cuts,
             look_keyframes,
+            preview: PreviewSettings::like_export(&look, &world),
             look,
             visibility: SceneVisibility::default(),
             world,
@@ -961,6 +1011,18 @@ pub struct FlashbackClipRef {
     pub enabled: bool,
     #[serde(default)]
     pub source_kind: ClipSourceKind,
+    /// Moments that were marked while recording.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<ClipMarker>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipMarker {
+    /// Counted from the start of the untrimmed recording.
+    pub tick: u64,
+    #[serde(default)]
+    pub label: String,
+    pub color: [u8; 3],
 }
 
 impl FlashbackClipRef {
@@ -974,7 +1036,7 @@ impl FlashbackClipRef {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineConfig {
     pub target_duration_secs: f64,
     pub playhead_secs: f64,
@@ -1000,7 +1062,63 @@ pub struct CameraTrack {
     pub visible: bool,
     pub locked: bool,
     pub interpolation: CameraInterpolation,
+    #[serde(default)]
+    pub motion: CameraMotion,
     pub keyframes: Vec<CameraKeyframe>,
+}
+
+/// Movement on top of the keyframes of a camera.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CameraMotion {
+    /// Handheld shake, from 0 (off) to 1 (strong) and beyond.
+    pub shake: f32,
+    /// How quickly the shake moves. 1 is a calm hand.
+    pub shake_speed: f32,
+    /// Point in the world that the camera keeps in the middle.
+    pub look_at: Option<Vec3>,
+}
+
+impl Default for CameraMotion {
+    fn default() -> Self {
+        Self {
+            shake: 0.0,
+            shake_speed: 1.0,
+            look_at: None,
+        }
+    }
+}
+
+impl CameraMotion {
+    pub fn is_still(&self) -> bool {
+        self.shake <= 0.0 && self.look_at.is_none()
+    }
+
+    fn apply(&self, camera: &mut EvaluatedCamera, time_secs: f64) {
+        if let Some(way) = self.look_at.map(|point| point - camera.position)
+            && way.length_squared() > 1e-6
+        {
+            let way = way.normalize();
+            // Straight up or down has no direction, so the keyframes keep theirs.
+            if way.x.hypot(way.z) > 1e-4 {
+                camera.yaw_deg = way.x.atan2(-way.z).to_degrees();
+            }
+            camera.pitch_deg = way.y.asin().to_degrees();
+        }
+        if self.shake > 0.0 {
+            let time = time_secs * f64::from(self.shake_speed.max(0.0));
+            // Slow sway with a little tremor. The rates have no common period.
+            let wave = |seed: f64| {
+                let slow = (time * 2.1 + seed * 7.3).sin() + (time * 3.7 + seed * 3.1).sin() * 0.6;
+                let fast = (time * 9.3 + seed * 5.9).sin() * 0.22;
+                (slow + fast) as f32 * self.shake
+            };
+            camera.yaw_deg += wave(1.0) * 0.7;
+            camera.pitch_deg += wave(2.0) * 0.6;
+            camera.roll_deg += wave(3.0) * 0.4;
+            camera.position += Vec3::new(wave(4.0), wave(5.0), wave(6.0)) * 0.03;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1066,9 +1184,9 @@ impl CameraInterpolation {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Linear => "LINEAR",
-            Self::CatmullRom => "CATMULL-ROM",
-            Self::CubicBezier => "CUBIC BEZIER",
+            Self::Linear => "Linear",
+            Self::CatmullRom => "Smooth",
+            Self::CubicBezier => "Bezier",
         }
     }
 }
@@ -1093,11 +1211,11 @@ impl EasingKind {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Linear => "LINEAR",
-            Self::EaseIn => "EASE IN",
-            Self::EaseOut => "EASE OUT",
-            Self::EaseInOut => "EASE IN/OUT",
-            Self::Hold => "HOLD",
+            Self::Linear => "Linear",
+            Self::EaseIn => "Ease in",
+            Self::EaseOut => "Ease out",
+            Self::EaseInOut => "Ease both",
+            Self::Hold => "Hold",
         }
     }
 
@@ -1143,12 +1261,12 @@ impl LookPresetKind {
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::CinematicVibrant => "CINEMATIC VIBRANT",
-            Self::GoldenHourHdr => "GOLDEN HOUR HDR",
-            Self::NoonArchitect => "NOON ARCHITECT",
-            Self::MoodyOvercast => "MOODY OVERCAST",
-            Self::NeonNight => "NEON NIGHT",
-            Self::Custom => "CUSTOM GRADE",
+            Self::CinematicVibrant => "Cinematic vibrant",
+            Self::GoldenHourHdr => "Golden hour HDR",
+            Self::NoonArchitect => "Noon architect",
+            Self::MoodyOvercast => "Moody overcast",
+            Self::NeonNight => "Neon night",
+            Self::Custom => "Custom",
         }
     }
 
@@ -1172,6 +1290,67 @@ pub struct LookKeyframe {
     pub preset: LookPresetKind,
     pub time_of_day: f32,
     pub weather_rain: f32,
+    /// Color, clouds and sky at this cue. Cues without it only change the time and the rain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<CueLook>,
+}
+
+/// The part of a look that sky cues can animate.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CueLook {
+    pub exposure_ev: f32,
+    pub vibrance: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub cloud_coverage: f32,
+    pub cloud_density: f32,
+    pub fog_density: f32,
+    pub bloom_intensity: f32,
+    #[serde(default)]
+    pub sky: SkySettings,
+}
+
+impl CueLook {
+    pub fn of(look: &LookSettings) -> Self {
+        Self {
+            exposure_ev: look.exposure_ev,
+            vibrance: look.vibrance,
+            saturation: look.saturation,
+            contrast: look.contrast,
+            cloud_coverage: look.cloud_coverage,
+            cloud_density: look.cloud_density,
+            fog_density: look.fog_density,
+            bloom_intensity: look.bloom_intensity,
+            sky: look.sky,
+        }
+    }
+
+    pub fn apply(&self, look: &mut LookSettings) {
+        look.exposure_ev = self.exposure_ev;
+        look.vibrance = self.vibrance;
+        look.saturation = self.saturation;
+        look.contrast = self.contrast;
+        look.cloud_coverage = self.cloud_coverage;
+        look.cloud_density = self.cloud_density;
+        look.fog_density = self.fog_density;
+        look.bloom_intensity = self.bloom_intensity;
+        look.sky = self.sky;
+    }
+
+    fn blend(&self, next: &Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            exposure_ev: mix(self.exposure_ev, next.exposure_ev),
+            vibrance: mix(self.vibrance, next.vibrance),
+            saturation: mix(self.saturation, next.saturation),
+            contrast: mix(self.contrast, next.contrast),
+            cloud_coverage: mix(self.cloud_coverage, next.cloud_coverage),
+            cloud_density: mix(self.cloud_density, next.cloud_density),
+            fog_density: mix(self.fog_density, next.fog_density),
+            bloom_intensity: mix(self.bloom_intensity, next.bloom_intensity),
+            sky: self.sky.blend(&next.sky, t),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1188,7 +1367,7 @@ pub enum ClockSource {
     Manual,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LensEffects {
     pub streaks: f32,
@@ -1198,7 +1377,7 @@ pub struct LensEffects {
     pub chromatic_aberration: f32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SceneVisibility {
     pub players: bool,
@@ -1251,7 +1430,7 @@ impl SceneLight {
     ];
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SceneLightMix {
     pub strength: [f32; 12],
@@ -1265,7 +1444,7 @@ impl Default for SceneLightMix {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LookSettings {
     #[serde(default)]
     pub renderer: RenderMode,
@@ -1308,6 +1487,8 @@ pub struct LookSettings {
     pub wind: WindSettings,
     #[serde(default)]
     pub particles: ParticleSettings,
+    #[serde(default)]
+    pub sky: SkySettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1324,10 +1505,10 @@ impl WeatherKind {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Clear => "CLEAR",
-            Self::Rain => "RAIN",
-            Self::Storm => "STORM",
-            Self::Snow => "SNOW",
+            Self::Clear => "Clear",
+            Self::Rain => "Rain",
+            Self::Storm => "Storm",
+            Self::Snow => "Snow",
         }
     }
 }
@@ -1428,6 +1609,16 @@ pub enum RenderMode {
     PathTracing,
 }
 
+impl RenderMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Raster => "Raster",
+            Self::RayTracing => "Ray tracing",
+            Self::PathTracing => "Path tracing",
+        }
+    }
+}
+
 /// Cycles-style controls for the OptiX/CUDA path tracer viewport & export.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1452,6 +1643,10 @@ pub struct PathTracerSettings {
     pub dof_focal_distance: f32,
     /// Aperture diaphragm blade count (0/circle or polygon blades).
     pub dof_aperture_blades: u32,
+    /// Take aperture and focus from the camera's keyframes. Projects from before this setting
+    /// keep the fixed values above.
+    #[serde(default)]
+    pub dof_from_camera: bool,
     /// Stop tracing converged pixels adaptively.
     pub adaptive_sampling: bool,
     /// Relative noise threshold for adaptive sampling convergence.
@@ -1481,6 +1676,7 @@ impl Default for PathTracerSettings {
             dof_f_stop: 2.8,
             dof_focal_distance: 18.0,
             dof_aperture_blades: 6,
+            dof_from_camera: true,
             adaptive_sampling: true,
             adaptive_threshold: 0.015,
             bloom_intensity: 0.25,
@@ -1492,7 +1688,23 @@ impl Default for PathTracerSettings {
     }
 }
 
+impl PathTracerSettings {
+    /// Radius of the lens opening in blocks, or `None` when everything is in focus.
+    pub fn lens_radius(&self) -> Option<f32> {
+        (self.dof_enabled && self.dof_f_stop > 0.1 && self.dof_focal_distance > 0.1)
+            .then(|| (0.35 / self.dof_f_stop.max(0.25)).min(0.65))
+    }
+}
+
 impl LookSettings {
+    /// Focuses like `camera` does, unless the project uses one fixed focus.
+    pub fn focus_with(&mut self, camera: Option<&EvaluatedCamera>) {
+        if let Some(camera) = camera.filter(|_| self.path_tracer.dof_from_camera) {
+            self.path_tracer.dof_focal_distance = camera.focus_distance;
+            self.path_tracer.dof_f_stop = camera.aperture_fstop;
+        }
+    }
+
     pub fn clock_source(&self) -> ClockSource {
         self.clock.unwrap_or(if self.override_time_of_day {
             ClockSource::Manual
@@ -1534,6 +1746,7 @@ impl LookSettings {
                 waves: WaveSettings::default(),
                 wind: WindSettings::default(),
                 particles: ParticleSettings::default(),
+                sky: SkySettings::default(),
             },
             LookPresetKind::GoldenHourHdr => Self {
                 style: VisualStyle::Vibrant,
@@ -1566,6 +1779,7 @@ impl LookSettings {
                 waves: WaveSettings::default(),
                 wind: WindSettings::default(),
                 particles: ParticleSettings::default(),
+                sky: SkySettings::default(),
             },
             LookPresetKind::NoonArchitect => Self {
                 style: VisualStyle::Vibrant,
@@ -1598,6 +1812,7 @@ impl LookSettings {
                 waves: WaveSettings::default(),
                 wind: WindSettings::default(),
                 particles: ParticleSettings::default(),
+                sky: SkySettings::default(),
             },
             LookPresetKind::MoodyOvercast => Self {
                 renderer: RenderMode::default(),
@@ -1630,6 +1845,7 @@ impl LookSettings {
                 waves: WaveSettings::default(),
                 wind: WindSettings::default(),
                 particles: ParticleSettings::default(),
+                sky: SkySettings::default(),
             },
             LookPresetKind::NeonNight | LookPresetKind::Custom => Self {
                 renderer: RenderMode::default(),
@@ -1662,6 +1878,7 @@ impl LookSettings {
                 waves: WaveSettings::default(),
                 wind: WindSettings::default(),
                 particles: ParticleSettings::default(),
+                sky: SkySettings::default(),
             },
         }
     }
@@ -1723,7 +1940,7 @@ impl TonemapperKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldRenderSettings {
     pub render_distance_chunks: u32,
     pub near_detail_chunks: u32,
@@ -1740,7 +1957,24 @@ pub struct WorldRenderSettings {
     pub msaa_samples: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl Default for WorldRenderSettings {
+    fn default() -> Self {
+        Self {
+            render_distance_chunks: 128,
+            near_detail_chunks: 32,
+            keep_unloaded_chunks: true,
+            distant_horizons_lods: true,
+            lod_quality: 3,
+            vram_budget_mb: 12_288,
+            ram_budget_mb: 16_384,
+            worker_threads: 12,
+            shadow_resolution: 4096,
+            msaa_samples: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourcePackEntry {
     pub id: String,
     pub name: String,
@@ -1753,7 +1987,7 @@ pub struct ResourcePackEntry {
     pub size_mb: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportSettings {
     pub resolution: ResolutionPreset,
     pub custom_width: u32,
@@ -1785,6 +2019,9 @@ impl ExportSettings {
             ResolutionPreset::Fhd1080p => (1920, 1080),
             ResolutionPreset::Qhd1440p => (2560, 1440),
             ResolutionPreset::Uhd4k => (3840, 2160),
+            ResolutionPreset::Vertical1080 => (1080, 1920),
+            ResolutionPreset::Vertical4k => (2160, 3840),
+            ResolutionPreset::Square1080 => (1080, 1080),
             ResolutionPreset::Custom => (self.custom_width.max(320), self.custom_height.max(180)),
         }
     }
@@ -1857,10 +2094,10 @@ impl EncodeBackend {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Auto => "AUTO",
+            Self::Auto => "Automatic",
             Self::NvidiaNvenc => "NVIDIA NVENC",
-            Self::AppleVideoToolbox => "APPLE VIDEOTOOLBOX",
-            Self::Software => "SOFTWARE (CPU)",
+            Self::AppleVideoToolbox => "Apple VideoToolbox",
+            Self::Software => "Software (CPU)",
         }
     }
 }
@@ -1870,23 +2107,37 @@ pub enum ResolutionPreset {
     Fhd1080p,
     Qhd1440p,
     Uhd4k,
+    Vertical1080,
+    Vertical4k,
+    Square1080,
     Custom,
 }
 
 impl ResolutionPreset {
-    pub const ALL: [Self; 4] = [Self::Fhd1080p, Self::Qhd1440p, Self::Uhd4k, Self::Custom];
+    pub const ALL: [Self; 7] = [
+        Self::Fhd1080p,
+        Self::Qhd1440p,
+        Self::Uhd4k,
+        Self::Vertical1080,
+        Self::Vertical4k,
+        Self::Square1080,
+        Self::Custom,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Fhd1080p => "1080p FHD",
             Self::Qhd1440p => "1440p QHD",
             Self::Uhd4k => "4K UHD",
-            Self::Custom => "CUSTOM",
+            Self::Vertical1080 => "Vertical 1080p (9:16)",
+            Self::Vertical4k => "Vertical 4K (9:16)",
+            Self::Square1080 => "Square 1080p (1:1)",
+            Self::Custom => "Custom",
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderTelemetry {
     pub fps: f32,
     pub frame_time_ms: f32,
@@ -2008,6 +2259,26 @@ fn cubic_bezier_vec3(p0: Vec3, c1: Vec3, c2: Vec3, p3: Vec3, t: f32) -> Vec3 {
 }
 
 /// Evaluates a camera track deterministically at `time_secs` using its interpolation mode.
+impl EvaluatedCamera {
+    /// The point in the middle of the picture that is in focus.
+    pub fn focus_point(&self) -> Vec3 {
+        let (yaw, pitch) = (self.yaw_deg.to_radians(), self.pitch_deg.to_radians());
+        let forward = Vec3::new(
+            yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            -yaw.cos() * pitch.cos(),
+        );
+        self.position + forward * self.focus_distance
+    }
+}
+
+/// What the camera shows: its path with [`CameraMotion`] on top.
+pub fn evaluate_camera_shot(track: &CameraTrack, time_secs: f64) -> Option<EvaluatedCamera> {
+    let mut camera = evaluate_camera_track(track, time_secs)?;
+    track.motion.apply(&mut camera, time_secs);
+    Some(camera)
+}
+
 pub fn evaluate_camera_track(track: &CameraTrack, time_secs: f64) -> Option<EvaluatedCamera> {
     if track.keyframes.is_empty() {
         return None;
@@ -2156,6 +2427,7 @@ mod tests {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
+            motion: CameraMotion::default(),
             keyframes: vec![
                 CameraKeyframe {
                     id: "a".into(),

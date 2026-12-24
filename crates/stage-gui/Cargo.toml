@@ -15,6 +15,8 @@ optix-cuda = ["dep:stage-nvidia", "stage-nvidia/optix-cuda", "stage-session/opti
 [dependencies]
 stage-nvidia = { path = "../stage-nvidia", optional = true }
 stage-types = { path = "../stage-types" }
+stage-edit = { path = "../stage-edit" }
+stage-automation = { path = "../stage-automation" }
 stage-replay = { path = "../stage-replay" }
 stage-render = { path = "../stage-render" }
 stage-encode = { path = "../stage-encode" }
@@ -26,6 +28,7 @@ stage-ui-inspector = { path = "../stage-ui-inspector" }
 stage-ui-left-rail = { path = "../stage-ui-left-rail" }
 stage-ui-modals = { path = "../stage-ui-modals" }
 anyhow.workspace = true
+crossbeam-channel.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true

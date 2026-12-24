@@ -25,7 +25,9 @@ Until a source is chosen, the clip shows a card that explains these steps.
 - **Camera** follows the director cuts or locks to one camera with **Camera**. The offsets move, turn, and zoom the camera, and they can be keyframed. **Fly Speed** sets how far each key press moves in the viewer. **Reset Camera Offsets** clears them.
 - **Timing** sets the **Start Offset** into the source and the **Playback Speed**.
 - **Look** applies one of Stage's look presets, switches between Vibrant Visuals and Vanilla, changes the tonemapper, and adjusts exposure, contrast, saturation, vibrance, and bloom.
-- **Sky and Weather** overrides the time of day, rain, and sun direction, and scales clouds, fog, and water reflections.
+- **Sky and Weather** overrides the time of day, rain, and sun direction, and scales clouds, fog, and water reflections. **Sky Preset** shows a whole sky at once, such as an aurora, a blood moon, or a thunderstorm, with the time and weather it needs.
+- **Sky Effects** sets stars, the Milky Way, shooting stars, the moon and its phase, the aurora, eclipses, halos, rainbows, lightning, and high clouds one by one. Turn on **Override Sky Effects** first.
+- **Depth of Field** sets the focus distance and aperture. Use at least 32 anti-aliasing samples for a smooth blur.
 - **Lens Effects** overrides light streaks, flares, vignette, and chromatic fringing.
 - **Block Lights** scales torches, lanterns, glowstone, and the other light sources one by one.
 - **Visibility** hides recorded players, mobs, or items and vehicles.

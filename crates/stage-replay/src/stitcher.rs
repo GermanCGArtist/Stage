@@ -269,6 +269,8 @@ pub struct VirtualTimelinePlayer {
     prefetched_segments: VecDeque<(usize, usize)>,
     // Single shared background prefetch worker (avoids spawning fresh OS threads per lookahead)
     prefetch_tx: Option<crossbeam_channel::Sender<(Arc<FlashbackArchive>, usize)>>,
+    /// Reads ahead as if playback continued with the latest step.
+    predicts_playback: bool,
     // Diagnostics from the most recent seek
     last_seek_deduped_chunks: usize,
 
@@ -312,6 +314,7 @@ impl VirtualTimelinePlayer {
             warm_clips: VecDeque::new(),
             prefetched_segments: VecDeque::new(),
             prefetch_tx: None,
+            predicts_playback: true,
             last_seek_deduped_chunks: 0,
             chunk_sources: HashMap::new(),
             block_overrides: HashMap::new(),
@@ -343,12 +346,30 @@ impl VirtualTimelinePlayer {
     /// Gracefully skips corrupt, unreadable, or 0-tick clips with a `tracing::warn!` and only
     /// returns an error if zero valid clips could be opened.
     pub fn from_clip_refs(refs: &[FlashbackClipRef]) -> Result<Self> {
+        Self::from_clip_refs_with(refs, |_, _| true)
+    }
+
+    /// Like [`Self::from_clip_refs`], and calls `progress` with the clips opened so far and their
+    /// total. Opening stops when it returns `false`.
+    pub fn from_clip_refs_with(
+        refs: &[FlashbackClipRef],
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Self> {
         let mut clips = Vec::new();
         let mut last_err: Option<ReplayError> = None;
+        let wanted = |r: &FlashbackClipRef| r.enabled && r.source_kind != ClipSourceKind::Demo;
+        let total = refs.iter().filter(|r| wanted(r)).count();
 
-        for (index, r) in refs.iter().enumerate() {
-            if !r.enabled || r.source_kind == ClipSourceKind::Demo {
-                continue;
+        for (done, (index, r)) in refs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| wanted(r))
+            .enumerate()
+        {
+            if !progress(done, total) {
+                return Err(ReplayError::Format(
+                    "Opening the replay was cancelled".into(),
+                ));
             }
             match VirtualClip::open(&r.path) {
                 Ok(opened) => {
@@ -688,6 +709,26 @@ impl VirtualTimelinePlayer {
         }
     }
 
+    /// Turns reading ahead for steady playback off, for example before jumping between clips.
+    pub fn predict_playback(&mut self, enabled: bool) {
+        self.predicts_playback = enabled;
+    }
+
+    /// Opens the recordings at `ticks` in parallel, so that seeking to them is quick.
+    /// Each one stays in memory until the player has visited it and moved on.
+    pub fn load_together(&self, ticks: &[u64]) {
+        std::thread::scope(|scope| {
+            for (clip, tick) in ticks.iter().filter_map(|&tick| self.locate_tick(tick)) {
+                let archive = &self.clips[clip].archive;
+                scope.spawn(move || {
+                    let segment = archive.segment_index_for_tick(tick);
+                    // A failure is reported by the seek.
+                    let _ = segment.map(|index| archive.prefetch_segment(index));
+                });
+            }
+        });
+    }
+
     /// Lazily starts (or returns) the single shared replay lookahead prefetch worker.
     fn prefetch_sender(
         &mut self,
@@ -713,6 +754,9 @@ impl VirtualTimelinePlayer {
     /// Unpacks the recordings that playback at `step` ticks per frame reaches next, so that
     /// crossing into them does not stall on decompression.
     fn prefetch_ahead(&mut self, tick: u64, step: u64) {
+        if !self.predicts_playback {
+            return;
+        }
         let near = tick.saturating_add(step.max(MIN_LOOKAHEAD_TICKS));
         let far = tick.saturating_add(step.saturating_mul(2).max(MIN_LOOKAHEAD_TICKS));
         for target in [near, far] {
@@ -1797,6 +1841,7 @@ mod tests {
 
         let refs = vec![
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "missing".into(),
                 name: "missing.zip".into(),
                 path: r"Z:\does_not_exist\corrupt.zip".into(),
@@ -1813,6 +1858,7 @@ mod tests {
                 source_kind: ClipSourceKind::FlashbackZip,
             },
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "zero_trim".into(),
                 name: "zero_trim".into(),
                 path: valid_clip.to_string_lossy().into_owned(),
@@ -1829,6 +1875,7 @@ mod tests {
                 source_kind: ClipSourceKind::FlashbackZip,
             },
             FlashbackClipRef {
+                markers: Vec::new(),
                 id: "good".into(),
                 name: "seg_0003".into(),
                 path: valid_clip.to_string_lossy().into_owned(),

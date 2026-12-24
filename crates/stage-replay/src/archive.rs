@@ -1123,7 +1123,7 @@ struct RawMarkerEntry {
     #[serde(default, alias = "color")]
     colour: i64,
     #[serde(default)]
-    description: String,
+    description: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1142,7 +1142,8 @@ struct RawFlashbackMetadata {
     total_ticks: u64,
     #[serde(default)]
     chunks: OrderedRawChunks,
-    #[serde(default, alias = "replayMarkers")]
+    /// Flashback itself writes `markers`.
+    #[serde(default, alias = "replayMarkers", alias = "markers")]
     replay_markers: BTreeMap<String, RawMarkerEntry>,
     #[serde(default, alias = "modVersions")]
     mod_versions: BTreeMap<String, String>,
@@ -1210,7 +1211,7 @@ fn finalize_metadata(
             Some(ReplayMarker {
                 tick,
                 colour: m.colour,
-                description: m.description,
+                description: m.description.unwrap_or_default(),
             })
         })
         .collect();
@@ -1348,6 +1349,22 @@ mod tests {
             out.extend_from_slice(p);
         }
         out
+    }
+
+    #[test]
+    fn markers_are_read_the_way_flashback_writes_them() {
+        let raw: RawFlashbackMetadata = serde_json::from_str(
+            r#"{"uuid":"a","total_ticks":100,"markers":{
+                "40":{"colour":16711680,"position":{"position":[1,2,3],"dimension":"minecraft:overworld"},"description":"Roof"},
+                "7":{"colour":255},"9":{"colour":1,"description":null}}}"#,
+        )
+        .unwrap();
+        let markers = finalize_metadata(raw, &[]).markers;
+        let found: Vec<_> = markers
+            .iter()
+            .map(|marker| (marker.tick, marker.colour, marker.description.as_str()))
+            .collect();
+        assert_eq!(found, [(7, 255, ""), (9, 1, ""), (40, 0xFF0000, "Roof")]);
     }
 
     #[test]

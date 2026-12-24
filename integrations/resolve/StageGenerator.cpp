@@ -62,6 +62,9 @@ constexpr char clock_enabled[] = "useClock";
 constexpr char rain_enabled[] = "useRain";
 constexpr char sun_enabled[] = "useSun";
 constexpr char lens_enabled[] = "useLens";
+constexpr char sky_preset_parameter[] = "skyPreset";
+constexpr char effects_enabled[] = "useSkyEffects";
+constexpr char focus_enabled[] = "useFocus";
 constexpr char reset_lights_parameter[] = "resetLights";
 constexpr char players_parameter[] = "showPlayers";
 constexpr char mobs_parameter[] = "showMobs";
@@ -141,6 +144,32 @@ constexpr Control sky_controls[] = {
     {"sunElevation", "Sun Elevation", "grpSky", "Height of the sun above the horizon in degrees.", 34, -80, 89, -80, 89, 0.5},
     {"sunAzimuth", "Sun Azimuth", "grpSky", "Compass direction of the sun in degrees.", 138, 0, 360, 0, 360, 0.5},
 };
+// Named like the fields of the worker's `SkyOverride`.
+constexpr Control effect_controls[] = {
+    {"stars", "Stars", "grpEffects", "Brightness of the stars. 0 hides them.", 1, 0, 4, 0, 3, 0.01},
+    {"milky_way", "Milky Way", "grpEffects", "Brightness of the Milky Way.", 0.35, 0, 4, 0, 3, 0.01},
+    {"meteors", "Shooting Stars per Minute", "grpEffects", "How often a shooting star appears.", 0, 0, 240, 0, 120, 1},
+    {"star_rotation", "Star Rotation", "grpEffects", "Turns the stars in degrees. Keyframe it for star trails.", 0, -36000, 36000, 0, 360, 0.5},
+    {"moon_brightness", "Moon", "grpEffects", "Brightness of the moon. 0 hides it.", 1, 0, 4, 0, 3, 0.01},
+    {"moon_size", "Moon Size", "grpEffects", "Multiplies the size of the moon.", 1, 0.1, 20, 0.1, 10, 0.05},
+    {"moon_phase", "Moon Phase", "grpEffects", "0 is a new moon, 0.5 a full moon, and 1 the next new moon.", 0.5, 0, 1, 0, 1, 0.01},
+    {"moonlight", "Moonlight", "grpEffects", "How strongly the moon lights the world.", 1, 0, 8, 0, 4, 0.01},
+    {"aurora", "Aurora", "grpEffects", "Strength of the northern lights. They need a night sky.", 0, 0, 4, 0, 3, 0.01},
+    {"aurora_coverage", "Aurora Coverage", "grpEffects", "How much of the sky the northern lights fill.", 0.6, 0, 1, 0, 1, 0.01},
+    {"aurora_speed", "Aurora Speed", "grpEffects", "How fast the northern lights move.", 1, 0, 20, 0, 5, 0.05, false},
+    {"sun_size", "Sun Size", "grpEffects", "Multiplies the size of the sun.", 1, 0.1, 20, 0.1, 10, 0.05},
+    {"eclipse", "Solar Eclipse", "grpEffects", "Moves the moon in front of the sun. 1 covers it completely.", 0, 0, 1, 0, 1, 0.01},
+    {"halo", "Sun Halo", "grpEffects", "Ring and side suns of ice crystals.", 0, 0, 2, 0, 2, 0.01},
+    {"rainbow", "Rainbow", "grpEffects", "Appears opposite a low sun.", 0, 0, 2, 0, 2, 0.01},
+    {"lightning", "Lightning per Minute", "grpEffects", "How often lightning strikes.", 0, 0, 120, 0, 60, 1, false},
+    {"cirrus", "High Clouds", "grpEffects", "Thin, streaked clouds high up.", 0, 0, 2, 0, 1.5, 0.01},
+    {"cloud_height", "Cloud Height", "grpEffects", "Height of the clouds in blocks.", 260, 0, 2000, 100, 600, 1},
+    {"cloud_speed", "Cloud Speed", "grpEffects", "How fast the clouds drift.", 1, 0, 100, 0, 20, 0.05, false},
+};
+constexpr Control focus_controls[] = {
+    {"focusDistance", "Focus Distance", "grpFocus", "Distance in blocks at which the image is sharp.", 24, 0.5, 4000, 0.5, 200, 0.5},
+    {"aperture", "Aperture (f-stop)", "grpFocus", "Smaller values blur more.", 1.4, 0.3, 32, 0.5, 16, 0.1},
+};
 constexpr Control lens_controls[] = {
     {"streaks", "Light Streaks", "grpLens", "Directional streaks from bright lights.", 0.35, 0, 1, 0, 1, 0.01},
     {"streakAngle", "Streak Angle", "grpLens", "Angle of the light streaks in degrees.", 0, 0, 180, 0, 180, 0.5},
@@ -163,6 +192,8 @@ const Control* find_control(std::string_view name) {
     for (const auto& control : look_controls) if (name == control.name) return &control;
     for (const auto& control : sky_controls) if (name == control.name) return &control;
     for (const auto& control : lens_controls) if (name == control.name) return &control;
+    for (const auto& control : effect_controls) if (name == control.name) return &control;
+    for (const auto& control : focus_controls) if (name == control.name) return &control;
     return nullptr;
 }
 
@@ -394,11 +425,17 @@ void define_parameters(OfxImageEffectHandle effect) {
                   {"Project Style", "Vibrant Visuals", "Vanilla"},
                   "Vibrant Visuals adds Stage's lighting, sky, and water. Vanilla matches Minecraft.");
     define_choice(set, tonemapper_parameter, "Tonemapper", "grpLook",
-                  {"Project Tonemapper", "AgX Punchy", "ACES Filmic", "Khronos PBR Neutral", "Reinhard Extended"},
+                  {"Project Tonemapper", "AgX Punchy", "ACES Filmic", "Khronos PBR Neutral", "Reinhard Extended",
+                   "AgX"},
                   "How bright highlights roll off into the output range.");
     for (const auto& control : look_controls) define_number(set, control);
 
     define_group(set, "grpSky", "Sky and Weather", false, "Time of day, rain, clouds, fog, and the sun.");
+    define_choice(set, sky_preset_parameter, "Sky Preset", "grpSky",
+                  {"Project Sky", "Plain", "Milky Way", "Aurora", "Blood Moon", "Meteor Shower", "Solar Eclipse",
+                   "Rainbow", "Thunderstorm"},
+                  "Shows this sky together with the time of day and weather it needs. "
+                  "The overrides below still apply.");
     define_toggle(set, clock_enabled, "Override Time of Day", "grpSky", false,
                   "Uses the time below instead of the replay or project clock.");
     define_number(set, sky_controls[0]);
@@ -412,6 +449,18 @@ void define_parameters(OfxImageEffectHandle effect) {
                   "Places the sun with the angles below. Vibrant Visuals only.");
     define_number(set, sky_controls[5]);
     define_number(set, sky_controls[6]);
+
+    define_group(set, "grpEffects", "Sky Effects", false,
+                 "Stars, moon, aurora, eclipse, rainbow, lightning, and high clouds.");
+    define_toggle(set, effects_enabled, "Override Sky Effects", "grpEffects", false,
+                  "Uses the settings below instead of those of the project or the sky preset.");
+    for (const auto& control : effect_controls) define_number(set, control);
+
+    define_group(set, "grpFocus", "Depth of Field", false, "Blurs what is out of focus.");
+    define_toggle(set, focus_enabled, "Override Focus", "grpFocus", false,
+                  "Uses the focus below instead of the project's. Choose at least 32 anti-aliasing samples for a "
+                  "smooth blur.");
+    for (const auto& control : focus_controls) define_number(set, control);
 
     define_group(set, "grpLens", "Lens Effects", false, "Streaks, flares, vignette, and fringing.");
     define_toggle(set, lens_enabled, "Override Lens Effects", "grpLens", false,
@@ -632,6 +681,17 @@ std::string frame_request(OfxImageEffectHandle effect, const char* path, double 
     } else {
         json << "null";
     }
+    if (flag(effects_enabled)) {
+        json << ",\"sky\":{";
+        for (std::size_t i = 0; i < std::size(effect_controls); ++i) {
+            json << (i ? ",\"" : "\"") << effect_controls[i].name << "\":" << number_at(effect, effect_controls[i], time);
+        }
+        json << '}';
+    }
+    if (flag(focus_enabled)) {
+        json << ",\"focus\":[" << number_at(effect, focus_controls[0], time) << ','
+             << number_at(effect, focus_controls[1], time) << ']';
+    }
     double light_values[12];
     for (const auto& light : lights) {
         light_values[light.index] = std::clamp(value_at<double>(effect, light.name, time), 0.0, 16.0);
@@ -646,6 +706,7 @@ std::string frame_request(OfxImageEffectHandle effect, const char* path, double 
          << ",\"near_detail\":" << choice(detail_parameter)
          << ",\"lods\":" << choice(lods_parameter)
          << ",\"look_preset\":" << choice(preset_parameter)
+         << ",\"sky_preset\":" << choice(sky_preset_parameter)
          << ",\"style\":" << choice(style_parameter)
          << ",\"tonemapper\":" << choice(tonemapper_parameter) << "}\n";
     return json.str();
@@ -1528,7 +1589,7 @@ OfxStatus dispatch(const char* action, const void* handle, OfxPropertySetHandle 
 }
 
 void set_host(OfxHost* supplied_host) { host = supplied_host; }
-OfxPlugin plugin = {kOfxImageEffectPluginApi, 1, "com.stage.resolve.generator", 1, 3, set_host, dispatch};
+OfxPlugin plugin = {kOfxImageEffectPluginApi, 1, "com.stage.resolve.generator", 1, 4, set_host, dispatch};
 }
 
 BOOL WINAPI DllMain(HINSTANCE dll, DWORD reason, LPVOID) {

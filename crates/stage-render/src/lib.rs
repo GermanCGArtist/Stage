@@ -13,6 +13,7 @@ pub mod pt_worker;
 pub mod ray_tracing;
 pub mod renderer;
 pub mod shaders;
+pub mod sky;
 pub mod types;
 
 pub use arena::ChunkGpuArena;
@@ -25,12 +26,11 @@ pub use path_tracing::{
 pub use renderer::{
     HeadlessGpuContext, MAX_FRAME_SAMPLES, StageRenderer, StageViewportCallback, block_on,
     compute_world_snapped_cascade_vp, generate_per_tile_atlas_mips, paint_callback,
-    paint_frozen_callback,
 };
 pub use types::{
     AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, Frustum, GizmoVertex,
-    MAT_FLAG_FOLIAGE, MAT_FLAG_GLASS, MAT_FLAG_LOD, MAT_FLAG_WATER, MeshBufferData, MeshKind,
-    NORMAL_NEG_X, NORMAL_NEG_Y, NORMAL_NEG_Z, NORMAL_POS_X, NORMAL_POS_Y, NORMAL_POS_Z,
+    LiveBackends, MAT_FLAG_FOLIAGE, MAT_FLAG_GLASS, MAT_FLAG_LOD, MAT_FLAG_WATER, MeshBufferData,
+    MeshKind, NORMAL_NEG_X, NORMAL_NEG_Y, NORMAL_NEG_Z, NORMAL_POS_X, NORMAL_POS_Y, NORMAL_POS_Z,
     NORMAL_UP_FOLIAGE, PlayerSkinUpload, RenderFrameParams, RendererStats, TerrainVertex,
     build_camera_gizmos, camera_projection, compute_sun_direction,
 };

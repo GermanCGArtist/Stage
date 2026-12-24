@@ -98,6 +98,7 @@ impl MubReplaySession {
             .filter(|c| c.zip_exists)
             .enumerate()
             .map(|(i, c)| FlashbackClipRef {
+                markers: Vec::new(),
                 id: format!("mub_{}_{:03}", self.session_id, i + 1),
                 name: c.clip_id.clone(),
                 path: c.zip_path.to_string_lossy().into_owned(),

@@ -3469,6 +3469,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-automation"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "crossbeam-channel",
+ "getrandom 0.3.4",
+ "image",
+ "serde",
+ "serde_json",
+ "stage-edit",
+ "stage-nvidia",
+ "stage-session",
+ "stage-types",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "stage-edit"
+version = "0.0.0"
+dependencies = [
+ "glam",
+ "serde",
+ "serde_json",
+ "stage-types",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "stage-encode"
 version = "0.0.0"
 dependencies = [
@@ -3486,9 +3517,10 @@ dependencies = [
 
 [[package]]
 name = "stage-gui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
+ "crossbeam-channel",
  "eframe",
  "egui",
  "egui-wgpu",
@@ -3501,6 +3533,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stage-automation",
+ "stage-edit",
  "stage-encode",
  "stage-nvidia",
  "stage-render",
@@ -3575,7 +3609,7 @@ dependencies = [
 
 [[package]]
 name = "stage-resolve-worker"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "glam",
@@ -3602,6 +3636,8 @@ dependencies = [
  "crossbeam-channel",
  "glam",
  "parking_lot",
+ "serde",
+ "serde_json",
  "sha2",
  "stage-assets",
  "stage-encode",
@@ -3670,6 +3706,7 @@ version = "0.0.0"
 dependencies = [
  "eframe",
  "egui",
+ "stage-edit",
  "stage-types",
  "stage-ui",
 ]

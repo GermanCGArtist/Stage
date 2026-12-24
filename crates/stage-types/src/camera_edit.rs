@@ -1,6 +1,7 @@
 use crate::{
-    CameraCut, CameraInterpolation, CameraKeyframe, CameraPose, CameraTrack, EasingKind,
-    StageProject, TimelineConfig, eval_time_remap_norm, evaluate_camera_track,
+    CameraCut, CameraInterpolation, CameraKeyframe, CameraMotion, CameraPose, CameraTrack,
+    ClipMarker, EasingKind, StageProject, TimelineConfig, eval_time_remap_norm,
+    evaluate_camera_shot, evaluate_camera_track,
 };
 
 impl TimelineConfig {
@@ -32,6 +33,36 @@ impl TimelineConfig {
 }
 
 impl StageProject {
+    /// Recorded markers inside the trimmed clips, with their time in the video.
+    pub fn marker_times(&self) -> Vec<(f64, &ClipMarker)> {
+        let total = self.total_replay_ticks().max(1) as f64;
+        let mut start = 0;
+        let mut found = Vec::new();
+        for clip in self.clips.iter().filter(|clip| clip.enabled) {
+            let end = clip.trim_in_ticks + clip.effective_ticks();
+            for marker in &clip.markers {
+                if (clip.trim_in_ticks..end).contains(&marker.tick) {
+                    let tick = start + marker.tick - clip.trim_in_ticks;
+                    let time = self
+                        .timeline
+                        .output_time_for_replay_fraction(tick as f64 / total);
+                    found.push((time, marker));
+                }
+            }
+            start += clip.effective_ticks();
+        }
+        found
+    }
+
+    /// The frame of the nearest marker within `reach` seconds, or else the frame at `time`.
+    pub fn snap_to_marker(&self, time: f64, reach: f64) -> f64 {
+        let nearest = (self.marker_times().into_iter())
+            .map(|(marker, _)| marker)
+            .min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()))
+            .filter(|marker| (marker - time).abs() <= reach);
+        self.timeline.snap_time(nearest.unwrap_or(time))
+    }
+
     pub fn create_camera(&mut self, pose: CameraPose) -> usize {
         let number = (1..)
             .find(|n| {
@@ -49,18 +80,36 @@ impl StageProject {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
+            motion: CameraMotion::default(),
             keyframes: Vec::new(),
         });
         self.capture_camera_key(index, pose);
         index
     }
 
-    pub fn capture_camera_key(&mut self, track_index: usize, pose: CameraPose) -> Option<usize> {
+    pub fn capture_camera_key(
+        &mut self,
+        track_index: usize,
+        mut pose: CameraPose,
+    ) -> Option<usize> {
         let time_secs = self.timeline.snap_time(self.timeline.playhead_secs);
         let tolerance = self.timeline.frame_duration() * 0.5;
         let track = self.camera_tracks.get_mut(track_index)?;
         if track.locked {
             return None;
+        }
+        // Someone who follows the shot keeps its path, without the shake of this moment.
+        if !track.motion.is_still()
+            && let Some(shot) = evaluate_camera_shot(track, time_secs).map(CameraPose::from)
+            && shot.position.distance(pose.position) < 1e-3
+            && (shot.yaw_deg - pose.yaw_deg).abs() < 1e-2
+            && (shot.pitch_deg - pose.pitch_deg).abs() < 1e-2
+            && let Some(path) = evaluate_camera_track(track, time_secs)
+        {
+            pose = CameraPose {
+                fov_deg: pose.fov_deg,
+                ..path.into()
+            };
         }
 
         if let Some((index, key)) = track
@@ -335,6 +384,56 @@ mod tests {
             roll_deg: 0.0,
             fov_deg: 68.0,
         }
+    }
+
+    #[test]
+    fn markers_follow_trims_and_attract_the_playhead() {
+        let mut project = StageProject::demo_citadel();
+        project.timeline.time_remap.clear();
+        project.timeline.target_duration_secs = 100.0;
+        project.clips.truncate(2);
+        for clip in &mut project.clips {
+            clip.total_ticks = 1000;
+            clip.trim_in_ticks = 0;
+            clip.trim_out_ticks = 1000;
+        }
+        let marker = |tick| ClipMarker {
+            tick,
+            label: String::new(),
+            color: [255; 3],
+        };
+        project.clips[1].trim_in_ticks = 500;
+        project.clips[1].markers = vec![marker(100), marker(750)];
+        // 1000 ticks of the first clip and 250 of the 500 left of the second one.
+        let times: Vec<f64> = project.marker_times().iter().map(|found| found.0).collect();
+        assert_eq!(times.len(), 1, "the other marker is trimmed away");
+        assert!((times[0] - 100.0 * 1250.0 / 1500.0).abs() < 1e-3);
+        let frame = project.timeline.snap_time(times[0]);
+        assert_eq!(project.snap_to_marker(times[0] + 0.4, 0.5), frame);
+        assert_eq!(project.snap_to_marker(90.0, 0.5), 90.0);
+        project.clips[1].enabled = false;
+        assert!(project.marker_times().is_empty());
+    }
+
+    #[test]
+    fn a_shaking_camera_looks_at_its_point_and_keeps_its_path() {
+        let mut project = StageProject::demo_citadel();
+        project.camera_cuts.clear();
+        project.timeline.playhead_secs = 7.0;
+        let target = glam::Vec3::new(0.0, 74.0, 0.0);
+        project.camera_tracks[0].motion.look_at = Some(target);
+        let camera = project.active_camera_at(7.0).unwrap().1;
+        let forward = (camera.focus_point() - camera.position).normalize();
+        assert!(forward.dot((target - camera.position).normalize()) > 0.9999);
+
+        project.camera_tracks[0].motion.shake = 1.0;
+        let before = evaluate_camera_track(&project.camera_tracks[0], 7.0).unwrap();
+        let shot = project.active_camera_at(7.0).unwrap().1;
+        assert_ne!(shot.position, before.position);
+        let key = project.capture_camera_key(0, shot.into()).unwrap();
+        let saved = &project.camera_tracks[0].keyframes[key];
+        assert_eq!(saved.position, before.position);
+        assert_eq!(saved.yaw_deg, before.yaw_deg);
     }
 
     #[test]

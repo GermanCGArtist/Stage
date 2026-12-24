@@ -75,6 +75,7 @@ pub struct PathTracerFrameParams {
     pub water_caustics: f32,
     pub vanilla: bool,
     pub light_mix: [f32; 12],
+    pub sky: crate::sky::SkyRows,
     pub cloud_coverage: f32,
     pub cloud_density: f32,
     pub dof_enabled: bool,
@@ -128,6 +129,13 @@ impl Default for PathTracerFrameParams {
             water_caustics: 0.75,
             vanilla: false,
             light_mix: [1.0; 12],
+            sky: crate::sky::sky_frame(
+                &stage_types::LookSettings::from_preset(
+                    stage_types::LookPresetKind::CinematicVibrant,
+                ),
+                0.0,
+            )
+            .rows,
             cloud_coverage: 0.45,
             cloud_density: 0.65,
             dof_enabled: false,

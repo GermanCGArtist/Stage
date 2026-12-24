@@ -2,12 +2,14 @@
 //! Camera & Keyframe Transform/FOV/DOF/Easing, Vibrant Visuals & HDR, and World/Streaming Performance.
 
 mod look_tab;
+mod preview_section;
+mod sky_section;
 mod widgets;
 mod world_tab;
 
 use eframe::egui::{self, Margin, RichText, Vec2};
 use stage_types::{CameraInterpolation, EasingKind, StageProject};
-use stage_ui::{self as theme, ButtonTone, Palette};
+use stage_ui::{self as theme, ButtonTone, Icon, Palette};
 
 use crate::look_tab::ui_look_hdr_section;
 use crate::widgets::{prop_slider, prop_slider_prefix, section_header};
@@ -23,11 +25,11 @@ pub enum InspectorTab {
 }
 
 impl InspectorTab {
-    pub const ALL_TABS: [(Self, &'static str); 4] = [
-        (Self::All, "ALL"),
-        (Self::Camera, "CAM"),
-        (Self::LookHdr, "LOOK/HDR"),
-        (Self::World, "WORLD"),
+    pub const ALL_TABS: [(Self, &'static str, Icon); 4] = [
+        (Self::All, "All", Icon::Menu),
+        (Self::Camera, "Camera", Icon::Camera),
+        (Self::LookHdr, "Look", Icon::Sun),
+        (Self::World, "World", Icon::Globe),
     ];
 }
 
@@ -40,6 +42,13 @@ pub enum InspectorAction {
     RemoveWorld,
 }
 
+/// Renderers that this computer and this build can use besides raster.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RendererSupport {
+    pub ray_tracing: bool,
+    pub path_tracing: bool,
+}
+
 pub fn show_inspector(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -47,13 +56,13 @@ pub fn show_inspector(
     tab: &mut InspectorTab,
     selected_camera_idx: usize,
     selected_keyframe_idx: &mut usize,
-    ray_tracing_available: bool,
+    support: RendererSupport,
 ) -> Vec<InspectorAction> {
     let mut actions = Vec::new();
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        for (t, lbl) in InspectorTab::ALL_TABS {
+        for (t, lbl, _) in InspectorTab::ALL_TABS {
             if theme::term_tab(ui, palette, lbl, *tab == t).clicked() {
                 *tab = t;
                 changed = true;
@@ -78,7 +87,7 @@ pub fn show_inspector(
                 ui.add_space(6.0);
             }
             if matches!(*tab, InspectorTab::All | InspectorTab::LookHdr) {
-                changed |= ui_look_hdr_section(ui, palette, project, ray_tracing_available);
+                changed |= ui_look_hdr_section(ui, palette, project, support);
                 ui.add_space(6.0);
             }
             if matches!(*tab, InspectorTab::All | InspectorTab::World) {
@@ -101,22 +110,21 @@ fn ui_camera_section(
     actions: &mut Vec<InspectorAction>,
 ) -> bool {
     let mut changed = false;
-    section_header(ui, "CAMERA / KEYFRAME", palette.player);
+    section_header(ui, "Camera and keyframe", palette.player);
     ui.add_space(3.0);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if theme::term_button_compact(ui, palette, "JUMP TO PLAYER [F]", ButtonTone::Player)
-            .clicked()
-        {
+        if theme::term_button_compact(ui, palette, "Go to player", ButtonTone::Player).clicked() {
             actions.push(InspectorAction::JumpToPlayer);
         }
-        if theme::term_button_compact(ui, palette, "FRAME WORLD", ButtonTone::Secondary).clicked() {
+        if theme::term_button_compact(ui, palette, "Frame world", ButtonTone::Secondary).clicked() {
             actions.push(InspectorAction::FrameWorld);
         }
     });
     ui.add_space(4.0);
 
+    let playhead = project.timeline.playhead_secs;
     let Some(track) = project.camera_tracks.get_mut(selected_camera_idx) else {
         ui.label(
             RichText::new("No camera track selected.")
@@ -140,7 +148,7 @@ fn ui_camera_section(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 theme::term_badge(
                     ui,
-                    &format!("{} KFs", track.keyframes.len()),
+                    &format!("{} keys", track.keyframes.len()),
                     palette.player,
                     palette.player_bg,
                 );
@@ -164,6 +172,33 @@ fn ui_camera_section(
                 }
             });
 
+            changed |= prop_slider(ui, palette, "Shake", &mut track.motion.shake, 0.0..=3.0, "");
+            if track.motion.shake > 0.0 {
+                let speed = &mut track.motion.shake_speed;
+                changed |= prop_slider(ui, palette, "Shake speed", speed, 0.1..=5.0, "×");
+            }
+            let mut looks = track.motion.look_at.is_some();
+            if ui
+                .checkbox(&mut looks, "Keep looking at a point")
+                .on_hover_text("Starts with the point in focus at the playhead")
+                .changed()
+            {
+                track.motion.look_at = looks
+                    .then(|| stage_types::evaluate_camera_track(track, playhead))
+                    .flatten()
+                    .map(|camera| camera.focus_point());
+                changed = true;
+            }
+            if let Some(point) = &mut track.motion.look_at {
+                ui.horizontal(|ui| {
+                    for (axis, name) in point.as_mut().iter_mut().zip(["X ", "Y ", "Z "]) {
+                        changed |= ui
+                            .add(egui::DragValue::new(axis).speed(0.25).prefix(name))
+                            .changed();
+                    }
+                });
+            }
+
             if track.keyframes.is_empty() {
                 return;
             }
@@ -176,7 +211,7 @@ fn ui_camera_section(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 ui.label(
-                    RichText::new("KF:")
+                    RichText::new("Key")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
@@ -242,7 +277,7 @@ fn ui_camera_section(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(
-                    RichText::new("YAW")
+                    RichText::new("Yaw")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
@@ -256,7 +291,7 @@ fn ui_camera_section(
                     )
                     .changed();
                 ui.label(
-                    RichText::new("PIT")
+                    RichText::new("Pitch")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
@@ -265,6 +300,7 @@ fn ui_camera_section(
                     .add(
                         egui::DragValue::new(&mut kf.pitch_deg)
                             .range(-89.0..=89.0)
+                            .clamp_existing_to_range(false)
                             .speed(0.5)
                             .suffix("°")
                             .max_decimals(1),
@@ -272,22 +308,29 @@ fn ui_camera_section(
                     .changed();
             });
 
-            changed |= prop_slider(ui, palette, "ROLL", &mut kf.roll_deg, -180.0..=180.0, "°");
+            changed |= prop_slider(ui, palette, "Roll", &mut kf.roll_deg, -180.0..=180.0, "°");
 
             // Lens / FOV / DOF
-            changed |= prop_slider(ui, palette, "FOV", &mut kf.fov_deg, 24.0..=110.0, "°");
             changed |= prop_slider(
                 ui,
                 palette,
-                "FOCUS",
+                "View angle",
+                &mut kf.fov_deg,
+                24.0..=110.0,
+                "°",
+            );
+            changed |= prop_slider(
+                ui,
+                palette,
+                "Focus",
                 &mut kf.focus_distance,
-                10.0..=400.0,
+                0.5..=400.0,
                 "m",
             );
             changed |= prop_slider_prefix(
                 ui,
                 palette,
-                "APERT",
+                "Aperture",
                 &mut kf.aperture_fstop,
                 1.4..=16.0,
                 "f/",
@@ -298,7 +341,7 @@ fn ui_camera_section(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 ui.label(
-                    RichText::new("EASE")
+                    RichText::new("Easing")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
