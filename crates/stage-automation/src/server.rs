@@ -21,6 +21,8 @@ use crate::host::{Call, Pending};
 use crate::protocol::{Code, Failure, Hello, Outcome, Request, Response, VERSION};
 
 const MAX_CLIENTS: usize = 16;
+/// How long the two sides wait for each other's greeting.
+pub(crate) const GREETING: Duration = Duration::from_secs(3);
 /// How long the editor may be blocked, for example by a file dialog.
 const START: Duration = Duration::from_secs(20);
 
@@ -213,8 +215,9 @@ pub(crate) fn write_line(stream: &mut impl Write, value: &impl Serialize) -> Res
 
 fn serve(mut stream: TcpStream, author: Author, shared: &Shared) -> Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
+    // On Windows a clone has a timeout of its own, so it is set where it is used.
+    reader.get_ref().set_read_timeout(Some(GREETING))?;
     // Strangers get no answer at all.
     let hello = read_line(&mut reader, 4096)?.context("no greeting")?;
     let hello: Hello = serde_json::from_slice(&hello)?;
@@ -232,7 +235,7 @@ fn serve(mut stream: TcpStream, author: Author, shared: &Shared) -> Result<()> {
         }
         clients.insert(author, stream.try_clone()?);
     }
-    stream.set_read_timeout(None)?;
+    reader.get_ref().set_read_timeout(None)?;
     write_line(&mut stream, &json!({ "ok": true, "version": VERSION }))?;
     (shared.wake)();
 

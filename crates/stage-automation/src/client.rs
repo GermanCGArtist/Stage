@@ -3,7 +3,6 @@
 use std::io::BufReader;
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -11,7 +10,7 @@ use stage_session::render_queue::RenderQueue;
 
 use crate::headless::Headless;
 use crate::protocol::{Code, Failure, Hello, MAX_LINE, Request, Response, VERSION};
-use crate::server::{Descriptor, open_port, read_descriptor, read_line, write_line};
+use crate::server::{Descriptor, GREETING, open_port, read_descriptor, read_line, write_line};
 
 /// A connection to an open editor.
 struct Editor {
@@ -25,16 +24,17 @@ impl Editor {
         let greet = || -> anyhow::Result<(Self, Value)> {
             let mut stream = open_port(descriptor.port)?;
             stream.set_nodelay(true)?;
-            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             let hello = Hello {
                 token: descriptor.token.clone(),
                 version: VERSION,
             };
             write_line(&mut stream, &hello)?;
             let mut reader = BufReader::new(stream.try_clone()?);
+            // On Windows a clone has a timeout of its own, so it is set where it is used.
+            reader.get_ref().set_read_timeout(Some(GREETING))?;
             let line = read_line(&mut reader, 4096)?
                 .ok_or_else(|| anyhow::anyhow!("it refused the connection"))?;
-            stream.set_read_timeout(None)?;
+            reader.get_ref().set_read_timeout(None)?;
             let editor = Self {
                 pid: descriptor.pid,
                 stream,

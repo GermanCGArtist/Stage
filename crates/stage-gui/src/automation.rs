@@ -208,6 +208,35 @@ mod tests {
     }
 
     #[test]
+    fn long_pauses_and_slow_answers_do_not_end_a_connection() {
+        let mut app = StageApp::initialize(None, CliArgs::default(), |_| {});
+        let folder = tempfile::tempdir().unwrap();
+        app.automation.server = Some(Server::start(folder.path(), || {}).unwrap());
+        app.automation.allowed = true;
+        let path = folder.path().to_owned();
+        let (told, busy) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let mut session = Session::new(path);
+            session.call("project_info", Value::Null).unwrap();
+            std::thread::sleep(Duration::from_millis(3500));
+            session.call("project_info", Value::Null).unwrap();
+            told.send(()).unwrap();
+            // The editor is busy during this one.
+            session.call("queue_list", Value::Null)
+        });
+        let ctx = egui::Context::default();
+        while busy.try_recv().is_err() {
+            app.poll_automation(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(3500));
+        while !client.is_finished() {
+            app.poll_automation(&ctx);
+        }
+        client.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn newer_work_of_the_user_wins_and_another_project_is_noticed() {
         let mut app = StageApp::initialize(None, CliArgs::default(), |_| {});
         let (from_client, wait_for_user) = std::sync::mpsc::channel::<()>();
