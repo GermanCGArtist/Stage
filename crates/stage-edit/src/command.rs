@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use stage_types::{
-    CameraInterpolation, CameraKeyframe, CameraPose, CueLook, EasingKind, LookKeyframe,
-    LookPresetKind, StageProject, TimeRemapPoint, TraceQuality, evaluate_camera_track,
+    CameraInterpolation, CameraKeyframe, CameraMotion, CameraPose, CueLook, EasingKind,
+    LookKeyframe, LookPresetKind, StageProject, TimeRemapPoint, TraceQuality,
+    evaluate_camera_track,
 };
 
 /// One change to a project. Cameras are named by id or by their exact name, everything else by id.
@@ -29,6 +30,9 @@ pub enum EditCommand {
         interpolation: Option<CameraInterpolation>,
         #[serde(default)]
         color_slot: Option<u8>,
+        /// Handheld shake and the point to look at. Values left out go back to their defaults.
+        #[serde(default)]
+        motion: Option<CameraMotion>,
     },
     RemoveCamera {
         camera: String,
@@ -508,13 +512,26 @@ impl EditCommand {
                 locked,
                 interpolation,
                 color_slot,
+                motion,
             } => {
                 let index = find_camera(project, camera)?;
                 let track = &mut project.camera_tracks[index];
                 check(
-                    !track.locked || *locked == Some(false) || interpolation.is_none(),
+                    !track.locked
+                        || *locked == Some(false)
+                        || (interpolation.is_none() && motion.is_none()),
                     "the camera is locked",
                 )?;
+                if let Some(motion) = motion {
+                    let finite = motion.look_at.is_none_or(|point| point.is_finite());
+                    check(
+                        finite
+                            && (0.0..=10.0).contains(&motion.shake)
+                            && (0.0..=20.0).contains(&motion.shake_speed),
+                        "shake must be between 0 and 10, and its speed between 0 and 20",
+                    )?;
+                    track.motion = *motion;
+                }
                 if let Some(name) = name {
                     check(!name.trim().is_empty(), "the name is empty")?;
                     track.name.clone_from(name);

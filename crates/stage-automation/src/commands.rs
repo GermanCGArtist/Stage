@@ -7,7 +7,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "Adds a camera with its keyframes. interpolation is Linear, CatmullRom or CubicBezier.",
     ),
     (
-        r#"{"type":"update_camera","camera":"Flyover","name":"Opening","visible":true,"locked":false}"#,
+        r#"{"type":"update_camera","camera":"Flyover","name":"Opening","visible":true,"locked":false,"motion":{"shake":0.4,"look_at":[0,74,0]}}"#,
         "Changes a camera. Also takes interpolation and color_slot.",
     ),
     (

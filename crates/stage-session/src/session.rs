@@ -792,6 +792,7 @@ impl SessionEngine {
     /// Per-frame studio pump: sends non-blocking coalescing seek requests to `AsyncReplayStream`,
     /// polls completed deltas and background meshes, drains budgeted GPU uploads,
     /// updates live `RenderTelemetry`, and builds `RenderFrameParams` with sub-tick interpolation.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_viewport_frame(
         &mut self,
         project: &mut StageProject,

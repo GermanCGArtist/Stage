@@ -334,6 +334,7 @@ impl StageProject {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
+            motion: CameraMotion::default(),
             keyframes: vec![k1, k2, k3],
         }];
         proj.camera_cuts = vec![CameraCut {
@@ -428,7 +429,7 @@ impl StageProject {
                     .find(|t| &t.id == id && !t.keyframes.is_empty())
             })
             .or_else(|| self.camera_tracks.iter().find(|t| !t.keyframes.is_empty()))?;
-        Some((track, evaluate_camera_track(track, time_secs)?))
+        Some((track, evaluate_camera_shot(track, time_secs)?))
     }
 
     /// Evaluates interpolated time-of-day and weather from look keyframes if not manually overridden.
@@ -673,6 +674,7 @@ impl StageProject {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
+            motion: CameraMotion::default(),
             keyframes: vec![
                 CameraKeyframe {
                     id: "kf_101".into(),
@@ -736,6 +738,7 @@ impl StageProject {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CubicBezier,
+            motion: CameraMotion::default(),
             keyframes: vec![
                 CameraKeyframe {
                     id: "kf_201".into(),
@@ -773,6 +776,7 @@ impl StageProject {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
+            motion: CameraMotion::default(),
             keyframes: vec![
                 CameraKeyframe {
                     id: "kf_301".into(),
@@ -1042,7 +1046,63 @@ pub struct CameraTrack {
     pub visible: bool,
     pub locked: bool,
     pub interpolation: CameraInterpolation,
+    #[serde(default)]
+    pub motion: CameraMotion,
     pub keyframes: Vec<CameraKeyframe>,
+}
+
+/// Movement on top of the keyframes of a camera.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CameraMotion {
+    /// Handheld shake, from 0 (off) to 1 (strong) and beyond.
+    pub shake: f32,
+    /// How quickly the shake moves. 1 is a calm hand.
+    pub shake_speed: f32,
+    /// Point in the world that the camera keeps in the middle.
+    pub look_at: Option<Vec3>,
+}
+
+impl Default for CameraMotion {
+    fn default() -> Self {
+        Self {
+            shake: 0.0,
+            shake_speed: 1.0,
+            look_at: None,
+        }
+    }
+}
+
+impl CameraMotion {
+    pub fn is_still(&self) -> bool {
+        self.shake <= 0.0 && self.look_at.is_none()
+    }
+
+    fn apply(&self, camera: &mut EvaluatedCamera, time_secs: f64) {
+        if let Some(way) = self.look_at.map(|point| point - camera.position)
+            && way.length_squared() > 1e-6
+        {
+            let way = way.normalize();
+            // Straight up or down has no direction, so the keyframes keep theirs.
+            if way.x.hypot(way.z) > 1e-4 {
+                camera.yaw_deg = way.x.atan2(-way.z).to_degrees();
+            }
+            camera.pitch_deg = way.y.asin().to_degrees();
+        }
+        if self.shake > 0.0 {
+            let time = time_secs * f64::from(self.shake_speed.max(0.0));
+            // Slow sway with a little tremor. The rates have no common period.
+            let wave = |seed: f64| {
+                let slow = (time * 2.1 + seed * 7.3).sin() + (time * 3.7 + seed * 3.1).sin() * 0.6;
+                let fast = (time * 9.3 + seed * 5.9).sin() * 0.22;
+                (slow + fast) as f32 * self.shake
+            };
+            camera.yaw_deg += wave(1.0) * 0.7;
+            camera.pitch_deg += wave(2.0) * 0.6;
+            camera.roll_deg += wave(3.0) * 0.4;
+            camera.position += Vec3::new(wave(4.0), wave(5.0), wave(6.0)) * 0.03;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1943,6 +2003,9 @@ impl ExportSettings {
             ResolutionPreset::Fhd1080p => (1920, 1080),
             ResolutionPreset::Qhd1440p => (2560, 1440),
             ResolutionPreset::Uhd4k => (3840, 2160),
+            ResolutionPreset::Vertical1080 => (1080, 1920),
+            ResolutionPreset::Vertical4k => (2160, 3840),
+            ResolutionPreset::Square1080 => (1080, 1080),
             ResolutionPreset::Custom => (self.custom_width.max(320), self.custom_height.max(180)),
         }
     }
@@ -2028,17 +2091,31 @@ pub enum ResolutionPreset {
     Fhd1080p,
     Qhd1440p,
     Uhd4k,
+    Vertical1080,
+    Vertical4k,
+    Square1080,
     Custom,
 }
 
 impl ResolutionPreset {
-    pub const ALL: [Self; 4] = [Self::Fhd1080p, Self::Qhd1440p, Self::Uhd4k, Self::Custom];
+    pub const ALL: [Self; 7] = [
+        Self::Fhd1080p,
+        Self::Qhd1440p,
+        Self::Uhd4k,
+        Self::Vertical1080,
+        Self::Vertical4k,
+        Self::Square1080,
+        Self::Custom,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Fhd1080p => "1080p FHD",
             Self::Qhd1440p => "1440p QHD",
             Self::Uhd4k => "4K UHD",
+            Self::Vertical1080 => "Vertical 1080p (9:16)",
+            Self::Vertical4k => "Vertical 4K (9:16)",
+            Self::Square1080 => "Square 1080p (1:1)",
             Self::Custom => "Custom",
         }
     }
@@ -2166,6 +2243,26 @@ fn cubic_bezier_vec3(p0: Vec3, c1: Vec3, c2: Vec3, p3: Vec3, t: f32) -> Vec3 {
 }
 
 /// Evaluates a camera track deterministically at `time_secs` using its interpolation mode.
+impl EvaluatedCamera {
+    /// The point in the middle of the picture that is in focus.
+    pub fn focus_point(&self) -> Vec3 {
+        let (yaw, pitch) = (self.yaw_deg.to_radians(), self.pitch_deg.to_radians());
+        let forward = Vec3::new(
+            yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            -yaw.cos() * pitch.cos(),
+        );
+        self.position + forward * self.focus_distance
+    }
+}
+
+/// What the camera shows: its path with [`CameraMotion`] on top.
+pub fn evaluate_camera_shot(track: &CameraTrack, time_secs: f64) -> Option<EvaluatedCamera> {
+    let mut camera = evaluate_camera_track(track, time_secs)?;
+    track.motion.apply(&mut camera, time_secs);
+    Some(camera)
+}
+
 pub fn evaluate_camera_track(track: &CameraTrack, time_secs: f64) -> Option<EvaluatedCamera> {
     if track.keyframes.is_empty() {
         return None;
@@ -2314,6 +2411,7 @@ mod tests {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
+            motion: CameraMotion::default(),
             keyframes: vec![
                 CameraKeyframe {
                     id: "a".into(),

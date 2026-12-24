@@ -89,6 +89,7 @@ impl StageApp {
         file: Option<PathBuf>,
         place_cameras: bool,
     ) {
+        self.autosave.forget_opening();
         let previous = match self.loading.take().map(|loading| loading.purpose) {
             // The project on screen never got its scene; go back to the one that has it.
             Some(Purpose::Open { previous, .. }) => previous,
@@ -181,6 +182,7 @@ impl StageApp {
                     if self.become_editable() {
                         details.apply(&mut self.project);
                         self.timeline.history.reset(&self.project);
+                        self.autosave.opened(self.timeline.history.document());
                         if let Some(loading) = &mut self.loading {
                             loading.details_applied = true;
                         }
@@ -199,6 +201,13 @@ impl StageApp {
 
     /// Makes the project being opened the current one. False when there is none waiting.
     fn become_editable(&mut self) -> bool {
+        let waiting = self
+            .loading
+            .as_ref()
+            .is_some_and(|loading| matches!(loading.purpose, Purpose::Open { next: Some(_), .. }));
+        if waiting {
+            self.autosave_now();
+        }
         let Some(Loading {
             purpose: Purpose::Open { next, previous, .. },
             ..

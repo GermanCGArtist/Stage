@@ -124,6 +124,7 @@ fn ui_camera_section(
     });
     ui.add_space(4.0);
 
+    let playhead = project.timeline.playhead_secs;
     let Some(track) = project.camera_tracks.get_mut(selected_camera_idx) else {
         ui.label(
             RichText::new("No camera track selected.")
@@ -170,6 +171,33 @@ fn ui_camera_section(
                     }
                 }
             });
+
+            changed |= prop_slider(ui, palette, "Shake", &mut track.motion.shake, 0.0..=3.0, "");
+            if track.motion.shake > 0.0 {
+                let speed = &mut track.motion.shake_speed;
+                changed |= prop_slider(ui, palette, "Shake speed", speed, 0.1..=5.0, "×");
+            }
+            let mut looks = track.motion.look_at.is_some();
+            if ui
+                .checkbox(&mut looks, "Keep looking at a point")
+                .on_hover_text("Starts with the point in focus at the playhead")
+                .changed()
+            {
+                track.motion.look_at = looks
+                    .then(|| stage_types::evaluate_camera_track(track, playhead))
+                    .flatten()
+                    .map(|camera| camera.focus_point());
+                changed = true;
+            }
+            if let Some(point) = &mut track.motion.look_at {
+                ui.horizontal(|ui| {
+                    for (axis, name) in point.as_mut().iter_mut().zip(["X ", "Y ", "Z "]) {
+                        changed |= ui
+                            .add(egui::DragValue::new(axis).speed(0.25).prefix(name))
+                            .changed();
+                    }
+                });
+            }
 
             if track.keyframes.is_empty() {
                 return;

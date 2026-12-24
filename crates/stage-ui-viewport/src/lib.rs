@@ -9,7 +9,7 @@ use eframe::egui::{
 use glam::Vec3;
 use stage_types::{
     CameraPose, CameraTrack, EvaluatedCamera, FlyCamState, PreviewMode, RenderMode, StageProject,
-    eval_time_remap_norm, evaluate_camera_track,
+    eval_time_remap_norm, evaluate_camera_shot,
 };
 
 use stage_session::session::SessionEngine;
@@ -18,6 +18,8 @@ use stage_ui::{self as theme, Palette, rgba, with_alpha};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafeFrameMode {
     Off,
+    /// The format chosen for the export.
+    Export,
     Aspect16x9,
     Aspect21x9,
 }
@@ -26,6 +28,7 @@ impl SafeFrameMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Off => "Safe frame off",
+            Self::Export => "Export frame",
             Self::Aspect16x9 => "Safe frame 16:9",
             Self::Aspect21x9 => "Safe frame 21:9",
         }
@@ -33,7 +36,8 @@ impl SafeFrameMode {
 
     pub fn next(self) -> Self {
         match self {
-            Self::Off => Self::Aspect16x9,
+            Self::Off => Self::Export,
+            Self::Export => Self::Aspect16x9,
             Self::Aspect16x9 => Self::Aspect21x9,
             Self::Aspect21x9 => Self::Off,
         }
@@ -131,7 +135,7 @@ impl Default for ViewportState {
             show_splines: false,
             show_frustum: false,
             show_thirds: true,
-            safe_frame: SafeFrameMode::Aspect16x9,
+            safe_frame: SafeFrameMode::Export,
         }
     }
 }
@@ -184,7 +188,7 @@ impl ViewportState {
         if !self.timeline_camera
             && let Some(id) = &self.preview_track_id
             && let Some(track) = project.camera_tracks.iter().find(|track| &track.id == id)
-            && let Some(eval) = evaluate_camera_track(track, time)
+            && let Some(eval) = evaluate_camera_shot(track, time)
         {
             return Some((track, eval));
         }
@@ -627,9 +631,14 @@ pub fn show_viewport(
         painter.rect_filled(rect, CornerRadius::ZERO, palette.bg);
     }
 
-    // 3. Safe Frames (16:9 / 21:9) & Rule-of-Thirds Guides
+    // 3. Safe Frames & Rule-of-Thirds Guides
     let guide_rect = match state.safe_frame {
         SafeFrameMode::Off => rect,
+        // The view angle is vertical, so at full height this is exactly what gets exported.
+        SafeFrameMode::Export => {
+            let (width, height) = project.export.dimensions();
+            fit_aspect_rect(rect, width as f32 / height as f32)
+        }
         SafeFrameMode::Aspect16x9 => fit_aspect_rect(rect.shrink(14.0), 16.0 / 9.0),
         SafeFrameMode::Aspect21x9 => fit_aspect_rect(rect.shrink(14.0), 21.0 / 9.0),
     };

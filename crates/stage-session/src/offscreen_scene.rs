@@ -13,7 +13,7 @@ use stage_replay::{EntitySnapshot, VirtualTimelinePlayer};
 use stage_types::{
     CameraPose, CameraTrack, ClipSourceKind, EvaluatedCamera, ExportSettings, LensEffects,
     LookPresetKind, LookSettings, RenderMode, SceneVisibility, SkyPreset, StageProject,
-    TonemapperKind, VisualStyle, evaluate_camera_track, output_time_to_replay_tick,
+    TonemapperKind, VisualStyle, evaluate_camera_shot, output_time_to_replay_tick,
 };
 use stage_world::{SavedWorld, WorldMeshManager};
 
@@ -192,7 +192,7 @@ impl FrameAdjustments {
     ) -> Option<(&'a CameraTrack, EvaluatedCamera)> {
         let chosen = self.camera.and_then(|index| {
             let track = project.camera_tracks.get(index)?;
-            Some((track, evaluate_camera_track(track, time)?))
+            Some((track, evaluate_camera_shot(track, time)?))
         });
         chosen.or_else(|| project.active_camera_at(time))
     }

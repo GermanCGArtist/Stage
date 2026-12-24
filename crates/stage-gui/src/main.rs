@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod automation;
+mod autosave;
 mod benchmark;
 mod cli;
 mod editing;
@@ -19,6 +20,7 @@ use std::sync::mpsc;
 use std::time::{Instant, SystemTime};
 
 use automation::Automation;
+use autosave::Autosave;
 use cli::{CaptureWhen, CliArgs, parse_cli_args};
 use final_preview::FinalPreview;
 use layout::{PanelId, Workspace};
@@ -84,6 +86,7 @@ struct StageApp {
     export_state: ExportModalState,
     render: QueueView,
     automation: Automation,
+    autosave: Autosave,
     show_mub_modal: bool,
     mub_modal_state: MubImportModalState,
     show_minimap: bool,
@@ -157,6 +160,12 @@ impl StageApp {
         let preferences = PreferenceStore::load();
         let theme = cli.theme.unwrap_or_else(|| preferences.saved().theme());
         let automation = Automation::new(preferences.saved().automation, cli.automation);
+        // Scripted runs neither leave nor offer copies.
+        let interactive = cli.screenshot_path.is_none() && cli.benchmark.is_none();
+        let autosave = Autosave::start(
+            (stage_types::paths::config_dir().filter(|_| interactive))
+                .map(|folder| folder.join("autosave")),
+        );
         let mut app = Self {
             project: StageProject::demo_citadel(),
             project_file_path: None,
@@ -185,6 +194,7 @@ impl StageApp {
             export_state: ExportModalState::default(),
             render: QueueView::new(cli.open_render_queue),
             automation,
+            autosave,
             show_mub_modal: cli.open_mub_modal,
             mub_modal_state: MubImportModalState::default(),
             show_minimap: false,
@@ -323,6 +333,7 @@ impl StageApp {
         self.project.save_to_file(path)?;
         self.project_file_path = Some(path.to_owned());
         self.file_seen = self.file_state();
+        self.autosave_now();
         Ok(())
     }
 
@@ -968,6 +979,7 @@ impl eframe::App for StageApp {
             let current = self.current_preferences();
             self.preferences.flush(&current);
         }
+        self.autosave_now();
         self.shutdown();
     }
 
@@ -987,6 +999,7 @@ impl eframe::App for StageApp {
 
         self.poll_automation(ctx);
         self.poll_render_queue(ctx);
+        self.autosave(ctx);
 
         let palette = Palette::for_preset(self.theme);
         theme::paint_dot_grid_backdrop(ctx, &palette);
@@ -1363,6 +1376,7 @@ impl eframe::App for StageApp {
         self.updater.show(ctx);
         self.show_render_queue(ctx, &palette);
         self.show_preferences_window(ctx, &palette);
+        self.show_recovery(ctx, &palette);
         self.sync_preferences(ctx);
 
         // 8. Interactive World Minimap (click-to-teleport)

@@ -1,6 +1,7 @@
 use crate::{
-    CameraCut, CameraInterpolation, CameraKeyframe, CameraPose, CameraTrack, EasingKind,
-    StageProject, TimelineConfig, eval_time_remap_norm, evaluate_camera_track,
+    CameraCut, CameraInterpolation, CameraKeyframe, CameraMotion, CameraPose, CameraTrack,
+    EasingKind, StageProject, TimelineConfig, eval_time_remap_norm, evaluate_camera_shot,
+    evaluate_camera_track,
 };
 
 impl TimelineConfig {
@@ -49,18 +50,36 @@ impl StageProject {
             visible: true,
             locked: false,
             interpolation: CameraInterpolation::CatmullRom,
+            motion: CameraMotion::default(),
             keyframes: Vec::new(),
         });
         self.capture_camera_key(index, pose);
         index
     }
 
-    pub fn capture_camera_key(&mut self, track_index: usize, pose: CameraPose) -> Option<usize> {
+    pub fn capture_camera_key(
+        &mut self,
+        track_index: usize,
+        mut pose: CameraPose,
+    ) -> Option<usize> {
         let time_secs = self.timeline.snap_time(self.timeline.playhead_secs);
         let tolerance = self.timeline.frame_duration() * 0.5;
         let track = self.camera_tracks.get_mut(track_index)?;
         if track.locked {
             return None;
+        }
+        // Someone who follows the shot keeps its path, without the shake of this moment.
+        if !track.motion.is_still()
+            && let Some(shot) = evaluate_camera_shot(track, time_secs).map(CameraPose::from)
+            && shot.position.distance(pose.position) < 1e-3
+            && (shot.yaw_deg - pose.yaw_deg).abs() < 1e-2
+            && (shot.pitch_deg - pose.pitch_deg).abs() < 1e-2
+            && let Some(path) = evaluate_camera_track(track, time_secs)
+        {
+            pose = CameraPose {
+                fov_deg: pose.fov_deg,
+                ..path.into()
+            };
         }
 
         if let Some((index, key)) = track
@@ -335,6 +354,27 @@ mod tests {
             roll_deg: 0.0,
             fov_deg: 68.0,
         }
+    }
+
+    #[test]
+    fn a_shaking_camera_looks_at_its_point_and_keeps_its_path() {
+        let mut project = StageProject::demo_citadel();
+        project.camera_cuts.clear();
+        project.timeline.playhead_secs = 7.0;
+        let target = glam::Vec3::new(0.0, 74.0, 0.0);
+        project.camera_tracks[0].motion.look_at = Some(target);
+        let camera = project.active_camera_at(7.0).unwrap().1;
+        let forward = (camera.focus_point() - camera.position).normalize();
+        assert!(forward.dot((target - camera.position).normalize()) > 0.9999);
+
+        project.camera_tracks[0].motion.shake = 1.0;
+        let before = evaluate_camera_track(&project.camera_tracks[0], 7.0).unwrap();
+        let shot = project.active_camera_at(7.0).unwrap().1;
+        assert_ne!(shot.position, before.position);
+        let key = project.capture_camera_key(0, shot.into()).unwrap();
+        let saved = &project.camera_tracks[0].keyframes[key];
+        assert_eq!(saved.position, before.position);
+        assert_eq!(saved.yaw_deg, before.yaw_deg);
     }
 
     #[test]
