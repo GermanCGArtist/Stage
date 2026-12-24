@@ -149,12 +149,36 @@ impl Source {
         {
             return (data, true, HashSet::new());
         }
+        // Read a normal region once. Large/custom files retain the seek-based path.
+        let bytes = file
+            .metadata()
+            .ok()
+            .filter(|m| m.len() <= 32 << 20)
+            .and_then(|_| {
+                let mut bytes = Vec::new();
+                File::open(file)
+                    .ok()?
+                    .take(32 << 20)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                Some(bytes)
+            });
         let mut data = vec![Column::default(); locs.len() * 64];
         let failures = self.pool.install(|| {
             data.par_chunks_mut(64)
                 .zip(locs)
                 .map_init(RegionFiles::default, |files, (out, &loc)| {
-                    match self.world.read(loc, &self.states, files) {
+                    let chunk = if let Some(bytes) = &bytes {
+                        self.world.read_from(
+                            loc,
+                            &self.states,
+                            file,
+                            &mut std::io::Cursor::new(bytes),
+                        )
+                    } else {
+                        self.world.read(loc, &self.states, files)
+                    };
+                    match chunk {
                         Ok(c) => {
                             for (i, s) in out.iter_mut().enumerate() {
                                 *s = Column::sample(
@@ -581,31 +605,42 @@ impl Horizon {
                     }
                 }
             }
-            for (_, key, path) in regions {
-                let tile = match source.tile(
-                    key,
-                    path,
-                    view,
-                    &skip,
-                    old.get(&key).copied(),
-                    external.contains(&key),
-                ) {
-                    Ok(Some(t)) => t,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        tracing::warn!("region {key:?}: {e}");
-                        Tile {
-                            key,
-                            mesh: None,
-                            meta: Meta {
-                                failed: 1,
-                                ..Default::default()
-                            },
-                        }
+            // Bound outstanding region buffers and keep blocking sends off Rayon workers.
+            for batch in regions.chunks(4) {
+                let tiles = source.pool.install(|| {
+                    batch
+                        .par_iter()
+                        .filter_map(|&(_, key, path)| {
+                            let tile = match source.tile(
+                                key,
+                                path,
+                                view,
+                                &skip,
+                                old.get(&key).copied(),
+                                external.contains(&key),
+                            ) {
+                                Ok(Some(t)) => t,
+                                Ok(None) => return None,
+                                Err(e) => {
+                                    tracing::warn!("region {key:?}: {e}");
+                                    Tile {
+                                        key,
+                                        mesh: None,
+                                        meta: Meta {
+                                            failed: 1,
+                                            ..Default::default()
+                                        },
+                                    }
+                                }
+                            };
+                            Some(tile)
+                        })
+                        .collect::<Vec<_>>()
+                });
+                for tile in tiles {
+                    if tx.send(tile).is_err() {
+                        return;
                     }
-                };
-                if tx.send(tile).is_err() {
-                    break;
                 }
             }
         });

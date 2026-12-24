@@ -39,6 +39,10 @@ Choose the save root for the Overworld, or its `DIM-1` or `DIM1` folder for the 
 
 The viewport streams terrain on a background scheduler. It prioritizes nearby chunks and pauses when too much geometry is waiting for upload. Low CPU usage can be normal when the GPU or the OptiX acceleration builder is busy. The chunk progress bar tracks decoded terrain. Mesh generation and uploads can continue after that count reaches its target.
 
+Choose **World → Whole Saved World** in the inspector to request every generated region of the attached dimension. This sets the full-detail distance to 16 chunks and enables LODs. Change the render distance to return to a smaller view. With those settings, Stage retains a one-chunk transition ring, uses 2–4 block surface cells through 64 chunks and meshes exposed 8–16 block voxels through 256 chunks. Beyond that, complete groups of chunks merge into progressively larger surface cells. Sparse edges retain finer cells. Distant meshes approximate materials, lighting and shape. Small features and caves can disappear. All selected meshes must fit on the GPU.
+
+Stage caches compressed terrain samples under `%LOCALAPPDATA%\Stage\terrain` on Windows. Set `STAGE_TERRAIN_CACHE` to choose another folder. Cache files are disposable and have no automatic size limit. Stage checks region headers, size, modification time and block mappings when loading. Reopen the save after editing it externally.
+
 On compute-capable devices Stage batches full-detail cube faces and ambient occlusion on the GPU. CPU workers merge faces, process custom models and lighting, and generate distant LODs. They also take over when the compute queue fills. Set `STAGE_CPU_MESHING=1` before launch to compare CPU-only meshing. Unset the variable to restore automatic GPU selection. Offline export uses the synchronous CPU mesher.
 
 To measure loading at radius 64 with a local Java save, run the following in PowerShell with `STAGE_CPU_MESHING` unset.
@@ -53,10 +57,10 @@ The benchmark runs CPU, hybrid, hybrid, CPU with a simulated 16 ms consumer. Com
 For an end-to-end OptiX measurement, use the native viewport benchmark on Windows.
 
 ```powershell
-cargo run --locked --release -p stage-gui --features optix-cuda -- --world "$env:STAGE_BENCH_WORLD" --benchmark-viewport target/viewport.json
+cargo run --locked --release -p stage-gui --features optix-cuda -- --world "$env:STAGE_BENCH_WORLD" --benchmark-radius 256 --benchmark-viewport target/viewport.json
 ```
 
-Stage opens a real window at radius 64 with the default 32-chunk full-detail ring. Timing starts when the save opens, after graphics initialization. The report records the first path-traced preview, when streaming drains, and when the viewport displays the final scene revision. The window closes after a framebuffer readback. Only timings and counters are saved. Compare runs with `success=true`, matching chunk counts and matching viewport sizes. The final frame is the first sample of the loaded scene, before progressive refinement. Worker and UI timings overlap.
+This opens a real window at radius 256 with a 16-chunk full-detail ring. Omitting `--benchmark-radius` selects 64 chunks. For a populated test radius, run `python scripts/viewport_stress.py` once and use `--world target/viewport-stress`. This creates about 1.3 GiB of synthetic Anvil data. Use a fresh cache folder for a cold run and reuse it for a warm run. Timing starts when the save opens, after graphics initialization. The report records the first path-traced preview, when streaming drains, and when the viewport displays the final scene revision. The window closes after a framebuffer readback. Only timings and counters are saved. Compare runs with `success=true`, matching chunk counts and matching viewport sizes. The final frame is the first sample of the loaded scene, before progressive refinement. Worker and UI timings overlap.
 
 The viewport keeps terrain geometry on the active rendering backend. Switching between path tracing and raster or hybrid ray tracing rebuilds meshes from resident columns in the background. The version badge and `stage --version --verbose` include a Git revision when built from a checkout.
 
