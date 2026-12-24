@@ -1,0 +1,32 @@
+name: Metal path tracer
+
+# The normal checks build without metal-pt, so shader errors would only show up in a release.
+on:
+  push:
+    paths:
+      - 'crates/stage-metal/**'
+      - 'crates/stage-render/native/**'
+      - 'crates/stage-render/src/path_tracing.rs'
+      - '.github/workflows/metal.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  metal:
+    name: Build & Test (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Compile shaders and bridge
+        run: cargo clippy --locked -p stage-metal --features metal-pt --all-targets -- -D warnings
+      - name: Render test scenes
+        run: cargo test --locked -p stage-metal --features metal-pt -- --nocapture
