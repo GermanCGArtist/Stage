@@ -46,6 +46,8 @@ const SHADOW_CASCADE_COUNT: usize = SHADOW_EXTENTS.len();
 const ATLAS_MIP_LEVELS: u32 = 5;
 /// Most samples per pixel that offscreen rendering accepts.
 pub const MAX_FRAME_SAMPLES: u32 = 64;
+/// Depth of field may need more than that.
+const MAX_LENS_SAMPLES: u32 = 160;
 const BLOOM_LEVELS: usize = 8;
 /// The coarsest bloom level is about this many pixels high at every output size.
 const BLOOM_COARSEST_HEIGHT: u32 = 16;
@@ -235,6 +237,15 @@ fn lens_point(index: u32, radius: f32) -> [f32; 2] {
     [distance * cos, distance * sin]
 }
 
+/// Samples for a blur without separate ghosts of the far distance. `spread` is how far the lens
+/// moves it, as the tangent of the angle.
+fn lens_samples(spread: f32, fov_deg: f32, height: u32) -> u32 {
+    let radius = spread * height as f32 * 0.5 / (fov_deg.to_radians() * 0.5).tan();
+    // About three pixels between two samples.
+    let wanted = std::f32::consts::PI * radius * radius / 9.0;
+    (wanted as u32).clamp(8, MAX_LENS_SAMPLES)
+}
+
 /// Moves the camera to a point of the lens opening while the focus plane stays where it is.
 fn lens_shift([right, up]: [f32; 2], focus: f32) -> Mat4 {
     let mut shift = Mat4::from_translation(Vec3::new(-right, -up, 0.0));
@@ -246,6 +257,15 @@ fn lens_shift([right, up]: [f32; 2], focus: f32) -> Mat4 {
 #[cfg(test)]
 mod lens_tests {
     use super::*;
+
+    #[test]
+    fn a_stronger_blur_gets_more_samples() {
+        assert_eq!(lens_samples(0.0001, 68.0, 1080), 8);
+        let medium = lens_samples(0.35 / 2.8 / 18.0, 68.0, 1080);
+        assert!((9..MAX_LENS_SAMPLES).contains(&medium), "{medium}");
+        assert!(lens_samples(0.35 / 2.8 / 18.0, 68.0, 2160) > medium);
+        assert_eq!(lens_samples(0.1, 68.0, 1080), MAX_LENS_SAMPLES);
+    }
 
     #[test]
     fn only_the_focus_plane_stays_sharp() {
@@ -3074,7 +3094,11 @@ impl StageRenderer {
         height: u32,
         frame: &RenderFrameParams,
     ) {
-        let count = frame.samples.clamp(1, MAX_FRAME_SAMPLES);
+        let lens = frame.look.path_tracer.lens_radius();
+        let count = (frame.samples.clamp(1, MAX_FRAME_SAMPLES)).max(lens.map_or(1, |radius| {
+            let focus = frame.look.path_tracer.dof_focal_distance;
+            lens_samples(radius / focus, frame.camera.fov_deg, height)
+        }));
         for index in 0..count {
             let (camera, time_secs) = frame
                 .shutter
@@ -3089,7 +3113,7 @@ impl StageRenderer {
                 } else {
                     [halton(index + 1, 2) - 0.5, halton(index + 1, 3) - 0.5]
                 },
-                lens: match frame.look.path_tracer.lens_radius() {
+                lens: match lens {
                     Some(radius) if count > 1 => lens_point(index, radius),
                     _ => [0.0; 2],
                 },

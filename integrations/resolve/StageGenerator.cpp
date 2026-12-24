@@ -1589,7 +1589,7 @@ OfxStatus dispatch(const char* action, const void* handle, OfxPropertySetHandle 
 }
 
 void set_host(OfxHost* supplied_host) { host = supplied_host; }
-OfxPlugin plugin = {kOfxImageEffectPluginApi, 1, "com.stage.resolve.generator", 1, 3, set_host, dispatch};
+OfxPlugin plugin = {kOfxImageEffectPluginApi, 1, "com.stage.resolve.generator", 1, 4, set_host, dispatch};
 }
 
 BOOL WINAPI DllMain(HINSTANCE dll, DWORD reason, LPVOID) {
