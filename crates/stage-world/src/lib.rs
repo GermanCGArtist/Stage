@@ -2,6 +2,7 @@
 //! generator, and background mesh scheduler.
 
 mod anvil;
+mod budget;
 pub mod dh_lod;
 mod horizon;
 mod lighting;
@@ -307,6 +308,126 @@ mod tests {
         store.keep_unloaded_chunks = false;
         assert!(store.unload_chunk(0, 0));
         assert!(!store.contains_chunk(0, 0));
+    }
+
+    /// Bumpy terrain, so full detail costs far more than an LOD.
+    fn rough_world(radius: i32, distant_horizons_lods: bool) -> WorldMeshManager {
+        let settings = WorldRenderSettings {
+            render_distance_chunks: radius as u32,
+            near_detail_chunks: radius as u32,
+            keep_unloaded_chunks: true,
+            distant_horizons_lods,
+            lod_quality: 2,
+            vram_budget_mb: 4096,
+            ram_budget_mb: 4096,
+            worker_threads: 4,
+            shadow_resolution: 2048,
+            msaa_samples: 1,
+        };
+        let mut mgr = WorldMeshManager::new(synthetic_registry(), settings);
+        for cx in -radius..=radius {
+            for cz in -radius..=radius {
+                let mut chunk = flat_chunk(cx, cz, 2, 1);
+                for i in 0..256 {
+                    if (i % 16 + i / 16) % 2 == 0 {
+                        chunk.sections[0].set_block(i % 16, 3, i / 16, 1);
+                    }
+                }
+                mgr.insert_chunk(chunk);
+            }
+        }
+        mgr
+    }
+
+    #[test]
+    fn mesh_budget_simplifies_far_chunks_and_keeps_every_chunk() {
+        let mut mgr = rough_world(8, true);
+        let full: usize = mgr
+            .flush_sync(Vec3::ZERO)
+            .uploads
+            .iter()
+            .map(|u| u.estimated_gpu_bytes())
+            .sum();
+        assert_eq!(mgr.stats().full_meshes, 17 * 17);
+
+        let mut mgr = rough_world(8, true);
+        mgr.set_mesh_budget(full / 2);
+        let updates = mgr.flush_sync(Vec3::ZERO);
+        let keys: hashbrown::HashSet<_> = updates.uploads.iter().map(|u| (u.cx, u.cz)).collect();
+        assert_eq!(keys.len(), 17 * 17, "no holes");
+        assert_eq!(
+            updates.uploads.len(),
+            17 * 17,
+            "replaced meshes are not uploaded"
+        );
+        let bytes: usize = updates
+            .uploads
+            .iter()
+            .map(|u| u.estimated_gpu_bytes())
+            .sum();
+        assert!(bytes <= full / 2, "{bytes} of {full}");
+        assert_eq!(bytes, mgr.stats().vram_estimated_bytes);
+        assert!(updates.uploads.iter().any(|u| u.kind == MeshKind::Full));
+        for u in &updates.uploads {
+            // The nearest chunks are the last to lose detail.
+            if u.cx.abs().max(u.cz.abs()) <= 2 {
+                assert_eq!(u.kind, MeshKind::Full);
+            }
+        }
+        // Exports never bring detail back, so a level cannot flicker between frames.
+        mgr.set_mesh_budget(full * 4);
+        assert!(mgr.flush_sync(Vec3::ZERO).is_empty());
+    }
+
+    #[test]
+    fn mesh_budget_without_lods_shortens_the_view() {
+        let mut mgr = rough_world(8, false);
+        mgr.flush_sync(Vec3::ZERO);
+        let full = mgr.stats().vram_estimated_bytes;
+        mgr.set_mesh_budget(full / 2);
+        let updates = mgr.flush_sync(Vec3::ZERO);
+        assert!(!updates.removals.is_empty());
+        assert!(mgr.stats().vram_estimated_bytes <= full / 2);
+        assert_eq!(mgr.stats().lod_meshes, 0);
+    }
+
+    #[test]
+    fn live_detail_returns_with_a_larger_budget_and_lost_meshes_are_sent_again() {
+        fn settle(mgr: &mut WorldMeshManager) -> Vec<ChunkMeshUpload> {
+            let start = std::time::Instant::now();
+            let mut uploads = Vec::new();
+            loop {
+                uploads.extend(mgr.schedule_and_poll(Vec3::ZERO, 256).uploads);
+                if !mgr.has_pending_work() {
+                    return uploads;
+                }
+                assert!(start.elapsed().as_secs() < 30);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let mut mgr = rough_world(8, true);
+        settle(&mut mgr);
+        let full = mgr.stats().vram_estimated_bytes;
+        assert!(mgr.set_mesh_budget(full / 3));
+        settle(&mut mgr);
+        let reduced = mgr.stats();
+        assert!(reduced.vram_estimated_bytes <= full / 3);
+        assert!(reduced.detail_level > 0 && reduced.lod_meshes > 0);
+        assert!(
+            reduced.vram_estimated_bytes >= full / 6,
+            "the budget is used"
+        );
+        assert!(settle(&mut mgr).is_empty(), "stable under the same budget");
+
+        mgr.restore_meshes(&[(0, 0, MeshKind::Full), (1, 0, MeshKind::Lod(8))]);
+        let again = settle(&mut mgr);
+        assert_eq!(again.len(), 1, "an outdated kind is not lost");
+        assert_eq!((again[0].cx, again[0].cz), (0, 0));
+
+        assert!(mgr.set_mesh_budget(full * 2));
+        settle(&mut mgr);
+        assert_eq!(mgr.stats().detail_level, 0);
+        assert_eq!(mgr.stats().vram_estimated_bytes, full);
     }
 
     #[test]

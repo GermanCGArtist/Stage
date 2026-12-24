@@ -135,6 +135,12 @@ void metal_pt_remove_chunk(StageMetalPtContext* ctx, int32_t cx, int32_t cz);
 
 void metal_pt_clear_chunks(StageMetalPtContext* ctx);
 
+// Bytes held by chunk geometry, and bytes left in the recommended working set.
+int32_t metal_pt_memory(
+    StageMetalPtContext* ctx,
+    uint64_t* out_geometry,
+    uint64_t* out_free);
+
 int32_t metal_pt_build_ias(
     StageMetalPtContext* ctx,
     char* err_buf,

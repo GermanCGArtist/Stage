@@ -92,6 +92,8 @@ struct ChunkLayerGas {
     // replacing or removing a layer whose compaction is still pending.
     ChunkLayerGas** batch_slot = nullptr;
     size_t build_bytes = 0;
+    size_t face_bytes = 0;
+    size_t gas_bytes = 0; // shrinks when the pending compaction finishes
     // All operations for a layer are ordered on this context's stream.
     // On devices without CUDA memory pools, keep ordinary allocations.
     cudaStream_t allocation_stream = nullptr;
@@ -118,6 +120,8 @@ struct ChunkLayerGas {
         }
         release(d_faces);
         release(d_gas);
+        face_bytes = 0;
+        gas_bytes = 0;
         handle = 0;
     }
 };
@@ -348,6 +352,7 @@ static int32_t finish_builds(StageNvPtContext* ctx, char* err_buf, size_t err_ca
         }
         layer->release(layer->d_gas);
         layer->d_gas = dst;
+        layer->gas_bytes = sizes[i];
         layer->handle = compacted;
     }
     ctx->build_count = 0;
@@ -369,6 +374,7 @@ static int32_t build_layer_gas(
     const size_t ibytes = (size_t)mesh.face_count * 6 * sizeof(uint32_t);
     out.allocation_stream = ctx->use_pool ? ctx->stream : nullptr;
     CHECK_CUDA(out.allocate(out.d_faces, fbytes));
+    out.face_bytes = fbytes;
     // The BVH stores its own triangles, so its inputs share one scratch buffer.
     // Copies and builds run in order on the stream and never overlap.
     if (ensure_cap(ctx->d_chunk_in, ctx->chunk_in_cap, pbytes + ibytes, err_buf, err_cap) != 0)
@@ -431,6 +437,7 @@ static int32_t build_layer_gas(
     }
     out.build_bytes = sizes.outputSizeInBytes;
     CHECK_CUDA(out.allocate(out.d_gas, out.build_bytes));
+    out.gas_bytes = out.build_bytes;
     OptixAccelEmitDesc emit{};
     emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
     emit.result = ctx->d_chunk_size + ctx->build_count * sizeof(uint64_t);
@@ -1090,6 +1097,28 @@ extern "C" void nv_pt_remove_chunk(StageNvPtContext* ctx, int32_t cx, int32_t cz
         ctx->emissives_dirty = true;
         ctx->accum_samples = 0;
     }
+}
+
+extern "C" int32_t nv_pt_memory(StageNvPtContext* ctx, uint64_t* out_geometry, uint64_t* out_free) {
+    if (!ctx || !out_geometry || !out_free) return -1;
+    uint64_t geometry = 0;
+    for (const auto& kv : ctx->chunks)
+        for (const auto& layer : kv.second.layers) geometry += layer.face_bytes + layer.gas_bytes;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return -1;
+    // The pool keeps freed chunks for the next upload, so they count as free.
+    int device = 0;
+    cudaMemPool_t pool = nullptr;
+    uint64_t reserved = 0, used = 0;
+    if (ctx->use_pool && cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetMemPool(&pool, device) == cudaSuccess &&
+        cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) == cudaSuccess &&
+        cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used) == cudaSuccess &&
+        reserved > used)
+        free_b += (size_t)(reserved - used);
+    *out_geometry = geometry;
+    *out_free = free_b;
+    return 0;
 }
 
 extern "C" void nv_pt_clear_chunks(StageNvPtContext* ctx) {

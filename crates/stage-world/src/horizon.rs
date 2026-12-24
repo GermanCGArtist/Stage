@@ -1,6 +1,7 @@
 //! Stream saved terrain outside the decoded chunk store in bounded region batches.
 use crate::{
     anvil::{ChunkKey, ChunkLocation, RegionFiles, SavedChunk, SavedWorld, StateIds, distance},
+    budget::{detail_distance, rescaled},
     manager::WorldMeshUpdates,
     mesher::{ChunkMeshUpload, MeshKind, TerrainVertex},
     saved_terrain::SavedTerrain,
@@ -213,8 +214,9 @@ impl Source {
 const KIND: MeshKind = MeshKind::Lod(16);
 // Reserve upload IDs outside Minecraft's +/-1,875,000 chunk world border.
 // Geometry and culling bounds remain in actual world space.
+const REGION_IDS: i32 = 8_000_000;
 fn upload_id((x, z): ChunkKey) -> ChunkKey {
-    (8_000_000 + x, z)
+    (REGION_IDS + x, z)
 }
 fn step(d: u32) -> usize {
     match d {
@@ -346,8 +348,10 @@ struct Meta {
     indices: usize,
     hit: bool,
     failed: usize,
+    level: u8,
 }
-type View = (ChunkKey, u32, u32);
+/// Camera chunk, inner radius, outer radius and detail level of the budget.
+type View = (ChunkKey, u32, u32, u8);
 struct Tile {
     key: ChunkKey,
     meta: Meta,
@@ -370,7 +374,7 @@ impl Source {
             return Ok(None);
         }
         region.read_exact(&mut header)?;
-        let (center, inner, radius) = view;
+        let (center, inner, radius, level) = view;
         let mut locs = Vec::new();
         let mut sizes = Vec::new();
         for (i, w) in header[..4096].as_chunks::<4>().0.iter().enumerate() {
@@ -386,7 +390,7 @@ impl Source {
                 sectors: w[3],
             });
             sizes.push(if d > inner && d <= radius && !skip.contains(&k) {
-                step(d)
+                step(detail_distance(d, level))
             } else {
                 0
             });
@@ -403,7 +407,8 @@ impl Source {
         {
             return Ok(Some(Tile {
                 key,
-                meta,
+                // The same cells are current at the new level too.
+                meta: Meta { level, ..meta },
                 mesh: None,
             }));
         }
@@ -493,6 +498,7 @@ impl Source {
             bytes: mesh.estimated_gpu_bytes(),
             vertices: mesh.total_vertices(),
             indices: mesh.total_indices(),
+            level,
         };
         Ok(Some(Tile {
             key,
@@ -518,6 +524,24 @@ impl Horizon {
     pub fn active(&self) -> bool {
         self.pending.is_some()
     }
+    /// Size of the resident regions once they are rebuilt at `level`.
+    pub fn projected_bytes(&self, level: u8) -> usize {
+        self.resident
+            .values()
+            .map(|m| rescaled(m.bytes, m.level, level))
+            .sum()
+    }
+    /// Loads a region again that the GPU lost. Returns false for ordinary chunk keys.
+    pub fn forget(&mut self, (cx, cz): ChunkKey) -> bool {
+        if cx < REGION_IDS / 2 {
+            return false;
+        }
+        if let Some(meta) = self.resident.get_mut(&(cx - REGION_IDS, cz)) {
+            meta.signature = 0;
+            self.view = None;
+        }
+        true
+    }
     pub fn hits(&self) -> usize {
         self.resident.values().filter(|m| m.hit).count()
     }
@@ -540,9 +564,9 @@ impl Horizon {
             return;
         }
         if self.pending.is_some()
-            && self
-                .view
-                .is_some_and(|v| v.1 == view.1 && v.2 == view.2 && distance(v.0, view.0) < 4)
+            && self.view.is_some_and(|v| {
+                v.1 == view.1 && v.2 == view.2 && v.3 == view.3 && distance(v.0, view.0) < 4
+            })
         {
             return;
         }
@@ -568,7 +592,7 @@ impl Horizon {
         let (tx, rx) = bounded(2);
         self.pending = Some(rx);
         std::thread::spawn(move || {
-            let (center, inner, radius) = view;
+            let (center, inner, radius, _) = view;
             if inner >= radius {
                 return;
             }

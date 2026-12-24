@@ -12,6 +12,7 @@ use stage_replay::{BlockUpdate, DecodedChunk, ReplayFrameDelta};
 use stage_types::{RenderTelemetry, WorldRenderSettings};
 
 use crate::anvil::SavedWorld;
+use crate::budget::{self, DetailBudget};
 use crate::lod::mesh_chunk_lod;
 use crate::mesher::{ChunkMeshUpload, MeshKind, mesh_chunk_full};
 use crate::saved_terrain::SavedTerrain;
@@ -28,6 +29,20 @@ impl WorldMeshUpdates {
     pub fn is_empty(&self) -> bool {
         self.uploads.is_empty() && self.removals.is_empty()
     }
+
+    /// Adds a later batch and drops uploads it replaces, so they never reach the GPU.
+    fn supersede(&mut self, later: Self) {
+        let gone: hashbrown::HashSet<_> = later
+            .removals
+            .iter()
+            .copied()
+            .chain(later.uploads.iter().map(|u| (u.cx, u.cz, u.kind)))
+            .collect();
+        self.uploads
+            .retain(|u| !gone.contains(&(u.cx, u.cz, u.kind)));
+        self.removals.extend(later.removals);
+        self.uploads.extend(later.uploads);
+    }
 }
 
 /// Live streaming & memory telemetry reported by [`WorldMeshManager`].
@@ -42,6 +57,8 @@ pub struct WorldStats {
     pub vram_estimated_bytes: usize,
     pub total_vertices: usize,
     pub total_indices: usize,
+    /// Detail steps given up to fit the GPU budget (0 = the detail chosen in the settings).
+    pub detail_level: u8,
 }
 
 impl WorldStats {
@@ -156,6 +173,9 @@ pub struct WorldMeshManager {
     saved_terrain: Option<SavedTerrain>,
     registry: Arc<BlockRegistryVisuals>,
     settings: WorldRenderSettings,
+    budget: DetailBudget,
+    /// Detail was restored at the end of a poll, so another poll has to load it.
+    detail_restored: bool,
     mesh_pool: Arc<rayon::ThreadPool>,
     uploaded: HashMap<(i32, i32), UploadedMeshRecord>,
     mesh_totals: WorldStats,
@@ -182,6 +202,8 @@ impl WorldMeshManager {
             horizon: Default::default(),
             registry,
             settings,
+            budget: DetailBudget::default(),
+            detail_restored: false,
             mesh_pool: build_mesh_pool(),
             uploaded: HashMap::new(),
             mesh_totals: WorldStats::default(),
@@ -328,10 +350,101 @@ impl WorldMeshManager {
     pub fn cached_regions(&self) -> usize {
         self.horizon.hits()
     }
+
+    /// Limits the size of all meshes, measured like [`WorldStats::vram_estimated_bytes`].
+    /// Returns true when the limit changed enough to need another poll.
+    pub fn set_mesh_budget(&mut self, bytes: usize) -> bool {
+        self.budget.set_limit(bytes)
+    }
+
+    /// Requests meshes again that the GPU could not keep.
+    pub fn restore_meshes(&mut self, lost: &[(i32, i32, MeshKind)]) {
+        if self.budget.level() == budget::MAX_LEVEL {
+            // Nothing is left to simplify, so the same upload would fail again.
+            tracing::warn!("{} terrain meshes do not fit into GPU memory", lost.len());
+            return;
+        }
+        for &(cx, cz, kind) in lost {
+            let key = (cx, cz);
+            if !self.horizon.forget(key) && self.uploaded.get(&key).is_some_and(|r| r.kind == kind)
+            {
+                self.remove_record(&key);
+                self.store.mark_dirty(cx, cz);
+            }
+        }
+    }
+
+    /// Radii of full detail and of the whole view at a budget level.
+    fn radii(&self, level: u8) -> (u32, u32) {
+        let mut radius = self.settings.render_distance_chunks.max(1);
+        if !self.settings.distant_horizons_lods {
+            // Without LODs the only way to save memory is a shorter view.
+            radius = budget::scaled_radius(radius, level);
+        }
+        let near = budget::scaled_radius(self.settings.near_detail_chunks.max(1), level);
+        (near.min(radius), radius)
+    }
+
+    /// Size of the current meshes once `level` has replaced the ones it makes coarser.
+    fn projected_bytes(&self, camera: (i32, i32), level: u8) -> usize {
+        let decoded: usize = self
+            .uploaded
+            .iter()
+            .map(
+                |(&(cx, cz), rec)| match self.mesh_kind_at(cx, cz, camera, level) {
+                    Some(kind) if kind == rec.kind => rec.vram_bytes,
+                    None if !self.settings.distant_horizons_lods => 0,
+                    // Guess low: real sizes arrive with the new meshes and raise the level
+                    // further, while a high guess would throw away detail that fits.
+                    _ if rec.kind == MeshKind::Full => rec.vram_bytes / 16,
+                    _ => rec.vram_bytes / 4,
+                },
+            )
+            .sum();
+        decoded + self.horizon.projected_bytes(level)
+    }
+
+    fn fit_budget(&mut self, camera: (i32, i32)) -> bool {
+        let mut detail = std::mem::take(&mut self.budget);
+        let raised = detail.raise(camera, |level| self.projected_bytes(camera, level));
+        self.budget = detail;
+        if raised {
+            self.needs_full_scan = true;
+            tracing::info!(
+                level = self.budget.level(),
+                full_detail_chunks = self.radii(self.budget.level()).0,
+                "Terrain detail reduced to fit the GPU budget"
+            );
+        }
+        raised
+    }
+
+    fn restore_detail(&mut self, camera: (i32, i32)) {
+        let current = self.budget.level();
+        if current == 0 {
+            return;
+        }
+        let mut detail = std::mem::take(&mut self.budget);
+        let area = |level| {
+            let side = f64::from(self.radii(level).0) * 2.0 + 1.0;
+            side * side
+        };
+        let lowered = detail.lower(camera, self.radii(current).0, |level| {
+            let near = self.mesh_totals.vram_estimated_bytes as f64;
+            (near * area(level) / area(current)) as usize + self.horizon.projected_bytes(level)
+        });
+        self.budget = detail;
+        if lowered {
+            self.needs_full_scan = true;
+            self.detail_restored = true;
+            tracing::info!(level = self.budget.level(), "Terrain detail restored");
+        }
+    }
+
     fn decoded_radius(&self) -> u32 {
-        let radius = self.settings.render_distance_chunks.max(1);
+        let (near, radius) = self.radii(self.budget.level());
         if self.settings.distant_horizons_lods {
-            radius.min(self.settings.near_detail_chunks.max(1).saturating_add(1))
+            radius.min(near.saturating_add(1))
         } else {
             radius
         }
@@ -347,7 +460,8 @@ impl WorldMeshManager {
             let view = (
                 center,
                 self.decoded_radius(),
-                self.settings.render_distance_chunks.max(1),
+                self.radii(self.budget.level()).1,
+                self.budget.level(),
             );
             // If a small movement was deferred, start its scan before the live worker parks.
             if drain {
@@ -473,12 +587,14 @@ impl WorldMeshManager {
         // 2. Enforce RAM budget + drain evictions
         let cam_cx = (camera_pos.x / 16.0).floor() as i32;
         let cam_cz = (camera_pos.z / 16.0).floor() as i32;
+        self.detail_restored = false;
+        self.fit_budget((cam_cx, cam_cz));
         let radius = self.decoded_radius();
         if let Some(saved) = &mut self.saved_terrain {
             self.needs_full_scan |= saved.poll(&mut self.store, (cam_cx, cam_cz), radius);
         }
         self.stream_far((cam_cx, cam_cz), &mut updates, false, max_dispatch > 0);
-        let protected = i32::try_from(self.settings.near_detail_chunks)
+        let protected = i32::try_from(self.radii(self.budget.level()).0)
             .unwrap_or(i32::MAX)
             .max(2);
         self.store.evict_lru_to_budget((cam_cx, cam_cz), protected);
@@ -535,19 +651,41 @@ impl WorldMeshManager {
             }
         }
 
+        if !self.has_pending_work() {
+            self.restore_detail((cam_cx, cam_cz));
+        }
         updates
     }
 
     /// Synchronously meshes all pending chunks using Rayon's parallel iterator and returns
     /// every resulting upload/removal immediately (used for deterministic video export & tests).
+    ///
+    /// Reduces detail until the result fits the mesh budget. It never restores detail, so an
+    /// export cannot switch back and forth between levels.
     pub fn flush_sync(&mut self, camera_pos: Vec3) -> WorldMeshUpdates {
+        let camera = (
+            (camera_pos.x / 16.0).floor() as i32,
+            (camera_pos.z / 16.0).floor() as i32,
+        );
+        let mut updates = self.flush_level(camera_pos);
+        while self.fit_budget(camera) {
+            let radius = self.decoded_radius();
+            if self.saved_terrain.is_some() {
+                self.store.trim_saved(camera, radius);
+            }
+            updates.supersede(self.flush_level(camera_pos));
+        }
+        updates
+    }
+
+    fn flush_level(&mut self, camera_pos: Vec3) -> WorldMeshUpdates {
         let mut updates = WorldMeshUpdates::default();
         self.drain_completed(&mut updates);
 
         let cam_cx = (camera_pos.x / 16.0).floor() as i32;
         let cam_cz = (camera_pos.z / 16.0).floor() as i32;
         self.stream_far((cam_cx, cam_cz), &mut updates, true, true);
-        let protected = i32::try_from(self.settings.near_detail_chunks)
+        let protected = i32::try_from(self.radii(self.budget.level()).0)
             .unwrap_or(i32::MAX)
             .max(2);
         self.store.evict_lru_to_budget((cam_cx, cam_cz), protected);
@@ -580,7 +718,8 @@ impl WorldMeshManager {
 
     /// Computes live world streaming, mesh count, and RAM/VRAM estimates.
     pub fn has_pending_work(&self) -> bool {
-        self.horizon.active()
+        self.detail_restored
+            || self.horizon.active()
             || self.last_pending_count > 0
             || self
                 .saved_terrain
@@ -601,6 +740,7 @@ impl WorldMeshManager {
             pending_jobs: self.last_pending_count,
             in_flight_jobs: self.in_flight.len(),
             ram_used_bytes: self.store.total_ram_bytes(),
+            detail_level: self.budget.level(),
             ..self.mesh_totals
         }
     }
@@ -625,16 +765,25 @@ impl WorldMeshManager {
         cz: i32,
         camera_chunk: (i32, i32),
     ) -> Option<MeshKind> {
+        self.mesh_kind_at(cx, cz, camera_chunk, self.budget.level())
+    }
+
+    fn mesh_kind_at(
+        &self,
+        cx: i32,
+        cz: i32,
+        camera_chunk: (i32, i32),
+        level: u8,
+    ) -> Option<MeshKind> {
         let dx = cx.abs_diff(camera_chunk.0);
         let dz = cz.abs_diff(camera_chunk.1);
         let dist = dx.max(dz);
 
-        let max_dist = self.settings.render_distance_chunks.max(1);
+        let (near, max_dist) = self.radii(level);
         if dist > max_dist {
             return None;
         }
 
-        let near = self.settings.near_detail_chunks.max(1).min(max_dist);
         if dist <= near || !self.settings.distant_horizons_lods {
             return Some(MeshKind::Full);
         }

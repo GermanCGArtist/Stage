@@ -144,7 +144,7 @@ changed=true;
             palette,
             "VRAM",
             &mut project.world.vram_budget_mb,
-            2048..=24576,
+            256..=24576,
             "MB",
         );
         changed |= prop_slider_u32(

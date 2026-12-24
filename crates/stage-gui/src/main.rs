@@ -213,9 +213,9 @@ impl StageApp {
         if let Some(world_path) = cli.open_world {
             progress("Opening Minecraft world");
             let attach = app.project_file_path.is_some() || !app.project.is_demo_project();
-            app.benchmark = cli
-                .benchmark
-                .map(|path| benchmark::ViewportBench::new(path, cli.benchmark_radius));
+            app.benchmark = cli.benchmark.map(|path| {
+                benchmark::ViewportBench::new(path, cli.benchmark_radius, cli.benchmark_vram_mb)
+            });
             app.open_world_folder(world_path, attach);
             if let Some(bench) = &mut app.benchmark {
                 bench.opened();
@@ -272,6 +272,9 @@ impl StageApp {
         if let Some(bench) = &self.benchmark {
             project.world.render_distance_chunks = bench.radius;
             project.world.near_detail_chunks = 16.min(bench.radius);
+            if let Some(mb) = bench.vram_mb {
+                project.world.vram_budget_mb = mb;
+            }
             project.look.renderer = stage_types::RenderMode::PathTracing;
         }
         self.switch_project(project, save_path, !attach);

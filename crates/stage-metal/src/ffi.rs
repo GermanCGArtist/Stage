@@ -142,6 +142,12 @@ unsafe extern "C" {
 
     pub fn metal_pt_clear_chunks(ctx: *mut StageMetalPtContext);
 
+    pub fn metal_pt_memory(
+        ctx: *mut StageMetalPtContext,
+        out_geometry: *mut u64,
+        out_free: *mut u64,
+    ) -> i32;
+
     pub fn metal_pt_build_ias(
         ctx: *mut StageMetalPtContext,
         err_buf: *mut u8,

@@ -291,6 +291,9 @@ void nv_pt_remove_chunk(StageNvPtContext* ctx, int32_t cx, int32_t cz);
 
 void nv_pt_clear_chunks(StageNvPtContext* ctx);
 
+/// Device bytes held by chunk geometry, and device bytes still free. Returns 0 on success.
+int32_t nv_pt_memory(StageNvPtContext* ctx, uint64_t* out_geometry, uint64_t* out_free);
+
 int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t err_cap);
 
 int32_t nv_pt_render(

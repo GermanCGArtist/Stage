@@ -864,6 +864,26 @@ extern "C" void metal_pt_remove_chunk(StageMetalPtContext* ctx, int32_t cx, int3
     }
 }
 
+extern "C" int32_t metal_pt_memory(
+    StageMetalPtContext* ctx,
+    uint64_t* out_geometry,
+    uint64_t* out_free)
+{
+    if (!ctx || !out_geometry || !out_free) return -1;
+    uint64_t geometry = 0;
+    for (const auto& kv : ctx->chunks) {
+        for (const auto& layer : kv.second.layers) {
+            if (layer.faces) geometry += layer.faces.length;
+            if (layer.blas) geometry += layer.blas.size;
+        }
+    }
+    const uint64_t limit = ctx->device.recommendedMaxWorkingSetSize;
+    const uint64_t used = ctx->device.currentAllocatedSize;
+    *out_geometry = geometry;
+    *out_free = limit > used ? limit - used : 0;
+    return 0;
+}
+
 extern "C" void metal_pt_clear_chunks(StageMetalPtContext* ctx) {
     if (!ctx) return;
     ctx->pending_builds.clear();

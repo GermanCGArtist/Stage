@@ -28,7 +28,7 @@ use crate::particles::{ParticleContext, build_particle_mesh_with_context};
 use crate::path_tracing::{
     PathTracerBackend, PathTracerConfig, PathTracerFrameParams, PathTracerStats,
 };
-use crate::pt_worker::{PtRenderRequest, PtWorker};
+use crate::pt_worker::{PtRenderRequest, PtUsage, PtWorker};
 use crate::ray_tracing::{self, RayScene};
 use crate::shaders::{
     FrameUniforms, PostBlurUniforms, ShadowPassUniforms, entity_shadow_wgsl, entity_wgsl,
@@ -2461,6 +2461,32 @@ impl StageRenderer {
 
     pub fn set_vram_budget_mb(&mut self, mb: u32) {
         self.arena.set_vram_budget_mb(mb);
+    }
+
+    /// Terrain memory of the attached path tracer.
+    pub fn pt_usage(&self) -> Option<PtUsage> {
+        self.pt_worker.as_ref().map(PtWorker::usage)
+    }
+
+    /// Converts the VRAM setting into a size of uploaded meshes for the active renderer.
+    pub fn mesh_budget_bytes(&self, path_tracing: bool) -> usize {
+        let budget = self.arena.vram_budget_bytes();
+        match self.pt_usage().filter(|_| path_tracing) {
+            Some(usage) => usage.mesh_budget(budget),
+            // The arena drops chunks at its budget. Stay below while old and new detail overlap.
+            None => (budget / 20 * 17) as usize,
+        }
+    }
+
+    /// Chunks the active renderer could not keep since the last call.
+    pub fn take_lost_chunks(&mut self, path_tracing: bool) -> Vec<(i32, i32, MeshKind)> {
+        let evicted = self.arena.take_evicted();
+        match &self.pt_worker {
+            // Path traced exports fill the arena only as a fallback. Restoring what it drops
+            // would mesh and upload the same chunks again for every frame.
+            Some(worker) if path_tracing => worker.take_lost(),
+            _ => evicted,
+        }
     }
 
     /// Sets the width of each shadow cascade in texels, clamped to what the GPU supports.

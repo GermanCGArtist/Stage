@@ -428,6 +428,12 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
         unsafe { ffi::nv_pt_clear_chunks(self.ptr) };
     }
 
+    fn memory(&mut self) -> Option<stage_render::path_tracing::PtMemory> {
+        let mut m = stage_render::path_tracing::PtMemory::default();
+        let rc = unsafe { ffi::nv_pt_memory(self.ptr, &mut m.geometry_bytes, &mut m.free_bytes) };
+        (rc == 0).then_some(m)
+    }
+
     fn render_frame(
         &mut self,
         out_width: u32,
@@ -528,6 +534,32 @@ mod pt_tests {
         AtlasUpload, ChunkMeshUpload, MeshKind, PathTracerBackend, PathTracerConfig, TerrainVertex,
     };
     use std::time::Instant;
+
+    #[test]
+    fn memory_follows_chunk_uploads_and_removals() {
+        let mut pt = OptixPathTracer::new().expect("OptixPathTracer::new");
+        assert_eq!(pt.memory().unwrap().geometry_bytes, 0);
+        let chunks = stage_render::build_demo_citadel_chunks();
+        let mut faces = 0;
+        for chunk in &chunks {
+            pt.upsert_chunk(chunk).unwrap();
+            faces += [&chunk.opaque, &chunk.cutout, &chunk.translucent]
+                .map(|m| m.indices.len() / 6)
+                .iter()
+                .sum::<usize>();
+        }
+        let built = pt.memory().unwrap();
+        assert!(built.geometry_bytes >= (faces * 44) as u64);
+        assert!(built.free_bytes > 0);
+        // Finishing the builds compacts them.
+        pt.build_ias().unwrap();
+        let compacted = pt.memory().unwrap().geometry_bytes;
+        assert!(compacted < built.geometry_bytes && compacted >= (faces * 44) as u64);
+        pt.remove_chunk(chunks[0].cx, chunks[0].cz);
+        assert!(pt.memory().unwrap().geometry_bytes < compacted);
+        pt.clear_chunks();
+        assert_eq!(pt.memory().unwrap().geometry_bytes, 0);
+    }
 
     #[test]
     fn pt_renders_1255_chunks_with_emissives_and_progressive_transition() {

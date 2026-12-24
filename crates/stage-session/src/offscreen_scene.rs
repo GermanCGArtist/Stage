@@ -466,6 +466,20 @@ impl OffscreenScene {
             if cancelled() {
                 return Ok(None);
             }
+            let path_tracing = project.look.renderer == RenderMode::PathTracing
+                && self.renderer.supports_path_tracing();
+            replay
+                .world
+                .set_mesh_budget(self.renderer.mesh_budget_bytes(path_tracing));
+            let lost: Vec<_> = self
+                .renderer
+                .take_lost_chunks(path_tracing)
+                .into_iter()
+                .map(|(cx, cz, kind)| (cx, cz, crate::session::world_mesh_kind(kind)))
+                .collect();
+            if !lost.is_empty() {
+                replay.world.restore_meshes(&lost);
+            }
             let updates = replay.world.flush_sync(camera.position);
             for (cx, cz, kind) in updates.removals {
                 self.renderer

@@ -160,6 +160,13 @@ mod backend {
             unsafe { ffi::metal_pt_clear_chunks(self.ptr) };
         }
 
+        fn memory(&mut self) -> Option<stage_render::path_tracing::PtMemory> {
+            let mut m = stage_render::path_tracing::PtMemory::default();
+            let rc =
+                unsafe { ffi::metal_pt_memory(self.ptr, &mut m.geometry_bytes, &mut m.free_bytes) };
+            (rc == 0).then_some(m)
+        }
+
         fn upload_entities(
             &mut self,
             entities: &stage_render::path_tracing::EntityUpload<'_>,
