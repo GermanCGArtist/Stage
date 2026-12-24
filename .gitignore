@@ -5,3 +5,4 @@
 captures/
 mock_fixtures/
 /Projects/
+__pycache__/

@@ -73,6 +73,7 @@ pub enum EditCommand {
     RemoveCut {
         cut: String,
     },
+    /// Keyframes, cuts and cues keep their place relative to the length.
     SetTimeline {
         #[serde(default)]
         duration_secs: Option<f64>,
@@ -606,8 +607,7 @@ impl EditCommand {
                         duration.is_finite() && (0.1..=86_400.0).contains(&duration),
                         "the duration must be between 0.1 and 86400 seconds",
                     )?;
-                    project.timeline.target_duration_secs = duration;
-                    project.timeline.playhead_secs = project.timeline.playhead_secs.min(duration);
+                    project.set_target_duration(duration);
                 }
                 if let Some(fps) = *fps {
                     check((1..=1000).contains(&fps), "fps must be between 1 and 1000")?;

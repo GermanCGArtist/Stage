@@ -24,6 +24,8 @@ pub(crate) struct CliArgs {
     pub theme: Option<ThemePreset>,
     pub open_export_modal: bool,
     pub open_render_queue: bool,
+    /// Lets agents and scripts connect during this run.
+    pub automation: bool,
     pub open_mub_modal: bool,
     pub open_preferences: bool,
     /// Overrides how the viewport renders, for this run.
@@ -49,6 +51,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
     let mut theme = None;
     let mut open_export_modal = false;
     let mut open_render_queue = false;
+    let mut automation = false;
     let mut open_mub_modal = false;
     let mut open_preferences = false;
     let mut preview = None;
@@ -75,6 +78,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
                     theme = Some(ThemePreset::from_id(&val));
                 }
             }
+            "--automation" => automation = true,
             "--modal" => {
                 if let Some(val) = args.next() {
                     if val.eq_ignore_ascii_case("export") {
@@ -173,6 +177,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
         theme,
         open_export_modal,
         open_render_queue,
+        automation,
         open_mub_modal,
         open_preferences,
         preview,

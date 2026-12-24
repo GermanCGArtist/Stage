@@ -1,6 +1,8 @@
 use serde_json::{Value, json};
-use stage_edit::{EditCommand, EditError, EditGroup, History};
+use stage_edit::{EditCommand, EditError, EditGroup, History, USER};
 use stage_types::StageProject;
+
+const CLIENT: u64 = 7;
 
 fn start() -> (StageProject, History) {
     let project = StageProject::demo_citadel();
@@ -29,7 +31,7 @@ fn moving_a_keyframe_is_one_step_that_undo_and_redo_cross() {
         None,
         json!([{"type": "move_keyframe", "camera": "cam_01", "key": key.id, "time_secs": 30.004}]),
     );
-    let applied = history.apply(&mut project, &edit).unwrap();
+    let applied = history.apply(&mut project, &edit, CLIENT).unwrap();
     assert_eq!(applied.results[0].time_secs, Some(30.0));
     assert_eq!(project.camera_tracks[0].keyframes[1].time_secs, 30.0);
     let after = json(&project);
@@ -56,10 +58,10 @@ fn a_camera_with_its_keyframes_cuts_and_settings_is_one_step() {
             ]},
             {"type": "cut_to_camera", "camera": "Flyover", "time_secs": 1.0},
             {"type": "update_settings", "section": "export", "values": {"fps": 24}},
-            {"type": "set_timeline", "duration_secs": 80.0},
+            {"type": "rename_project", "name": "Flyover test"},
         ]),
     );
-    let applied = history.apply(&mut project, &edit).unwrap();
+    let applied = history.apply(&mut project, &edit, CLIENT).unwrap();
     let track = project.camera_tracks.last().unwrap();
     assert_eq!(track.name, "Flyover");
     assert_eq!(applied.results[0].camera.as_ref(), Some(&track.id));
@@ -91,7 +93,7 @@ fn a_stale_edit_keeps_the_newer_manual_change() {
     let same_key =
         json!([{"type": "move_keyframe", "camera": "cam_01", "key": key, "time_secs": 12.0}]);
     let error = history
-        .apply(&mut project, &group(Some(base), same_key.clone()))
+        .apply(&mut project, &group(Some(base), same_key.clone()), CLIENT)
         .unwrap_err();
     let path = format!("camera_tracks/cam_01/keyframes/{key}/time_secs");
     assert_eq!(
@@ -107,13 +109,15 @@ fn a_stale_edit_keeps_the_newer_manual_change() {
     let other =
         json!([{"type": "update_keyframe", "camera": "cam_01", "key": key, "fov_deg": 33.0}]);
     history
-        .apply(&mut project, &group(Some(base), other))
+        .apply(&mut project, &group(Some(base), other), CLIENT)
         .unwrap();
     assert_eq!(project.camera_tracks[0].keyframes[1].fov_deg, 33.0);
 
     // After reading the project again the same edit goes through.
     let base = Some(history.revision());
-    history.apply(&mut project, &group(base, same_key)).unwrap();
+    history
+        .apply(&mut project, &group(base, same_key), CLIENT)
+        .unwrap();
 }
 
 #[test]
@@ -123,13 +127,13 @@ fn an_edit_to_something_the_user_removed_is_a_conflict() {
     project.delete_camera(1);
     let edit = json!([{"type": "update_camera", "camera": "cam_02", "name": "Late"}]);
     assert!(matches!(
-        history.apply(&mut project, &group(Some(base), edit.clone())),
+        history.apply(&mut project, &group(Some(base), edit.clone()), CLIENT),
         Err(EditError::Conflict { .. })
     ));
     // It never existed for someone who read the project after the removal.
     let base = Some(history.revision());
     assert!(matches!(
-        history.apply(&mut project, &group(base, edit)),
+        history.apply(&mut project, &group(base, edit), CLIENT),
         Err(EditError::Invalid { index: 0, .. })
     ));
 }
@@ -151,7 +155,7 @@ fn a_group_with_one_bad_command_changes_nothing() {
             None,
             json!([{"type": "rename_project", "name": "Changed"}, bad]),
         );
-        let error = history.apply(&mut project, &edit).unwrap_err();
+        let error = history.apply(&mut project, &edit, CLIENT).unwrap_err();
         assert!(
             matches!(error, EditError::Invalid { index: 1, .. }),
             "{bad}"
@@ -170,7 +174,7 @@ fn a_manual_drag_is_one_step_and_an_automatic_edit_inside_it_is_another() {
         history.observe(&project, true);
     }
     let edit = group(None, json!([{"type": "rename_project", "name": "Renamed"}]));
-    history.apply(&mut project, &edit).unwrap();
+    history.apply(&mut project, &edit, CLIENT).unwrap();
     project.look.exposure_ev = 0.9;
     history.observe(&project, true);
     history.observe(&project, false);
@@ -213,10 +217,12 @@ fn reordering_clips_conflicts_only_with_another_order() {
     history.observe(&project, false);
     let first = project.clips[0].id.clone();
     let trim = json!([{"type": "update_clip", "clip": first, "trim_in_ticks": 40}]);
-    history.apply(&mut project, &group(base, trim)).unwrap();
+    history
+        .apply(&mut project, &group(base, trim), CLIENT)
+        .unwrap();
     let order = json!([{"type": "move_clip", "clip": first, "index": 3}]);
     assert!(matches!(
-        history.apply(&mut project, &group(base, order)),
+        history.apply(&mut project, &group(base, order), CLIENT),
         Err(EditError::Conflict { .. })
     ));
 }
@@ -244,4 +250,44 @@ fn commands_survive_a_round_trip_as_json() {
             "{typo}"
         );
     }
+}
+
+#[test]
+fn a_client_is_in_conflict_with_others_but_not_with_itself() {
+    let (mut project, mut history) = start();
+    let base = Some(history.revision());
+    let rename = |name: &str| group(base, json!([{"type": "rename_project", "name": name}]));
+    history.apply(&mut project, &rename("One"), CLIENT).unwrap();
+    history.apply(&mut project, &rename("Two"), CLIENT).unwrap();
+    assert_eq!(history.undo_author(), Some(CLIENT));
+    let error = history.apply(&mut project, &rename("Three"), CLIENT + 1);
+    assert!(matches!(error, Err(EditError::Conflict { .. })));
+
+    // Typed by the user.
+    project.name = "Mine".into();
+    history.observe(&project, false);
+    assert_eq!(history.undo_author(), Some(USER));
+    let error = history.apply(&mut project, &rename("Three"), CLIENT);
+    assert!(matches!(error, Err(EditError::Conflict { .. })));
+    assert_eq!(project.name, "Mine");
+
+    let document = history.document();
+    history.reset(&project);
+    assert_ne!(history.document(), document);
+}
+
+#[test]
+fn a_new_length_moves_everything_along_like_in_the_editor() {
+    let (mut project, mut history) = start();
+    let mut expected = project.clone();
+    expected.set_target_duration(2.0);
+    let shorter = group(
+        None,
+        json!([{"type": "set_timeline", "duration_secs": 2.0}]),
+    );
+    history.apply(&mut project, &shorter, CLIENT).unwrap();
+    assert_eq!(json(&project), json(&expected));
+    let last = project.camera_tracks[0].keyframes.last().unwrap();
+    assert_eq!(last.time_secs, 2.0);
+    assert!(project.camera_tracks[0].keyframes[1].time_secs < 1.0);
 }

@@ -395,6 +395,7 @@ impl StageApp {
     pub(crate) fn current_preferences(&self) -> Preferences {
         let mut current = self.preferences.saved().clone();
         current.layout = self.workspace.prefs;
+        current.automation = self.automation.allowed;
         if Some(self.theme) != self.theme_override {
             current.set_theme(self.theme);
         }
@@ -471,6 +472,24 @@ impl StageApp {
         if ui.button("Reset panel layout").clicked() {
             self.workspace.reset();
         }
+        ui.add_space(8.0);
+        theme::section_header(ui, "Automation", palette.focus);
+        ui.checkbox(
+            &mut self.automation.allowed,
+            "Let agents and scripts connect",
+        )
+        .on_hover_text("Programs you start on this computer can read and edit the open project");
+        let state = match (&self.automation.problem, self.automation.clients()) {
+            (Some(problem), _) => format!("Not available: {problem}"),
+            (None, None) => "Works with stage-mcp and the Python SDK.".into(),
+            (None, Some(0)) if self.automation.forced => {
+                "On for this run. Nothing is connected.".into()
+            }
+            (None, Some(0)) => "Nothing is connected.".into(),
+            (None, Some(1)) => "1 program is connected.".into(),
+            (None, Some(count)) => format!("{count} programs are connected."),
+        };
+        ui.label(RichText::new(state).size(11.0).color(palette.ink_dim));
     }
 }
 

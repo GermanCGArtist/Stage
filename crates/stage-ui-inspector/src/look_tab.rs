@@ -118,6 +118,7 @@ pub(crate) fn ui_look_hdr_section(
                             .add(
                                 egui::DragValue::new(gain)
                                     .range(0.0..=2.0)
+                                    .clamp_existing_to_range(false)
                                     .speed(0.01)
                                     .fixed_decimals(2)
                                     .suffix("×"),

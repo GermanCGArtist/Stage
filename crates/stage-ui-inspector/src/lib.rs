@@ -271,6 +271,7 @@ fn ui_camera_section(
                     .add(
                         egui::DragValue::new(&mut kf.pitch_deg)
                             .range(-89.0..=89.0)
+                            .clamp_existing_to_range(false)
                             .speed(0.5)
                             .suffix("°")
                             .max_decimals(1),

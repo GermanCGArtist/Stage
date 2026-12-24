@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,10 +50,20 @@ pub enum EditError {
     Invalid { index: usize, message: String },
 }
 
+/// Who made a change. Changes of others are the ones a client can be in conflict with.
+pub type Author = u64;
+
+/// The person at the editor.
+pub const USER: Author = 0;
+
 struct Step {
     label: String,
+    author: Author,
     project: StageProject,
 }
+
+/// Every opened project gets a number of its own, so that a client notices a switch.
+static DOCUMENTS: AtomicU64 = AtomicU64::new(1);
 
 /// Undo steps of one project.
 #[derive(Default)]
@@ -62,7 +73,8 @@ pub struct History {
     redo: Vec<Step>,
     in_drag: bool,
     revision: u64,
-    changed: BTreeMap<String, u64>,
+    changed: BTreeMap<String, (u64, Author)>,
+    document: u64,
 }
 
 /// Where the playhead is and how the scene performs are not edits.
@@ -176,17 +188,36 @@ impl History {
         self.revision
     }
 
+    /// Stays the same until [`Self::reset`] starts another project.
+    pub fn document(&self) -> u64 {
+        self.document
+    }
+
+    /// Who made the change that Undo takes back.
+    pub fn undo_author(&self) -> Option<Author> {
+        self.undo.back().map(|step| step.author)
+    }
+
+    pub fn redo_author(&self) -> Option<Author> {
+        self.redo.last().map(|step| step.author)
+    }
+
     /// Starts over with another project. The revision keeps growing.
     pub fn reset(&mut self, project: &StageProject) {
         *self = Self {
             current: Some((project.clone(), to_json(project))),
             revision: self.revision + 1,
+            document: DOCUMENTS.fetch_add(1, Ordering::Relaxed),
             ..Self::default()
         };
     }
 
     /// Makes `project` the current state and returns the previous one with the changed paths.
-    fn advance(&mut self, project: &StageProject) -> (Option<StageProject>, BTreeSet<String>) {
+    fn advance(
+        &mut self,
+        project: &StageProject,
+        author: Author,
+    ) -> (Option<StageProject>, BTreeSet<String>) {
         let json = to_json(project);
         self.revision += 1;
         let Some((previous, old)) = self.current.replace((project.clone(), json)) else {
@@ -195,16 +226,20 @@ impl History {
         let new = &self.current.as_ref().expect("the state was just set").1;
         let paths = changed_paths(&old, new);
         for path in &paths {
-            self.changed.insert(path.clone(), self.revision);
+            self.changed.insert(path.clone(), (self.revision, author));
         }
         (Some(previous), paths)
     }
 
-    fn push(&mut self, label: String, project: StageProject) {
+    fn push(&mut self, label: String, author: Author, project: StageProject) {
         if self.undo.len() == LIMIT {
             self.undo.pop_front();
         }
-        self.undo.push_back(Step { label, project });
+        self.undo.push_back(Step {
+            label,
+            author,
+            project,
+        });
         self.redo.clear();
     }
 
@@ -216,11 +251,11 @@ impl History {
             self.in_drag &= dragging;
             return false;
         }
-        let (previous, paths) = self.advance(project);
+        let (previous, paths) = self.advance(project, USER);
         if let Some(previous) = previous
             && !self.in_drag
         {
-            self.push(describe(&paths).to_owned(), previous);
+            self.push(describe(&paths).to_owned(), USER, previous);
         }
         self.in_drag = dragging;
         true
@@ -233,15 +268,17 @@ impl History {
             .as_ref()
             .is_none_or(|(current, _)| !same(current, project))
         {
-            self.advance(project);
+            self.advance(project, USER);
         }
     }
 
-    /// Applies a group as one undo step. On an error the project stays as it was.
+    /// Applies a group as one undo step. On an error the project stays as it was. The author's
+    /// own changes since the base revision are not a conflict.
     pub fn apply(
         &mut self,
         project: &mut StageProject,
         group: &EditGroup,
+        author: Author,
     ) -> Result<Applied, EditError> {
         // A change the user is making right now counts as newer.
         self.observe(project, self.in_drag);
@@ -254,7 +291,7 @@ impl History {
                 Err(error) => {
                     // An item that is gone because of a newer change is a conflict.
                     if let Some(path) = &error.missing
-                        && let Some(paths) = self.newer(base, [path.as_str()])
+                        && let Some(paths) = self.newer(base, author, [path.as_str()])
                     {
                         return Err(EditError::Conflict {
                             revision: self.revision,
@@ -270,21 +307,21 @@ impl History {
         }
         let current = self.current.as_ref().expect("observe sets the state");
         let paths = changed_paths(&current.1, &to_json(&edited));
-        if let Some(paths) = self.newer(base, paths.iter().map(String::as_str)) {
+        if let Some(paths) = self.newer(base, author, paths.iter().map(String::as_str)) {
             return Err(EditError::Conflict {
                 revision: self.revision,
                 paths,
             });
         }
         if !paths.is_empty() {
-            let (previous, _) = self.advance(&edited);
+            let (previous, _) = self.advance(&edited, author);
             if let Some(previous) = previous {
                 let label = if group.label.trim().is_empty() {
                     describe(&paths).to_owned()
                 } else {
                     group.label.trim().to_owned()
                 };
-                self.push(label, previous);
+                self.push(label, author, previous);
             }
             self.in_drag = false;
         }
@@ -296,16 +333,17 @@ impl History {
         })
     }
 
-    /// Parts of `paths` that changed after `base`.
+    /// Parts of `paths` that somebody else changed after `base`.
     fn newer<'a>(
         &self,
         base: u64,
+        author: Author,
         paths: impl IntoIterator<Item = &'a str>,
     ) -> Option<Vec<String>> {
         let recent: Vec<&String> = self
             .changed
             .iter()
-            .filter(|(_, revision)| **revision > base)
+            .filter(|(_, (revision, by))| *revision > base && *by != author)
             .map(|(path, _)| path)
             .collect();
         let hits: Vec<String> = paths
@@ -321,10 +359,11 @@ impl History {
             return false;
         };
         *project = settle(step.project, project);
-        let (previous, _) = self.advance(project);
+        let (previous, _) = self.advance(project, step.author);
         if let Some(project) = previous {
             self.redo.push(Step {
                 label: step.label,
+                author: step.author,
                 project,
             });
         }
@@ -337,10 +376,11 @@ impl History {
             return false;
         };
         *project = settle(step.project, project);
-        let (previous, _) = self.advance(project);
+        let (previous, _) = self.advance(project, step.author);
         if let Some(project) = previous {
             self.undo.push_back(Step {
                 label: step.label,
+                author: step.author,
                 project,
             });
         }

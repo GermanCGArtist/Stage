@@ -220,6 +220,7 @@ impl StageApp {
             ),
         };
         previous.get_or_insert_with(|| Box::new(replaced));
+        self.file_seen = self.file_state();
         self.selected_clip_idx = 0;
         self.selected_camera_idx = 0;
         self.selected_keyframe_idx = 0;
@@ -348,6 +349,7 @@ impl StageApp {
         if let Some(previous) = previous {
             self.project = previous.project;
             self.project_file_path = previous.file;
+            self.file_seen = self.file_state();
             self.timeline = previous.timeline;
             (
                 self.selected_clip_idx,

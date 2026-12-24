@@ -217,14 +217,9 @@ impl StageProject {
     /// world budgets, resource packs, export settings) as pretty-printed `.stage.json`.
     pub fn save_to_file(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, json)
+        paths::write_atomic(path, json.as_bytes())
     }
 
     /// Loads a `.stage.json` project file from disk.
@@ -399,7 +394,7 @@ impl StageProject {
 
     /// Rescale target video duration while preserving relative keyframe, cut, and playhead timing.
     pub fn set_target_duration(&mut self, new_duration_secs: f64) {
-        let clamped = new_duration_secs.clamp(5.0, 3600.0);
+        let clamped = new_duration_secs.clamp(0.1, 86_400.0);
         let old = self.timeline.target_duration_secs.max(1e-6);
         let scale = clamped / old;
         self.timeline.target_duration_secs = clamped;

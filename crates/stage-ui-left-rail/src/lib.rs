@@ -275,6 +275,7 @@ fn ui_clips_tab(
                 let response = ui.add(
                     egui::DragValue::new(&mut clip.trim_in_ticks)
                         .range(0..=max_in)
+                        .clamp_existing_to_range(false)
                         .speed(20),
                 );
                 clips_changed |=
@@ -291,6 +292,7 @@ fn ui_clips_tab(
                 let response = ui.add(
                     egui::DragValue::new(&mut clip.trim_out_ticks)
                         .range(min_out..=clip.total_ticks)
+                        .clamp_existing_to_range(false)
                         .speed(20),
                 );
                 clips_changed |=

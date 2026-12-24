@@ -458,6 +458,7 @@ fn show_transport(
                     .add(
                         egui::DragValue::new(&mut target)
                             .range(5.0..=1800.0)
+                            .clamp_existing_to_range(false)
                             .speed(0.5)
                             .suffix(" s")
                             .max_decimals(1),

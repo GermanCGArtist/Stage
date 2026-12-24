@@ -13,6 +13,8 @@ use crate::layout::LayoutPrefs;
 pub(crate) struct Preferences {
     theme: String,
     pub layout: LayoutPrefs,
+    /// Agents and scripts of this user may connect to the editor.
+    pub automation: bool,
 }
 
 impl Preferences {

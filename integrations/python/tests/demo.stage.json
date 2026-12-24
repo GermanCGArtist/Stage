@@ -1,0 +1,547 @@
+{
+  "name": "Citadel Mega-Build Timelapse",
+  "mc_version": "1.21.4",
+  "clips": [
+    {
+      "id": "clip_01",
+      "name": "clip_01_foundation",
+      "path": "replays/citadel/clip_01_foundation.zip",
+      "mc_version": "1.21.4",
+      "data_version": 4189,
+      "bot_name": "BuilderBot-01",
+      "total_ticks": 48000,
+      "trim_in_ticks": 0,
+      "trim_out_ticks": 48000,
+      "file_size_bytes": 184520000,
+      "chunk_count": 148,
+      "color_slot": 0,
+      "enabled": true,
+      "source_kind": "Demo"
+    },
+    {
+      "id": "clip_02",
+      "name": "clip_02_walls",
+      "path": "replays/citadel/clip_02_walls.zip",
+      "mc_version": "1.21.4",
+      "data_version": 4189,
+      "bot_name": "MasonBot-02",
+      "total_ticks": 72000,
+      "trim_in_ticks": 1200,
+      "trim_out_ticks": 72000,
+      "file_size_bytes": 296110000,
+      "chunk_count": 192,
+      "color_slot": 1,
+      "enabled": true,
+      "source_kind": "Demo"
+    },
+    {
+      "id": "clip_03",
+      "name": "clip_03_spires",
+      "path": "replays/citadel/clip_03_spires.zip",
+      "mc_version": "1.21.4",
+      "data_version": 4189,
+      "bot_name": "ArchBot-03",
+      "total_ticks": 64800,
+      "trim_in_ticks": 0,
+      "trim_out_ticks": 64800,
+      "file_size_bytes": 248900000,
+      "chunk_count": 210,
+      "color_slot": 2,
+      "enabled": true,
+      "source_kind": "Demo"
+    },
+    {
+      "id": "clip_04",
+      "name": "clip_04_finishing",
+      "path": "replays/citadel/clip_04_finishing.zip",
+      "mc_version": "1.21.4",
+      "data_version": 4189,
+      "bot_name": "DetailBot-04",
+      "total_ticks": 36000,
+      "trim_in_ticks": 0,
+      "trim_out_ticks": 34800,
+      "file_size_bytes": 142300000,
+      "chunk_count": 224,
+      "color_slot": 3,
+      "enabled": true,
+      "source_kind": "Demo"
+    }
+  ],
+  "saved_world": null,
+  "timeline": {
+    "target_duration_secs": 90.0,
+    "playhead_secs": 24.18,
+    "fps": 60,
+    "looping": true,
+    "time_remap": [
+      {
+        "output_norm": 0.0,
+        "replay_norm": 0.0,
+        "easing": "EaseOut"
+      },
+      {
+        "output_norm": 0.18,
+        "replay_norm": 0.12,
+        "easing": "EaseInOut"
+      },
+      {
+        "output_norm": 0.45,
+        "replay_norm": 0.56,
+        "easing": "EaseInOut"
+      },
+      {
+        "output_norm": 0.72,
+        "replay_norm": 0.86,
+        "easing": "EaseOut"
+      },
+      {
+        "output_norm": 1.0,
+        "replay_norm": 1.0,
+        "easing": "Linear"
+      }
+    ]
+  },
+  "camera_tracks": [
+    {
+      "id": "cam_01",
+      "name": "CAM-01 ORBIT",
+      "color_slot": 0,
+      "visible": true,
+      "locked": false,
+      "interpolation": "CatmullRom",
+      "keyframes": [
+        {
+          "id": "kf_101",
+          "time_secs": 0.0,
+          "position": [
+            -68.15,
+            86.46,
+            77.55
+          ],
+          "yaw_deg": 41.308613,
+          "pitch_deg": -4.68465,
+          "roll_deg": 0.0,
+          "fov_deg": 70.0,
+          "focal_length_mm": 35.0,
+          "focus_distance": 103.5857,
+          "aperture_fstop": 4.0,
+          "easing": "EaseOut"
+        },
+        {
+          "id": "kf_102",
+          "time_secs": 24.0,
+          "position": [
+            -19.74,
+            96.8,
+            90.24
+          ],
+          "yaw_deg": 12.3390875,
+          "pitch_deg": -11.503773,
+          "roll_deg": 0.0,
+          "fov_deg": 68.0,
+          "focal_length_mm": 35.0,
+          "focus_distance": 94.26752,
+          "aperture_fstop": 3.5,
+          "easing": "EaseInOut"
+        },
+        {
+          "id": "kf_103",
+          "time_secs": 54.0,
+          "position": [
+            60.16,
+            104.32,
+            69.56
+          ],
+          "yaw_deg": -40.855377,
+          "pitch_deg": -15.970672,
+          "roll_deg": 1.2,
+          "fov_deg": 62.0,
+          "focal_length_mm": 40.0,
+          "focus_distance": 95.65856,
+          "aperture_fstop": 2.8,
+          "easing": "EaseInOut"
+        },
+        {
+          "id": "kf_104",
+          "time_secs": 90.0,
+          "position": [
+            85.54,
+            110.9,
+            -16.92
+          ],
+          "yaw_deg": -101.188805,
+          "pitch_deg": -20.671743,
+          "roll_deg": 0.0,
+          "fov_deg": 58.0,
+          "focal_length_mm": 50.0,
+          "focus_distance": 93.19758,
+          "aperture_fstop": 2.8,
+          "easing": "EaseIn"
+        }
+      ]
+    },
+    {
+      "id": "cam_02",
+      "name": "CAM-02 HERO",
+      "color_slot": 1,
+      "visible": true,
+      "locked": false,
+      "interpolation": "CubicBezier",
+      "keyframes": [
+        {
+          "id": "kf_201",
+          "time_secs": 30.0,
+          "position": [
+            11.5199995,
+            74.52,
+            71.68
+          ],
+          "yaw_deg": -9.130177,
+          "pitch_deg": 3.5311418,
+          "roll_deg": 0.0,
+          "fov_deg": 50.0,
+          "focal_length_mm": 50.0,
+          "focus_distance": 72.73791,
+          "aperture_fstop": 2.0,
+          "easing": "EaseInOut"
+        },
+        {
+          "id": "kf_202",
+          "time_secs": 60.0,
+          "position": [
+            23.039999,
+            125.72,
+            61.44
+          ],
+          "yaw_deg": -20.556044,
+          "pitch_deg": -35.45088,
+          "roll_deg": 0.0,
+          "fov_deg": 52.0,
+          "focal_length_mm": 50.0,
+          "focus_distance": 80.55106,
+          "aperture_fstop": 2.2,
+          "easing": "EaseOut"
+        }
+      ]
+    },
+    {
+      "id": "cam_03",
+      "name": "CAM-03 SPIRE",
+      "color_slot": 2,
+      "visible": true,
+      "locked": false,
+      "interpolation": "CatmullRom",
+      "keyframes": [
+        {
+          "id": "kf_301",
+          "time_secs": 60.0,
+          "position": [
+            -8.8,
+            141.1,
+            34.100002
+          ],
+          "yaw_deg": 14.470294,
+          "pitch_deg": -52.01484,
+          "roll_deg": 0.0,
+          "fov_deg": 42.0,
+          "focal_length_mm": 85.0,
+          "focus_distance": 57.221157,
+          "aperture_fstop": 1.8,
+          "easing": "EaseInOut"
+        },
+        {
+          "id": "kf_302",
+          "time_secs": 90.0,
+          "position": [
+            26.400002,
+            151.0,
+            23.1
+          ],
+          "yaw_deg": -48.814075,
+          "pitch_deg": -57.469917,
+          "roll_deg": 0.0,
+          "fov_deg": 45.0,
+          "focal_length_mm": 85.0,
+          "focus_distance": 65.234726,
+          "aperture_fstop": 2.0,
+          "easing": "EaseOut"
+        }
+      ]
+    }
+  ],
+  "camera_cuts": [
+    {
+      "id": "cut_01",
+      "track_id": "cam_01",
+      "start_secs": 0.0,
+      "end_secs": 34.0,
+      "label": "CAM-01 WIDE ORBIT"
+    },
+    {
+      "id": "cut_02",
+      "track_id": "cam_02",
+      "start_secs": 34.0,
+      "end_secs": 62.0,
+      "label": "CAM-02 HERO CRANE"
+    },
+    {
+      "id": "cut_03",
+      "track_id": "cam_03",
+      "start_secs": 62.0,
+      "end_secs": 78.0,
+      "label": "CAM-03 SPIRE MACRO"
+    },
+    {
+      "id": "cut_04",
+      "track_id": "cam_01",
+      "start_secs": 78.0,
+      "end_secs": 90.0,
+      "label": "CAM-01 FINALE"
+    }
+  ],
+  "look_keyframes": [
+    {
+      "id": "lk_01",
+      "time_secs": 0.0,
+      "label": "DAWN MIST",
+      "preset": "GoldenHourHdr",
+      "time_of_day": 6.4,
+      "weather_rain": 0.0
+    },
+    {
+      "id": "lk_02",
+      "time_secs": 28.0,
+      "label": "VIBRANT NOON",
+      "preset": "CinematicVibrant",
+      "time_of_day": 11.2,
+      "weather_rain": 0.0
+    },
+    {
+      "id": "lk_03",
+      "time_secs": 60.0,
+      "label": "GOLDEN SUNSET",
+      "preset": "GoldenHourHdr",
+      "time_of_day": 17.8,
+      "weather_rain": 0.0
+    },
+    {
+      "id": "lk_04",
+      "time_secs": 82.0,
+      "label": "NEON TWILIGHT",
+      "preset": "NeonNight",
+      "time_of_day": 20.6,
+      "weather_rain": 0.15
+    }
+  ],
+  "look": {
+    "renderer": "Raster",
+    "path_tracer": {
+      "denoiser": true,
+      "upscale_2x": true,
+      "max_bounces": 4,
+      "spp_per_pass": 2,
+      "max_samples": 64,
+      "denoise_still": false,
+      "dof_enabled": false,
+      "dof_f_stop": 2.8,
+      "dof_focal_distance": 18.0,
+      "dof_aperture_blades": 6,
+      "adaptive_sampling": true,
+      "adaptive_threshold": 0.015,
+      "bloom_intensity": 0.25,
+      "bloom_threshold": 1.2,
+      "caustics_strength": 0.75,
+      "volumetric_fog_steps": 6,
+      "motion_blur_shutter": 0.5
+    },
+    "lights": {
+      "strength": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "style": "Vibrant",
+    "clock": null,
+    "custom_sun": false,
+    "lens": {
+      "streaks": 0.0,
+      "streak_angle_deg": 0.0,
+      "flares": 0.0,
+      "vignette": 0.0,
+      "chromatic_aberration": 0.0
+    },
+    "preset": "CinematicVibrant",
+    "hdr_mode": "Hdr10Pq",
+    "peak_nits": 1000.0,
+    "exposure_ev": 0.25,
+    "vibrance": 1.32,
+    "saturation": 1.12,
+    "contrast": 1.08,
+    "sun_elevation_deg": 34.0,
+    "sun_azimuth_deg": 138.0,
+    "override_time_of_day": true,
+    "time_of_day": 9.8,
+    "cloud_coverage": 0.44,
+    "cloud_density": 0.72,
+    "fog_density": 0.24,
+    "water_reflection": 0.88,
+    "water_caustics": 0.65,
+    "bloom_intensity": 0.36,
+    "tonemapper": "AgxPunchy",
+    "weather_rain": 0.0,
+    "weather": {
+      "kind": "Clear",
+      "intensity": 0.0,
+      "wetness": 0.0,
+      "puddle_coverage": 0.35
+    },
+    "waves": {
+      "height": 0.35,
+      "choppiness": 0.6,
+      "speed": 1.0
+    },
+    "wind": {
+      "strength": 0.35,
+      "direction_deg": 35.0,
+      "gustiness": 0.4
+    },
+    "particles": {
+      "enabled": false,
+      "density": 1.0,
+      "max_particles": 25000,
+      "rain": 1.0,
+      "snow": 1.0,
+      "embers": 0.6,
+      "fireflies": 0.5,
+      "dust": 0.45,
+      "leaves": 0.4,
+      "splashes": 0.8
+    }
+  },
+  "preview": {
+    "mode": "Automatic",
+    "renderer": "Raster",
+    "path_tracer": {
+      "denoiser": true,
+      "upscale_2x": true,
+      "denoise_still": false,
+      "max_bounces": 4,
+      "spp_per_pass": 2,
+      "max_samples": 64,
+      "adaptive_sampling": true,
+      "adaptive_threshold": 0.015,
+      "volumetric_fog_steps": 6
+    },
+    "world": {
+      "render_distance_chunks": 128,
+      "near_detail_chunks": 32,
+      "keep_unloaded_chunks": true,
+      "distant_horizons_lods": true,
+      "lod_quality": 3,
+      "vram_budget_mb": 12288,
+      "ram_budget_mb": 16384,
+      "worker_threads": 12,
+      "shadow_resolution": 4096,
+      "msaa_samples": 4
+    }
+  },
+  "visibility": {
+    "players": true,
+    "mobs": true,
+    "other_entities": true
+  },
+  "world": {
+    "render_distance_chunks": 128,
+    "near_detail_chunks": 32,
+    "keep_unloaded_chunks": true,
+    "distant_horizons_lods": true,
+    "lod_quality": 3,
+    "vram_budget_mb": 12288,
+    "ram_budget_mb": 16384,
+    "worker_threads": 12,
+    "shadow_resolution": 4096,
+    "msaa_samples": 4
+  },
+  "resource_packs": [
+    {
+      "id": "pack_pbr_01",
+      "name": "Patrix 32x Architecture",
+      "filename": "Patrix_1.21.4_32x_LabPBR.zip",
+      "mc_version": "1.21.4",
+      "enabled": true,
+      "is_vanilla": false,
+      "lab_pbr": true,
+      "resolution_px": 32,
+      "size_mb": 86.4
+    },
+    {
+      "id": "pack_pbr_02",
+      "name": "AVPBR Foliage & Stone",
+      "filename": "AVPBR_R1.6_1.21.4.zip",
+      "mc_version": "1.21.4",
+      "enabled": true,
+      "is_vanilla": false,
+      "lab_pbr": true,
+      "resolution_px": 16,
+      "size_mb": 42.1
+    },
+    {
+      "id": "pack_ctm_03",
+      "name": "Connected Glass & Timber",
+      "filename": "StageCTM_1.21.4.zip",
+      "mc_version": "1.21.4",
+      "enabled": false,
+      "is_vanilla": false,
+      "lab_pbr": false,
+      "resolution_px": 16,
+      "size_mb": 11.8
+    },
+    {
+      "id": "pack_vanilla",
+      "name": "Vanilla 1.21.4 Assets",
+      "filename": "minecraft-1.21.4-client.jar",
+      "mc_version": "1.21.4",
+      "enabled": true,
+      "is_vanilla": true,
+      "lab_pbr": false,
+      "resolution_px": 16,
+      "size_mb": 24.6
+    }
+  ],
+  "export": {
+    "resolution": "Uhd4k",
+    "custom_width": 3840,
+    "custom_height": 2160,
+    "fps": 60,
+    "codec": "Hevc",
+    "backend": "Auto",
+    "hdr_mode": "Hdr10Pq",
+    "crf_or_cq": 18,
+    "bitrate_mbps": 65,
+    "audio_enabled": false,
+    "output_path": "F:\\Renders\\Citadel_MegaBuild_4K60_HDR10.mp4",
+    "samples": 8,
+    "shutter_degrees": 0.0
+  },
+  "telemetry": {
+    "fps": 92.19199,
+    "frame_time_ms": 10.846929,
+    "chunks_full": 1,
+    "chunks_lod": 0,
+    "vram_used_mb": 16,
+    "vram_budget_mb": 12288,
+    "ram_used_mb": 6840,
+    "ram_budget_mb": 16384,
+    "active_workers": 12
+  }
+}

@@ -129,7 +129,7 @@ pub struct StillJob {
 }
 
 impl StillJob {
-    pub(crate) fn spawn(
+    pub fn spawn(
         project: StageProject,
         assets: CachedAssets,
         skins: PlayerSkinBank,

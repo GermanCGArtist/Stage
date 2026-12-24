@@ -16,6 +16,7 @@ optix-cuda = ["dep:stage-nvidia", "stage-nvidia/optix-cuda", "stage-session/opti
 stage-nvidia = { path = "../stage-nvidia", optional = true }
 stage-types = { path = "../stage-types" }
 stage-edit = { path = "../stage-edit" }
+stage-automation = { path = "../stage-automation" }
 stage-replay = { path = "../stage-replay" }
 stage-render = { path = "../stage-render" }
 stage-encode = { path = "../stage-encode" }

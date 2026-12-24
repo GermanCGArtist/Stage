@@ -80,6 +80,7 @@ pub(crate) fn ui_world_section(
                     .add(
                         egui::DragValue::new(&mut project.preview.world.render_distance_chunks)
                             .range(1..=u32::MAX)
+                            .clamp_existing_to_range(false)
                             .suffix(" ch"),
                     )
                     .changed()
@@ -98,6 +99,7 @@ pub(crate) fn ui_world_section(
                     .add(
                         egui::DragValue::new(&mut project.preview.world.near_detail_chunks)
                             .range(1..=u32::MAX)
+                            .clamp_existing_to_range(false)
                             .suffix(" ch"),
                     )
                     .changed()

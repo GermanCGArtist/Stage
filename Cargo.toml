@@ -9,6 +9,7 @@ members = [
     "crates/stage-render",
     "crates/stage-encode",
     "crates/stage-session",
+    "crates/stage-automation",
     "crates/stage-ui",
     "crates/stage-ui-timeline",
     "crates/stage-ui-viewport",

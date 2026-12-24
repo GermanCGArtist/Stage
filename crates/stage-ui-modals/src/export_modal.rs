@@ -248,12 +248,14 @@ fn export_settings(
             ui.add(
                 egui::DragValue::new(&mut export.custom_width)
                     .range(640..=7680)
+                    .clamp_existing_to_range(false)
                     .suffix(" px"),
             );
             ui.label("×");
             ui.add(
                 egui::DragValue::new(&mut export.custom_height)
                     .range(360..=4320)
+                    .clamp_existing_to_range(false)
                     .suffix(" px"),
             );
         });
@@ -295,6 +297,7 @@ fn export_settings(
         ui.spacing_mut().slider_width = 110.0;
         ui.add(
             egui::Slider::new(&mut export.shutter_degrees, 0.0..=360.0)
+                .clamping(egui::SliderClamping::Edits)
                 .step_by(5.0)
                 .suffix("°"),
         )
@@ -318,12 +321,18 @@ fn export_settings(
     });
     field(ui, palette, "Quality", |ui| {
         ui.spacing_mut().slider_width = 110.0;
-        ui.add(egui::Slider::new(&mut export.crf_or_cq, 12..=32))
-            .on_hover_text("Lower values keep more detail and make larger files.");
+        ui.add(
+            egui::Slider::new(&mut export.crf_or_cq, 12..=32).clamping(egui::SliderClamping::Edits),
+        )
+        .on_hover_text("Lower values keep more detail and make larger files.");
     });
     field(ui, palette, "Bit rate", |ui| {
         ui.spacing_mut().slider_width = 110.0;
-        ui.add(egui::Slider::new(&mut export.bitrate_mbps, 15..=250).suffix(" Mbit/s"));
+        ui.add(
+            egui::Slider::new(&mut export.bitrate_mbps, 15..=250)
+                .clamping(egui::SliderClamping::Edits)
+                .suffix(" Mbit/s"),
+        );
     });
     field(ui, palette, "Encoder", |ui| {
         choice(
@@ -405,15 +414,21 @@ fn export_settings(
             ui.add(
                 egui::DragValue::new(&mut pt.max_bounces)
                     .range(1..=8)
+                    .clamp_existing_to_range(false)
                     .speed(0.1),
             );
         });
         field(ui, palette, "Samples", |ui| {
-            ui.add(egui::DragValue::new(&mut pt.max_samples).range(8..=256));
+            ui.add(
+                egui::DragValue::new(&mut pt.max_samples)
+                    .range(8..=256)
+                    .clamp_existing_to_range(false),
+            );
             ui.label("in passes of");
             ui.add(
                 egui::DragValue::new(&mut pt.spp_per_pass)
                     .range(1..=16)
+                    .clamp_existing_to_range(false)
                     .speed(0.1),
             );
         });
@@ -421,7 +436,9 @@ fn export_settings(
             field(ui, palette, "Noise limit", |ui| {
                 ui.spacing_mut().slider_width = 110.0;
                 ui.add(
-                    egui::Slider::new(&mut pt.adaptive_threshold, 0.002..=0.1).fixed_decimals(3),
+                    egui::Slider::new(&mut pt.adaptive_threshold, 0.002..=0.1)
+                        .clamping(egui::SliderClamping::Edits)
+                        .fixed_decimals(3),
                 );
             });
         }
@@ -451,6 +468,7 @@ fn terrain_settings(ui: &mut egui::Ui, palette: &Palette, world: &mut WorldRende
             .add(
                 egui::DragValue::new(&mut world.render_distance_chunks)
                     .range(1..=u32::MAX)
+                    .clamp_existing_to_range(false)
                     .suffix(" chunks"),
             )
             .changed();
@@ -459,7 +477,11 @@ fn terrain_settings(ui: &mut egui::Ui, palette: &Palette, world: &mut WorldRende
         }
         ui.label("full detail to");
         if ui
-            .add(egui::DragValue::new(&mut world.near_detail_chunks).range(1..=u32::MAX))
+            .add(
+                egui::DragValue::new(&mut world.near_detail_chunks)
+                    .range(1..=u32::MAX)
+                    .clamp_existing_to_range(false),
+            )
             .changed()
         {
             world.render_distance_chunks =

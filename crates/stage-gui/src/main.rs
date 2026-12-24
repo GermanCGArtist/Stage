@@ -1,6 +1,7 @@
 //! Stage — Native Minecraft Flashback Timelapse Renderer & Studio UI.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod automation;
 mod benchmark;
 mod cli;
 mod editing;
@@ -15,8 +16,9 @@ mod updates;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
+use automation::Automation;
 use cli::{CaptureWhen, CliArgs, parse_cli_args};
 use final_preview::FinalPreview;
 use layout::{PanelId, Workspace};
@@ -48,6 +50,8 @@ const PROBING_NOTICE: &str = "Checking FFmpeg…";
 struct StageApp {
     project: StageProject,
     project_file_path: Option<PathBuf>,
+    /// The state of that file when it was read or saved here.
+    file_seen: Option<(u64, SystemTime)>,
     session: Option<SessionEngine>,
     started_at: Instant,
     theme: ThemePreset,
@@ -79,6 +83,7 @@ struct StageApp {
     show_export_modal: bool,
     export_state: ExportModalState,
     render: QueueView,
+    automation: Automation,
     show_mub_modal: bool,
     mub_modal_state: MubImportModalState,
     show_minimap: bool,
@@ -151,9 +156,11 @@ impl StageApp {
 
         let preferences = PreferenceStore::load();
         let theme = cli.theme.unwrap_or_else(|| preferences.saved().theme());
+        let automation = Automation::new(preferences.saved().automation, cli.automation);
         let mut app = Self {
             project: StageProject::demo_citadel(),
             project_file_path: None,
+            file_seen: None,
             session,
             started_at: Instant::now(),
             theme,
@@ -177,6 +184,7 @@ impl StageApp {
             show_export_modal: cli.open_export_modal,
             export_state: ExportModalState::default(),
             render: QueueView::new(cli.open_render_queue),
+            automation,
             show_mub_modal: cli.open_mub_modal,
             mub_modal_state: MubImportModalState::default(),
             show_minimap: false,
@@ -310,6 +318,20 @@ impl StageApp {
         }
     }
 
+    /// Saves the project and continues with that file.
+    fn write_project(&mut self, path: &Path) -> std::io::Result<()> {
+        self.project.save_to_file(path)?;
+        self.project_file_path = Some(path.to_owned());
+        self.file_seen = self.file_state();
+        Ok(())
+    }
+
+    /// Size and time of the project file, to notice when another program writes it.
+    fn file_state(&self) -> Option<(u64, SystemTime)> {
+        let file = std::fs::metadata(self.project_file_path.as_ref()?).ok()?;
+        Some((file.len(), file.modified().ok()?))
+    }
+
     fn save_project_dialog(&mut self, force_prompt: bool) {
         let target = if !force_prompt && self.project_file_path.is_some() {
             self.project_file_path.clone()
@@ -346,9 +368,8 @@ impl StageApp {
             if !fname.to_ascii_lowercase().ends_with(".stage.json") {
                 path.set_extension("stage.json");
             }
-            match self.project.save_to_file(&path) {
+            match self.write_project(&path) {
                 Ok(()) => {
-                    self.project_file_path = Some(path.clone());
                     let short = path
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
@@ -923,6 +944,7 @@ impl StageApp {
     }
 
     fn shutdown(&mut self) {
+        self.automation.stop();
         self.render.queue.shut_down();
         if let Some(eng) = &mut self.session {
             eng.renderer.lock().detach_path_tracer();
@@ -963,6 +985,7 @@ impl eframe::App for StageApp {
         // Poll non-blocking background UI tasks (MUB scan, encoder probe, pack reload)
         self.poll_background_tasks(ctx);
 
+        self.poll_automation(ctx);
         self.poll_render_queue(ctx);
 
         let palette = Palette::for_preset(self.theme);

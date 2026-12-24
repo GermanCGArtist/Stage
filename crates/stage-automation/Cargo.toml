@@ -1,0 +1,31 @@
+[package]
+name = "stage-automation"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stage-mcp"
+path = "src/bin/stage-mcp/main.rs"
+
+[features]
+default = []
+optix-cuda = ["stage-session/optix-cuda", "dep:stage-nvidia", "stage-nvidia/optix-cuda"]
+
+[dependencies]
+stage-types = { path = "../stage-types" }
+stage-edit = { path = "../stage-edit" }
+stage-session = { path = "../stage-session" }
+stage-nvidia = { path = "../stage-nvidia", optional = true }
+anyhow.workspace = true
+base64 = "0.22"
+crossbeam-channel.workspace = true
+getrandom = "0.3"
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

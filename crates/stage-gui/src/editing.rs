@@ -1,6 +1,6 @@
 //! Edits that the timeline, the shortcuts and other programs make through shared commands.
 
-use stage_edit::{Applied, EditCommand, EditError, EditGroup, KeySpec, KeyValues};
+use stage_edit::{Applied, Author, EditCommand, EditError, EditGroup, KeySpec, KeyValues, USER};
 use stage_types::{FlashbackClipRef, ResourcePackEntry};
 
 use crate::*;
@@ -22,9 +22,16 @@ impl StageApp {
     }
 
     /// Applies commands as one undo step and brings the scene and the selection up to date.
-    pub(crate) fn apply_edits(&mut self, group: &EditGroup) -> Result<Applied, EditError> {
+    pub(crate) fn apply_edits(
+        &mut self,
+        group: &EditGroup,
+        author: Author,
+    ) -> Result<Applied, EditError> {
         let before = self.sources();
-        let applied = self.timeline.history.apply(&mut self.project, group)?;
+        let applied = self
+            .timeline
+            .history
+            .apply(&mut self.project, group, author)?;
         if !applied.changed.is_empty() {
             self.after_edit(&before);
         }
@@ -33,7 +40,7 @@ impl StageApp {
 
     /// Runs one command for the user. Explains in the status bar why it did not work.
     fn command(&mut self, label: &str, command: EditCommand) -> Option<Applied> {
-        match self.apply_edits(&EditGroup::new(label, vec![command])) {
+        match self.apply_edits(&EditGroup::new(label, vec![command]), USER) {
             Ok(applied) => Some(applied),
             Err(error) => {
                 let message = match error {
@@ -401,6 +408,12 @@ mod tests {
         project.look.renderer = RenderMode::PathTracing;
         project.preview.path_tracer.max_samples = 1000;
         project.export.samples = 200;
+        // Values that programs may set although the fields offer less.
+        project.set_target_duration(2.0);
+        project.export.resolution = stage_types::ResolutionPreset::Custom;
+        (project.export.custom_width, project.export.custom_height) = (64, 36);
+        (project.export.crf_or_cq, project.export.bitrate_mbps) = (2, 900);
+        project.look.path_tracer.max_samples = 2;
         let before = project.clone();
         let mut show = |name: &str, add: &mut dyn FnMut(&mut egui::Ui, &mut StageProject)| {
             let ctx = egui::Context::default();
@@ -427,6 +440,12 @@ mod tests {
                 show_left_rail(ui, &palette, project, &mut tab.clone(), &mut 0, &mut 0);
             });
         }
+        show("Timeline", &mut |ui, project| {
+            let state = &mut TimelineUiState::default();
+            show_timeline_dock(
+                ui, &palette, project, state, false, &mut 0, &mut 0, true, false,
+            );
+        });
         show("Export", &mut |ui, project| {
             let state = &mut ExportModalState::default();
             show_export_modal(ui.ctx(), &palette, project, &mut true, state, None);

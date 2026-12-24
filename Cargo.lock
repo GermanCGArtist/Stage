@@ -3469,6 +3469,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-automation"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "crossbeam-channel",
+ "getrandom 0.3.4",
+ "image",
+ "serde",
+ "serde_json",
+ "stage-edit",
+ "stage-nvidia",
+ "stage-session",
+ "stage-types",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "stage-edit"
 version = "0.0.0"
 dependencies = [
@@ -3513,6 +3533,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stage-automation",
  "stage-edit",
  "stage-encode",
  "stage-nvidia",
