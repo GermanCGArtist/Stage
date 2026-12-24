@@ -186,7 +186,7 @@ pub struct MubSessionSummary {
     pub clips: Vec<MubClipSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StageProject {
     pub name: String,
     pub mc_version: String,
@@ -977,7 +977,7 @@ impl FlashbackClipRef {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineConfig {
     pub target_duration_secs: f64,
     pub playhead_secs: f64,
@@ -1191,7 +1191,7 @@ pub enum ClockSource {
     Manual,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LensEffects {
     pub streaks: f32,
@@ -1201,7 +1201,7 @@ pub struct LensEffects {
     pub chromatic_aberration: f32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SceneVisibility {
     pub players: bool,
@@ -1254,7 +1254,7 @@ impl SceneLight {
     ];
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SceneLightMix {
     pub strength: [f32; 12],
@@ -1268,7 +1268,7 @@ impl Default for SceneLightMix {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LookSettings {
     #[serde(default)]
     pub renderer: RenderMode,
@@ -1726,7 +1726,7 @@ impl TonemapperKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldRenderSettings {
     pub render_distance_chunks: u32,
     pub near_detail_chunks: u32,
@@ -1743,7 +1743,7 @@ pub struct WorldRenderSettings {
     pub msaa_samples: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourcePackEntry {
     pub id: String,
     pub name: String,
@@ -1756,7 +1756,7 @@ pub struct ResourcePackEntry {
     pub size_mb: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportSettings {
     pub resolution: ResolutionPreset,
     pub custom_width: u32,
@@ -1889,7 +1889,7 @@ impl ResolutionPreset {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderTelemetry {
     pub fps: f32,
     pub frame_time_ms: f32,

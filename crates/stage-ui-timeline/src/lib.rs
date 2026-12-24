@@ -11,14 +11,12 @@ use stage_types::{
     format_replay_hms, format_timecode, output_time_to_replay_tick,
 };
 
-pub mod timeline_history;
-
+use stage_edit::History;
 use stage_ui::icons::hint;
 use stage_ui::{
     self as theme, ButtonTone, Icon, Palette, icon_button, icon_button_sized, icon_text_button,
     with_alpha,
 };
-use timeline_history::TimelineHistory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineSelection {
@@ -77,7 +75,7 @@ pub struct TimelineUiState {
     pub selection: Option<TimelineSelection>,
     grab: Option<Grab>,
     pub reveal_camera: Option<usize>,
-    pub history: TimelineHistory,
+    pub history: History,
 }
 
 impl Default for TimelineUiState {
@@ -91,7 +89,7 @@ impl Default for TimelineUiState {
             selection: None,
             grab: None,
             reveal_camera: None,
-            history: TimelineHistory::default(),
+            history: History::default(),
         }
     }
 }
@@ -321,16 +319,18 @@ fn show_transport(
         );
         ui.add_space(4.0);
 
-        for (icon, name, enabled, action) in [
+        for (icon, name, label, enabled, action) in [
             (
                 Icon::Undo,
                 "Undo",
+                state.history.undo_label(),
                 state.history.can_undo(),
                 TimelineAction::Undo,
             ),
             (
                 Icon::Redo,
                 "Redo",
+                state.history.redo_label(),
                 state.history.can_redo(),
                 TimelineAction::Redo,
             ),
@@ -340,8 +340,9 @@ fn show_transport(
             } else {
                 "Ctrl+Shift+Z"
             };
+            let name = label.map_or_else(|| name.to_owned(), |label| format!("{name} {label}"));
             ui.add_enabled_ui(enabled, |ui| {
-                if icon_button(ui, palette, icon, name, key, ButtonTone::Quiet).clicked() {
+                if icon_button(ui, palette, icon, &name, key, ButtonTone::Quiet).clicked() {
                     actions.push(action);
                 }
             });

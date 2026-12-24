@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/stage-types",
+    "crates/stage-edit",
     "crates/stage-replay",
     "crates/stage-assets",
     "crates/stage-world",

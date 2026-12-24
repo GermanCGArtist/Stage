@@ -17,6 +17,7 @@ pub(crate) enum CaptureWhen {
     Settled,
 }
 
+#[derive(Default)]
 pub(crate) struct CliArgs {
     /// Overrides the saved theme for this run.
     pub theme: Option<ThemePreset>,

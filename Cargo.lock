@@ -3469,6 +3469,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-edit"
+version = "0.0.0"
+dependencies = [
+ "glam",
+ "serde",
+ "serde_json",
+ "stage-types",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "stage-encode"
 version = "0.0.0"
 dependencies = [
@@ -3502,6 +3513,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stage-edit",
  "stage-encode",
  "stage-nvidia",
  "stage-render",
@@ -3671,6 +3683,7 @@ version = "0.0.0"
 dependencies = [
  "eframe",
  "egui",
+ "stage-edit",
  "stage-types",
  "stage-ui",
 ]

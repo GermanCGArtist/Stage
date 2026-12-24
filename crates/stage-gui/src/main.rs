@@ -3,6 +3,7 @@
 
 mod benchmark;
 mod cli;
+mod editing;
 mod layout;
 mod loading;
 mod preferences;
@@ -88,6 +89,7 @@ struct StageApp {
     // Background non-blocking task receivers
     mub_scan_rx: Option<mpsc::Receiver<Result<Vec<MubSessionSummary>, String>>>,
     pack_reload_rx: Option<crossbeam_channel::Receiver<anyhow::Result<SceneAssets>>>,
+    pack_reload_again: bool,
     loading: Option<Loading>,
     scene_inputs: SceneInputs,
     jump_player_when_loaded: bool,
@@ -179,6 +181,7 @@ impl StageApp {
             status_notice: None,
             mub_scan_rx: None,
             pack_reload_rx: None,
+            pack_reload_again: false,
             loading: None,
             scene_inputs: SceneInputs::default(),
             jump_player_when_loaded: false,
@@ -378,6 +381,7 @@ impl StageApp {
 
     fn reload_resource_packs_async(&mut self) {
         if self.pack_reload_rx.is_some() {
+            self.pack_reload_again = true;
             return;
         }
         if let Some(engine) = &self.session {
@@ -436,6 +440,9 @@ impl StageApp {
                 (Err(error), _) => format!("Resource packs could not be loaded: {error:#}"),
                 (Ok(_), None) => return,
             });
+            if std::mem::take(&mut self.pack_reload_again) {
+                self.reload_resource_packs_async();
+            }
             ctx.request_repaint();
         }
         self.poll_loading(ctx);
@@ -662,19 +669,6 @@ impl StageApp {
         }
     }
 
-    fn add_camera(&mut self) {
-        self.playing = false;
-        let pose = self.viewport.current_camera_pose(&self.project);
-        let index = self.project.create_camera(pose);
-        self.select_camera(index, 0, true);
-        self.timeline.selection = Some(TimelineSelection::Camera(index));
-        self.timeline.reveal_camera = Some(index);
-        self.status_notice = Some(format!(
-            "Created {}",
-            self.project.camera_tracks[index].name
-        ));
-    }
-
     /// Shows the settings of whatever was just selected.
     fn inspect_selection(&mut self) {
         let selection = self.timeline.selection;
@@ -710,190 +704,6 @@ impl StageApp {
         }
     }
 
-    fn add_keyframe_at_playhead(&mut self) {
-        self.playing = false;
-        let pose = self.viewport.current_camera_pose(&self.project);
-        if let Some(index) = self
-            .project
-            .capture_camera_key(self.selected_camera_idx, pose)
-        {
-            self.selected_keyframe_idx = index;
-            self.timeline.selection = Some(TimelineSelection::Key(self.selected_camera_idx, index));
-            self.timeline.reveal_camera = Some(self.selected_camera_idx);
-            self.status_notice = Some(format!(
-                "Captured keyframe at {:.2}s",
-                self.project.camera_tracks[self.selected_camera_idx].keyframes[index].time_secs
-            ));
-        } else {
-            self.status_notice = Some("Select an unlocked camera to capture a keyframe".into());
-        }
-    }
-
-    fn add_cut_at_playhead(&mut self) {
-        self.playing = false;
-        if let Some(index) = self
-            .project
-            .assign_director_camera(self.selected_camera_idx)
-        {
-            self.timeline.selection = Some(TimelineSelection::Cut(index));
-            self.viewport.follow_director();
-            self.status_notice = Some("Assigned the selected camera at the playhead".into());
-        } else {
-            self.status_notice =
-                Some("Choose a camera and move the playhead before the end".into());
-        }
-    }
-
-    fn delete_timeline_item(&mut self, item: TimelineSelection) {
-        use TimelineSelection::*;
-        let changed = match item {
-            Clip(index) if index < self.project.clips.len() => {
-                self.project.clips.remove(index);
-                self.selected_clip_idx = index.min(self.project.clips.len().saturating_sub(1));
-                self.refresh_scene();
-                true
-            }
-            Camera(track) => {
-                if !self.project.delete_camera(track) {
-                    false
-                } else {
-                    self.selected_camera_idx =
-                        track.min(self.project.camera_tracks.len().saturating_sub(1));
-                    self.selected_keyframe_idx = 0;
-                    self.viewport.follow_director();
-                    true
-                }
-            }
-            Key(track, key) => {
-                let changed = self.project.delete_camera_key(track, key);
-                if changed {
-                    self.select_camera(track, key, true);
-                }
-                changed
-            }
-            Cut(index) => {
-                let changed = self.project.delete_director_cut(index);
-                if changed {
-                    self.viewport.follow_director();
-                }
-                changed
-            }
-            Sky(index) if index < self.project.look_keyframes.len() => {
-                self.project.look_keyframes.remove(index);
-                true
-            }
-            Remap(index) if index > 0 && index + 1 < self.project.timeline.time_remap.len() => {
-                self.project.timeline.time_remap.remove(index);
-                true
-            }
-            _ => false,
-        };
-        if changed {
-            self.timeline.clear_selection();
-            self.playing = false;
-        } else {
-            self.status_notice = Some("This item is locked or is a required remap endpoint".into());
-        }
-    }
-
-    fn move_timeline_item(&mut self, item: TimelineSelection, time: f64, duplicate: bool) {
-        use TimelineSelection::*;
-        let result = match item {
-            Key(track, index) => {
-                let index = if duplicate {
-                    self.project.duplicate_camera_key(track, index, time)
-                } else {
-                    let Some(key) = self
-                        .project
-                        .camera_tracks
-                        .get(track)
-                        .and_then(|track| track.keyframes.get(index))
-                    else {
-                        return;
-                    };
-                    self.project.move_camera_key(track, &key.id.clone(), time)
-                };
-                index.map(|index| {
-                    (
-                        Key(track, index),
-                        self.project.camera_tracks[track].keyframes[index].time_secs,
-                    )
-                })
-            }
-            Cut(index) => self
-                .project
-                .move_director_boundary(index, time)
-                .map(|time| (item, time)),
-            Sky(index) if index < self.project.look_keyframes.len() => {
-                let frame = self.project.timeline.frame_duration();
-                let cues = &mut self.project.look_keyframes;
-                if cues.iter().enumerate().any(|(other, cue)| {
-                    other != index && (cue.time_secs - time).abs() < frame * 0.5
-                }) {
-                    None
-                } else {
-                    let mut cue = cues.remove(index);
-                    cue.time_secs = time;
-                    let index = cues.partition_point(|other| other.time_secs < time);
-                    cues.insert(index, cue);
-                    Some((Sky(index), time))
-                }
-            }
-            Remap(index) if index > 0 && index + 1 < self.project.timeline.time_remap.len() => {
-                let duration = self.project.timeline.target_duration_secs;
-                let gap = self.project.timeline.frame_duration() / duration;
-                let points = &mut self.project.timeline.time_remap;
-                let min = points[index - 1].output_norm + gap;
-                let max = points[index + 1].output_norm - gap;
-                if min <= max {
-                    points[index].output_norm = (time / duration).clamp(min, max);
-                    Some((item, points[index].output_norm * duration))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some((selected, time)) = result {
-            self.timeline.selection = Some(selected);
-            self.project.timeline.playhead_secs = time;
-            self.playing = false;
-            match selected {
-                Key(track, index) => self.select_camera(track, index, true),
-                Cut(_) => self.viewport.follow_director(),
-                _ => {}
-            }
-        } else {
-            self.status_notice = Some("Choose an unoccupied frame inside the item's range".into());
-        }
-    }
-
-    fn restore_timeline_edit(&mut self, redo: bool) {
-        let clips = self.project.clips.clone();
-        let changed = if redo {
-            self.timeline.history.redo(&mut self.project)
-        } else {
-            self.timeline.history.undo(&mut self.project)
-        };
-        if changed {
-            self.playing = false;
-            self.timeline.clear_selection();
-            if self.project.clips != clips {
-                self.refresh_scene();
-                self.selected_clip_idx = self
-                    .selected_clip_idx
-                    .min(self.project.clips.len().saturating_sub(1));
-            }
-            self.select_camera(
-                self.selected_camera_idx
-                    .min(self.project.camera_tracks.len().saturating_sub(1)),
-                self.selected_keyframe_idx,
-                false,
-            );
-            self.viewport.follow_director();
-        }
-    }
-
     fn toggle_play(&mut self) {
         self.playing = !self.playing;
         if self.playing {
@@ -920,7 +730,7 @@ impl StageApp {
                 && !self.show_export_modal
                 && !self.show_mub_modal
             {
-                self.restore_timeline_edit(i.modifiers.shift);
+                self.restore_edit(i.modifiers.shift);
                 return;
             }
             if i.modifiers.command && i.key_pressed(egui::Key::O) {
@@ -1265,8 +1075,8 @@ impl eframe::App for StageApp {
                             );
                         }
                         TimelineAction::Scrub => self.playing = false,
-                        TimelineAction::Undo => self.restore_timeline_edit(false),
-                        TimelineAction::Redo => self.restore_timeline_edit(true),
+                        TimelineAction::Undo => drop(self.restore_edit(false)),
+                        TimelineAction::Redo => drop(self.restore_edit(true)),
                         TimelineAction::AddCamera => self.add_camera(),
                         TimelineAction::AddKeyframe => self.add_keyframe_at_playhead(),
                         TimelineAction::Delete(item) => self.delete_timeline_item(item),
@@ -1541,13 +1351,7 @@ impl eframe::App for StageApp {
             ctx.request_repaint();
         }
 
-        if self
-            .timeline
-            .history
-            .observe(&self.project, ctx.input(|i| i.pointer.primary_down()))
-        {
-            ctx.request_repaint();
-        }
+        self.observe_edits(ctx);
         self.updater.show(ctx);
         self.show_preferences_window(ctx, &palette);
         self.sync_preferences(ctx);

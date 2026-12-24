@@ -41,6 +41,8 @@ pub(crate) struct Loading {
     phase: LoadPhase,
     started: Instant,
     error: Option<String>,
+    /// The project already has what the load found out about its clips.
+    details_applied: bool,
 }
 
 /// Inputs of the scene that is on screen, to undo a change that cannot be loaded.
@@ -108,16 +110,22 @@ impl StageApp {
     /// Applies changed clips or terrain to the scene.
     pub(crate) fn refresh_scene(&mut self) {
         self.playing = false;
-        if self.scene_pending() {
+        let purpose = if self.scene_pending()
+            && let Some(Purpose::Open { previous, .. }) =
+                self.loading.take().map(|loading| loading.purpose)
+        {
             // The project is still opening: start over with its current clips.
-            let project = self.project.clone();
-            let file = self.project_file_path.clone();
-            self.open_project(project, file, false);
-            return;
-        }
+            Purpose::Open {
+                next: None,
+                place_cameras: false,
+                previous,
+            }
+        } else {
+            Purpose::Refresh
+        };
         let project = self.project.clone();
         let name = project.name.clone();
-        self.begin(&project, false, name, Purpose::Refresh);
+        self.begin(&project, false, name, purpose);
     }
 
     fn begin(&mut self, project: &StageProject, cameras: bool, name: String, purpose: Purpose) {
@@ -128,6 +136,7 @@ impl StageApp {
             phase: LoadPhase::Clips(0, 0),
             started: Instant::now(),
             error: None,
+            details_applied: false,
         };
         match self
             .session
@@ -172,6 +181,9 @@ impl StageApp {
                     if self.become_editable() {
                         details.apply(&mut self.project);
                         self.timeline.history.reset(&self.project);
+                        if let Some(loading) = &mut self.loading {
+                            loading.details_applied = true;
+                        }
                     }
                 }
                 LoadEvent::Finished(result) => match *result {
@@ -249,8 +261,9 @@ impl StageApp {
             self.load_failed(format!("{error:#}"));
             return;
         }
-        if !opened {
+        if !loading.details_applied {
             details.apply(&mut self.project);
+            self.timeline.history.absorb(&self.project);
         }
         self.scene_inputs = SceneInputs::of(&self.project);
         self.forget_map();
@@ -301,6 +314,7 @@ impl StageApp {
                 self.selected_clip_idx = self
                     .selected_clip_idx
                     .min(self.project.clips.len().saturating_sub(1));
+                self.timeline.history.absorb(&self.project);
                 self.status_notice = Some(format!("The change was undone: {error}"));
                 self.loading = None;
             }
