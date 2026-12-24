@@ -2033,10 +2033,15 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let scripted = cli.screenshot_path.is_some() || cli.window_size.is_some();
     let options = eframe::NativeOptions {
+        // Scripted windows must not change the size a user gets next time.
+        persist_window: !scripted,
+        persistence_path: std::env::var_os(stage_types::paths::CONFIG_DIR_ENV)
+            .map(|dir| PathBuf::from(dir).join("window.ron")),
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size(Vec2::new(1600.0, 960.0))
-            .with_min_inner_size(Vec2::new(1180.0, 720.0))
+            .with_inner_size(cli.window_size.unwrap_or([1600.0, 960.0]))
+            .with_min_inner_size(Vec2::new(960.0, 600.0))
             .with_title("Stage — Native Flashback Timelapse Studio")
             .with_icon(theme::build_window_icon()),
         wgpu_options,

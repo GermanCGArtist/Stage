@@ -36,6 +36,9 @@ pub(crate) struct StartupApp {
 impl StartupApp {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>, cli: CliArgs) -> Self {
         theme::apply_theme(&cc.egui_ctx, cli.theme);
+        if let Some(scale) = cli.ui_scale {
+            cc.egui_ctx.set_zoom_factor(scale);
+        }
         Self {
             theme: cli.theme,
             state: State::Waiting {

@@ -1,6 +1,7 @@
 //! Core data model, deterministic time-remap math, and camera spline evaluation for Stage.
 
 mod camera_edit;
+pub mod paths;
 
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};

@@ -16,6 +16,9 @@ pub(crate) struct CliArgs {
     pub open_project: Option<PathBuf>,
     pub benchmark: Option<PathBuf>,
     pub open_world: Option<PathBuf>,
+    /// Fixed window size in points, for repeatable screenshots.
+    pub window_size: Option<[f32; 2]>,
+    pub ui_scale: Option<f32>,
 }
 
 pub(crate) fn parse_cli_args() -> CliArgs {
@@ -30,6 +33,8 @@ pub(crate) fn parse_cli_args() -> CliArgs {
     let mut open_project = None;
     let mut benchmark = None;
     let mut open_world = None;
+    let mut window_size = None;
+    let mut ui_scale = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -88,6 +93,13 @@ pub(crate) fn parse_cli_args() -> CliArgs {
             "--world" => {
                 open_world = args.next().map(PathBuf::from);
             }
+            "--size" => window_size = args.next().and_then(|val| parse_size(&val)),
+            "--ui-scale" => {
+                ui_scale = args
+                    .next()
+                    .and_then(|val| val.parse().ok())
+                    .filter(|scale| (0.5..=4.0).contains(scale));
+            }
             _ => {}
         }
     }
@@ -104,5 +116,28 @@ pub(crate) fn parse_cli_args() -> CliArgs {
         open_project,
         benchmark,
         open_world,
+        window_size,
+        ui_scale,
+    }
+}
+
+fn parse_size(text: &str) -> Option<[f32; 2]> {
+    let (width, height) = text.split_once(['x', 'X'])?;
+    let size = [width.trim().parse().ok()?, height.trim().parse().ok()?];
+    size.iter()
+        .all(|side: &f32| (320.0..=16384.0).contains(side))
+        .then_some(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_size;
+
+    #[test]
+    fn window_sizes_are_parsed_and_checked() {
+        assert_eq!(parse_size("1280x720"), Some([1280.0, 720.0]));
+        assert_eq!(parse_size("1280"), None);
+        assert_eq!(parse_size("NaNx720"), None);
+        assert_eq!(parse_size("1x1"), None);
     }
 }
