@@ -1,0 +1,86 @@
+// Vertex layouts, material flags and per-frame settings shared by every path
+// tracing backend and its host code. Scalars and fixed arrays only, so C++,
+// CUDA and Metal agree on every byte.
+#pragma once
+
+#ifdef __METAL_VERSION__
+#include <metal_stdlib>
+using namespace metal;
+#else
+#include <stdint.h>
+#endif
+
+// Matches stage_render::types::TerrainVertex.
+struct PtTerrainVertex {
+    float pos[3];
+    uint32_t normal_ao_light;
+    float uv_tile[3];
+    uint32_t tint_emissive;
+};
+static_assert(sizeof(PtTerrainVertex) == 32, "PtTerrainVertex must be 32 bytes");
+
+// Matches stage_render::entities::EntityVertex.
+struct PtEntityVertex {
+    float pos[3];
+    float normal[3];
+    float uv[2];
+    float color[4];
+    uint32_t skin_layer;
+};
+static_assert(sizeof(PtEntityVertex) == 52, "PtEntityVertex must be 52 bytes");
+
+// Material flag bits matching stage_render::types.
+#define PT_MAT_WATER   (1u << 0)
+#define PT_MAT_FOLIAGE (1u << 1)
+#define PT_MAT_LOD     (1u << 2)
+#define PT_MAT_GLASS   (1u << 3)
+
+// Launch parameters every backend passes to the core. Each backend's
+// PtLaunchParams embeds this block, so a new setting is added once.
+#define PT_FRAME_FIELDS \
+    float inv_view_proj[16]; \
+    float prev_view_proj[16]; \
+    float prev_inv_view_proj[16]; \
+    float camera_pos[3]; \
+    float time_secs; \
+    float prev_camera_pos[3]; \
+    float sun_intensity; \
+    float sun_dir[3]; \
+    float weather_rain; \
+    float sun_color[3]; \
+    float fog_density; \
+    float sky_zenith[3]; \
+    float exposure_ev; \
+    float sky_horizon[3]; \
+    float water_reflection; \
+    float water_caustics; \
+    uint32_t vanilla; \
+    float cloud_coverage; \
+    float cloud_density; \
+    float caustics_strength; \
+    uint32_t volumetric_fog_steps; \
+    uint32_t dof_enabled; \
+    float dof_f_stop; \
+    float dof_focal_distance; \
+    uint32_t dof_aperture_blades; \
+    uint32_t adaptive_sampling; \
+    float adaptive_threshold; \
+    float motion_blur_shutter; \
+    uint32_t accum_samples; \
+    uint32_t weather_kind; \
+    float weather_intensity; \
+    float wetness; \
+    float puddle_coverage; \
+    float wave_height; \
+    float wave_choppiness; \
+    float wave_speed; \
+    float wind_strength; \
+    float wind_direction_deg; \
+    float wind_gustiness; \
+    float light_mix[12]; \
+    uint32_t render_width; \
+    uint32_t render_height; \
+    uint32_t spp; \
+    uint32_t max_bounces; \
+    uint32_t frame_index; \
+    uint32_t reset_history;

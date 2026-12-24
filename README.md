@@ -97,6 +97,19 @@ Stage is organized as 16 Rust crates in one workspace.
 - **UI libraries (`version = "0.0.0"`):** `stage-ui` (theme & shared widgets), `stage-ui-timeline`, `stage-ui-viewport`, `stage-ui-inspector`, `stage-ui-left-rail`, `stage-ui-modals`.
 - **Binaries (`version.workspace = true`):** `stage-gui` (`stage`) and `stage-resolve-worker`.
 
+### Path tracing backends
+
+The path tracer has one shared core in `crates/stage-render/native/pt`. It holds the sampling, materials, sky, water, fog and bounce loop. `stage-nvidia` (OptiX) and `stage-metal` include it and add only ray tracing calls, memory and denoising. Change the look in the core, so every backend gets it.
+
+To check that a core change leaves the picture alone, save reference frames before it and compare afterwards on the same NVIDIA GPU.
+
+```powershell
+$env:STAGE_PT_DUMP = "$PWD/target/pt-reference"
+cargo test --locked -p stage-nvidia --features optix-cuda --test pt_reference -- --nocapture
+```
+
+Then make the change, unset `STAGE_PT_DUMP`, set `STAGE_PT_COMPARE` to the same folder and run the test again.
+
 ## Build from source
 
 Install stable Rust, then run:

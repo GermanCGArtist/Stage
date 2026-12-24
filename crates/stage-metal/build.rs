@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/metal_pt_bridge.mm");
     println!("cargo:rerun-if-changed=native/path_tracer.metal");
     println!("cargo:rerun-if-changed=native/path_tracer_post.metal");
+    println!("cargo:rerun-if-changed=../stage-render/native/pt");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let metal_pt = env::var("CARGO_FEATURE_METAL_PT").is_ok();
@@ -35,6 +36,8 @@ fn main() {
                 "-std=metal3.1",
                 "-I",
                 "native",
+                "-I",
+                "../stage-render/native",
                 shader,
                 "-o",
             ])
@@ -69,6 +72,7 @@ fn main() {
         .cpp(true)
         .file("native/metal_pt_bridge.mm")
         .include("native")
+        .include("../stage-render/native")
         .flag("-std=c++17")
         .flag("-fobjc-arc")
         .flag("-O2")

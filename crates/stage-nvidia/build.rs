@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/colorspace.cu");
     println!("cargo:rerun-if-changed=native/path_tracer.h");
     println!("cargo:rerun-if-changed=native/path_tracer.cu");
+    println!("cargo:rerun-if-changed=../stage-render/native/pt");
     println!("cargo:rerun-if-changed=native/path_tracer_post.cu");
     println!("cargo:rerun-if-changed=native/path_tracer_bridge.cpp");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -85,6 +86,7 @@ fn main() {
         "--use_fast_math".into(),
         "-std=c++17".into(),
         "-Inative".into(),
+        "-I../stage-render/native".into(),
         format!("-I{}", cuda_include.display()),
         format!("-I{}", optix_include.display()),
         "native/path_tracer.cu".into(),
@@ -149,7 +151,8 @@ fn main() {
         .object(&pt_post_obj)
         .include(&cuda_include)
         .include(&optix_include)
-        .include("native");
+        .include("native")
+        .include("../stage-render/native");
     if cfg!(windows) {
         build
             .define("NOMINMAX", None)
