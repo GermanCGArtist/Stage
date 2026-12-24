@@ -11,7 +11,9 @@ use stage_encode::{
     EncoderCapabilityReport, ExportJobConfig, ExportProgress, ExportStatus, ResolvedBackend,
     build_ffmpeg_command, select_encoder,
 };
-use stage_types::{EncodeBackend, HdrMode, ResolutionPreset, StageProject, VideoCodec};
+use stage_types::{
+    EncodeBackend, HdrMode, RenderMode, ResolutionPreset, StageProject, VideoCodec,
+};
 
 use stage_ui::{self as theme, ButtonTone, Palette, rgba};
 
@@ -125,6 +127,8 @@ pub fn show_export_modal(
 
     let mut close_clicked = false;
     let modal_w = 880.0_f32.min(screen.width() - 40.0);
+    let modal_max_h = (screen.height() - 32.0).max(240.0);
+    let body_max_h = (modal_max_h - 120.0).max(160.0);
 
     egui::Window::new("EXPORT VIDEO")
         .id(Id::new("stage_export_modal_win"))
@@ -134,6 +138,7 @@ pub fn show_export_modal(
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .min_width(modal_w)
         .max_width(modal_w)
+        .max_height(modal_max_h)
         .order(Order::Foreground)
         .frame(
             egui::Frame::new()
@@ -185,6 +190,79 @@ pub fn show_export_modal(
                 let est_mb = project
                     .export
                     .estimated_file_size_mb(project.timeline.target_duration_secs);
+
+                let (is_active, is_done, is_failed, prog_frac, status_msg, metrics_line) =
+                    if let Some(p) = live_progress {
+                        let active = matches!(
+                            p.status,
+                            ExportStatus::Preparing
+                                | ExportStatus::Encoding
+                                | ExportStatus::Finalizing
+                        );
+                        let done = p.status == ExportStatus::Completed;
+                        let failed = matches!(
+                            p.status,
+                            ExportStatus::Failed(_) | ExportStatus::Cancelled
+                        );
+                        let frac = if p.total_frames > 0 {
+                            (p.frame as f32 / p.total_frames as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let msg = match &p.status {
+                            ExportStatus::Preparing => {
+                                "PREPARING GPU & FFMPEG PIPELINE...".to_string()
+                            }
+                            ExportStatus::Encoding => {
+                                format!("ENCODING VIA {} ({:?})", p.encoder_name, p.backend)
+                            }
+                            ExportStatus::Finalizing => {
+                                "FINALIZING VIDEO CONTAINER...".to_string()
+                            }
+                            ExportStatus::Completed => {
+                                format!("RENDER COMPLETE · {}", p.encoder_name)
+                            }
+                            ExportStatus::Cancelled => "RENDER CANCELLED BY USER".to_string(),
+                            ExportStatus::Failed(err) => format!("EXPORT FAILED: {err}"),
+                        };
+                        let metrics = format!(
+                            "FRAME {}/{} ({:.0}%) · {:.1} fps · ETA {:.0}s",
+                            p.frame,
+                            p.total_frames,
+                            frac * 100.0,
+                            p.fps,
+                            p.eta_secs
+                        );
+                        (active, done, failed, frac, msg, metrics)
+                    } else if state.preview_progress > 0.0 {
+                        let cur = (total_frames as f32 * state.preview_progress).round() as u64;
+                        (
+                            false,
+                            false,
+                            false,
+                            state.preview_progress,
+                            "RENDER QUEUED (PREVIEW) · DETERMINISTIC STEPPER".into(),
+                            format!(
+                                "FRAME {cur}/{total_frames} ({:.0}%)",
+                                state.preview_progress * 100.0
+                            ),
+                        )
+                    } else {
+                        (
+                            false,
+                            false,
+                            false,
+                            0.0,
+                            "READY TO RENDER · DETERMINISTIC OFFSCREEN WGPU -> FFMPEG".into(),
+                            format!("FRAME 0/{total_frames} (0%)"),
+                        )
+                    };
+
+                egui::ScrollArea::vertical()
+                    .id_salt("stage_export_body_scroll")
+                    .max_height(body_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
 
                 // Top 2-column split: Left = Export Controls, Right = Live Render Preview Monitor
                 let left_w = (ui.available_width() - 316.0).max(380.0);
@@ -401,20 +479,6 @@ pub fn show_export_modal(
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                let ff_disp = state
-                                    .custom_ffmpeg_path
-                                    .as_deref()
-                                    .or_else(|| caps.map(|c| c.ffmpeg_path.as_str()))
-                                    .unwrap_or("ffmpeg");
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("BIN: {ff_disp}"))
-                                            .monospace()
-                                            .size(9.5)
-                                            .color(palette.ink_muted),
-                                    )
-                                    .truncate(),
-                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -448,6 +512,25 @@ pub fn show_export_modal(
                                             action =
                                                 Some(ExportModalAction::ReprobeEncoders(Some(s)));
                                         }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let ff_disp = state
+                                                    .custom_ffmpeg_path
+                                                    .as_deref()
+                                                    .or_else(|| caps.map(|c| c.ffmpeg_path.as_str()))
+                                                    .unwrap_or("ffmpeg");
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("BIN: {ff_disp}"))
+                                                            .monospace()
+                                                            .size(9.5)
+                                                            .color(palette.ink_muted),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
                                     },
                                 );
                             });
@@ -475,7 +558,8 @@ pub fn show_export_modal(
                                 );
                             });
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                 ui.label(
                                     RichText::new("ANTI-ALIASING")
                                         .monospace()
@@ -519,6 +603,90 @@ pub fn show_export_modal(
                                     "Shutter angle for camera movement. 180° looks like film. 0° is off.",
                                 );
                             });
+
+                            if project.look.renderer == RenderMode::PathTracing {
+                                ui.add_space(6.0);
+                                theme::section_header(ui, "PATH TRACER (OPTIX)", palette.focus);
+                                ui.add_space(3.0);
+                                let pt = &mut project.look.path_tracer;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                    ui.checkbox(&mut pt.denoiser, "AI Denoiser")
+                                        .on_hover_text(
+                                            "Enable OptiX AI denoising during export/preview",
+                                        );
+                                    ui.add_enabled_ui(pt.denoiser, |ui| {
+                                        ui.checkbox(&mut pt.upscale_2x, "2x AI Upscale")
+                                            .on_hover_text(
+                                                "Trace at half resolution and upscale 2x with OptiX",
+                                            );
+                                    });
+                                    ui.checkbox(&mut pt.adaptive_sampling, "Adaptive")
+                                        .on_hover_text(
+                                            "Stop tracing pixels early once noise falls below threshold",
+                                        );
+                                });
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    ui.label(
+                                        RichText::new("BOUNCES")
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(palette.ink_muted),
+                                    );
+                                    ui.add_sized(
+                                        Vec2::new(56.0, 20.0),
+                                        egui::DragValue::new(&mut pt.max_bounces)
+                                            .range(1..=8)
+                                            .speed(0.1),
+                                    );
+                                    ui.label(
+                                        RichText::new("SPP/PASS")
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(palette.ink_muted),
+                                    );
+                                    ui.add_sized(
+                                        Vec2::new(56.0, 20.0),
+                                        egui::DragValue::new(&mut pt.spp_per_pass)
+                                            .range(1..=16)
+                                            .speed(0.1),
+                                    );
+                                    ui.label(
+                                        RichText::new("SAMPLES")
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(palette.ink_muted),
+                                    );
+                                    ui.add_sized(
+                                        Vec2::new(62.0, 20.0),
+                                        egui::DragValue::new(&mut pt.max_samples)
+                                            .range(8..=256)
+                                            .speed(1.0),
+                                    );
+                                });
+                                ui.add_enabled_ui(pt.adaptive_sampling, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                        ui.label(
+                                            RichText::new("ADAPT THRESH")
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(palette.ink_muted),
+                                        );
+                                        ui.spacing_mut().slider_width = 110.0;
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut pt.adaptive_threshold,
+                                                0.002..=0.1,
+                                            )
+                                            .fixed_decimals(3)
+                                            .clamping(egui::SliderClamping::Always),
+                                        );
+                                    });
+                                });
+                            }
                         },
                     );
 
@@ -560,9 +728,16 @@ pub fn show_export_modal(
                             let p = ui.painter();
                             p.rect_filled(mon_rect, CornerRadius::ZERO, palette.bg);
                             if let Some(tex) = &state.preview_texture {
+                                let (pw, ph) = state.preview_dims;
+                                let aspect = if pw > 0 && ph > 0 {
+                                    pw as f32 / ph as f32
+                                } else {
+                                    16.0 / 9.0
+                                };
+                                let img_rect = fit_aspect_rect(mon_rect.shrink(1.0), aspect);
                                 p.image(
                                     tex.id(),
-                                    mon_rect.shrink(1.0),
+                                    img_rect,
                                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                     Color32::WHITE,
                                 );
@@ -695,73 +870,6 @@ pub fn show_export_modal(
                 ui.add_space(6.0);
 
                 // Non-overlapping Stacked Render Progress & Error Box
-                let (is_active, is_done, is_failed, prog_frac, status_msg, metrics_line) =
-                    if let Some(p) = live_progress {
-                        let active = matches!(
-                            p.status,
-                            ExportStatus::Preparing
-                                | ExportStatus::Encoding
-                                | ExportStatus::Finalizing
-                        );
-                        let done = p.status == ExportStatus::Completed;
-                        let failed = matches!(
-                            p.status,
-                            ExportStatus::Failed(_) | ExportStatus::Cancelled
-                        );
-                        let frac = if p.total_frames > 0 {
-                            (p.frame as f32 / p.total_frames as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let msg = match &p.status {
-                            ExportStatus::Preparing => {
-                                "PREPARING GPU & FFMPEG PIPELINE...".to_string()
-                            }
-                            ExportStatus::Encoding => {
-                                format!("ENCODING VIA {} ({:?})", p.encoder_name, p.backend)
-                            }
-                            ExportStatus::Finalizing => {
-                                "FINALIZING VIDEO CONTAINER...".to_string()
-                            }
-                            ExportStatus::Completed => {
-                                format!("RENDER COMPLETE · {}", p.encoder_name)
-                            }
-                            ExportStatus::Cancelled => "RENDER CANCELLED BY USER".to_string(),
-                            ExportStatus::Failed(err) => format!("EXPORT FAILED: {err}"),
-                        };
-                        let metrics = format!(
-                            "FRAME {}/{} ({:.0}%) · {:.1} fps · ETA {:.0}s",
-                            p.frame,
-                            p.total_frames,
-                            frac * 100.0,
-                            p.fps,
-                            p.eta_secs
-                        );
-                        (active, done, failed, frac, msg, metrics)
-                    } else if state.preview_progress > 0.0 {
-                        let cur = (total_frames as f32 * state.preview_progress).round() as u64;
-                        (
-                            false,
-                            false,
-                            false,
-                            state.preview_progress,
-                            "RENDER QUEUED (PREVIEW) · DETERMINISTIC STEPPER".into(),
-                            format!(
-                                "FRAME {cur}/{total_frames} ({:.0}%)",
-                                state.preview_progress * 100.0
-                            ),
-                        )
-                    } else {
-                        (
-                            false,
-                            false,
-                            false,
-                            0.0,
-                            "READY TO RENDER · DETERMINISTIC OFFSCREEN WGPU -> FFMPEG".into(),
-                            format!("FRAME 0/{total_frames} (0%)"),
-                        )
-                    };
-
                 theme::term_box(ui, palette.surface, palette.border_hi, Margin::same(8), |ui| {
                     ui.set_width(ui.available_width());
                     let status_col = if is_failed {
@@ -801,6 +909,7 @@ pub fn show_export_modal(
                     };
                     theme::term_pixel_meter(ui, palette, 28, prog_frac, fill_col, meter_w, 10.0);
                 });
+                }); // end ScrollArea
 
                 ui.add_space(8.0);
 
@@ -843,6 +952,18 @@ pub fn show_export_modal(
     }
 
     action
+}
+
+fn fit_aspect_rect(bounds: Rect, target_aspect: f32) -> Rect {
+    let bw = bounds.width().max(1.0);
+    let bh = bounds.height().max(1.0);
+    let cur = bw / bh;
+    let (w, h) = if cur > target_aspect {
+        (bh * target_aspect, bh)
+    } else {
+        (bw, bw / target_aspect)
+    };
+    Rect::from_center_size(bounds.center(), Vec2::new(w, h))
 }
 
 fn live_capability_badge(

@@ -24,6 +24,11 @@ use crate::entities::{
     EntityVertex, build_entity_geometry, generate_procedural_alex_skin,
     generate_procedural_steve_skin,
 };
+use crate::particles::{ParticleContext, build_particle_mesh_with_context};
+use crate::path_tracing::{
+    PathTracerBackend, PathTracerConfig, PathTracerFrameParams, PathTracerStats,
+};
+use crate::pt_worker::{PtRenderRequest, PtWorker};
 use crate::ray_tracing::{self, RayScene};
 use crate::shaders::{
     FrameUniforms, PostBlurUniforms, ShadowPassUniforms, entity_shadow_wgsl, entity_wgsl,
@@ -167,9 +172,13 @@ struct AtlasGpuResources {
 }
 
 struct SkinBankGpuResources {
-    _skin_array_tex: wgpu::Texture,
+    skin_array_tex: wgpu::Texture,
+    capacity: u32,
     bind_group: wgpu::BindGroup,
     lookup: HashMap<String, u32>,
+    next_layer: u32,
+    cpu_layers: Vec<u8>,
+    cpu_dirty: bool,
 }
 
 struct RenderTargets {
@@ -230,14 +239,22 @@ struct SceneSample {
     first: bool,
 }
 
+/// Returns a cached 256-entry sRGB u8 -> linear f32 lookup table (avoids per-texel `powf(2.4)`).
 #[inline]
-fn srgb_u8_to_linear(v: u8) -> f32 {
-    let s = v as f32 / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0_f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let s = i as f32 / 255.0;
+            *slot = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        t
+    })
 }
 
 #[inline]
@@ -252,15 +269,15 @@ fn linear_to_srgb_u8(l: f32) -> u8 {
 }
 
 /// Generates a bleed-free per-tile mipmap chain (`mip 0..mip_count`) for an atlas image.
-/// Each tile is downsampled strictly inside its own `[0..tile_size)` rect (using linear-light
-/// alpha-weighted box filtering for sRGB albedo, or linear averaging for normal/specular maps)
-/// before reconstructing exact wgpu mip dimensions with edge-clamped tile padding.
+/// Uses a 256-entry sRGB LUT and Rayon parallelism across tiles and mip reconstruction rows.
 pub fn generate_per_tile_atlas_mips(
     atlas: &AtlasUpload,
     src_rgba: &[u8],
     is_srgb: bool,
     mip_count: u32,
 ) -> Vec<(u32, u32, Vec<u8>)> {
+    use rayon::prelude::*;
+
     let w0 = atlas.width.max(1);
     let h0 = atlas.height.max(1);
     let ts = atlas.tile_size.max(1) as usize;
@@ -275,11 +292,15 @@ pub fn generate_per_tile_atlas_mips(
         return out;
     }
 
-    // Build clean per-tile mip pyramids strictly within each tile's inner texels
+    let srgb_lut = srgb_to_linear_lut();
+
+    // Build clean per-tile mip pyramids in parallel strictly within each tile's inner texels.
     let tile_count = cols * rows;
-    let mut tile_mips: Vec<Vec<(usize, Vec<[f32; 4]>)>> = Vec::with_capacity(tile_count);
-    for tr in 0..rows {
-        for tc in 0..cols {
+    let tile_mips: Vec<Vec<(usize, Vec<[f32; 4]>)>> = (0..tile_count)
+        .into_par_iter()
+        .map(|tile_idx| {
+            let tr = tile_idx / cols;
+            let tc = tile_idx % cols;
             let mut base = vec![[0.0_f32; 4]; ts * ts];
             for ly in 0..ts {
                 let gy = (tr * stride + pad + ly).min(h0 as usize - 1);
@@ -292,9 +313,9 @@ pub fn generate_per_tile_atlas_mips(
                     let a = src_rgba.get(idx + 3).copied().unwrap_or(255) as f32 / 255.0;
                     base[ly * ts + lx] = if is_srgb {
                         [
-                            srgb_u8_to_linear(r),
-                            srgb_u8_to_linear(g),
-                            srgb_u8_to_linear(b),
+                            srgb_lut[r as usize],
+                            srgb_lut[g as usize],
+                            srgb_lut[b as usize],
                             a,
                         ]
                     } else {
@@ -346,47 +367,49 @@ pub fn generate_per_tile_atlas_mips(
                 }
                 chain.push((next_s, next));
             }
-            tile_mips.push(chain);
-        }
-    }
+            chain
+        })
+        .collect();
 
-    // Reconstruct each mip level at exact wgpu (w0 >> m, h0 >> m) with zero cross-tile bleed
+    // Reconstruct each mip level at exact wgpu (w0 >> m, h0 >> m) in parallel by rows.
     for m in 1..mip_count {
         let mw = (w0 >> m).max(1);
         let mh = (h0 >> m).max(1);
         let mut buf = vec![255u8; (mw * mh * 4) as usize];
+        let row_bytes = (mw * 4) as usize;
+        buf.par_chunks_mut(row_bytes)
+            .enumerate()
+            .for_each(|(gy, row)| {
+                let ay = ((gy as f32 + 0.5) / mh as f32) * h0 as f32;
+                let tr = ((ay / stride as f32).floor() as usize).min(rows - 1);
+                let local_y_px = (ay - (tr * stride + pad) as f32).clamp(0.0, (ts - 1) as f32);
+                let v_norm = local_y_px / ts as f32;
 
-        for gy in 0..mh {
-            let ay = ((gy as f32 + 0.5) / mh as f32) * h0 as f32;
-            let tr = ((ay / stride as f32).floor() as usize).min(rows - 1);
-            let local_y_px = (ay - (tr * stride + pad) as f32).clamp(0.0, (ts - 1) as f32);
-            let v_norm = local_y_px / ts as f32;
+                for gx in 0..mw as usize {
+                    let ax = ((gx as f32 + 0.5) / mw as f32) * w0 as f32;
+                    let tc = ((ax / stride as f32).floor() as usize).min(cols - 1);
+                    let local_x_px = (ax - (tc * stride + pad) as f32).clamp(0.0, (ts - 1) as f32);
+                    let u_norm = local_x_px / ts as f32;
 
-            for gx in 0..mw {
-                let ax = ((gx as f32 + 0.5) / mw as f32) * w0 as f32;
-                let tc = ((ax / stride as f32).floor() as usize).min(cols - 1);
-                let local_x_px = (ax - (tc * stride + pad) as f32).clamp(0.0, (ts - 1) as f32);
-                let u_norm = local_x_px / ts as f32;
+                    let (ms, mip_pixels) = &tile_mips[tr * cols + tc][m as usize];
+                    let tx = ((u_norm * *ms as f32).floor() as usize).min(ms - 1);
+                    let ty = ((v_norm * *ms as f32).floor() as usize).min(ms - 1);
+                    let p = mip_pixels[ty * ms + tx];
 
-                let (ms, mip_pixels) = &tile_mips[tr * cols + tc][m as usize];
-                let tx = ((u_norm * *ms as f32).floor() as usize).min(ms - 1);
-                let ty = ((v_norm * *ms as f32).floor() as usize).min(ms - 1);
-                let p = mip_pixels[ty * ms + tx];
-
-                let dst = ((gy * mw + gx) * 4) as usize;
-                if is_srgb {
-                    buf[dst] = linear_to_srgb_u8(p[0]);
-                    buf[dst + 1] = linear_to_srgb_u8(p[1]);
-                    buf[dst + 2] = linear_to_srgb_u8(p[2]);
-                    buf[dst + 3] = (p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
-                } else {
-                    buf[dst] = (p[0] * 255.0).round().clamp(0.0, 255.0) as u8;
-                    buf[dst + 1] = (p[1] * 255.0).round().clamp(0.0, 255.0) as u8;
-                    buf[dst + 2] = (p[2] * 255.0).round().clamp(0.0, 255.0) as u8;
-                    buf[dst + 3] = (p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let dst = gx * 4;
+                    if is_srgb {
+                        row[dst] = linear_to_srgb_u8(p[0]);
+                        row[dst + 1] = linear_to_srgb_u8(p[1]);
+                        row[dst + 2] = linear_to_srgb_u8(p[2]);
+                        row[dst + 3] = (p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    } else {
+                        row[dst] = (p[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+                        row[dst + 1] = (p[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+                        row[dst + 2] = (p[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+                        row[dst + 3] = (p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
                 }
-            }
-        }
+            });
         out.push((mw, mh, buf));
     }
 
@@ -445,6 +468,8 @@ struct RayRenderer {
     trace: wgpu::ComputePipeline,
     trace_layout: wgpu::BindGroupLayout,
     scene: Option<RayScene>,
+    /// Cached `stage_trace_lighting_bg` keyed by `(width, height)`. Cleared on resize or TLAS change.
+    cached_trace_bg: Option<(u32, u32, wgpu::BindGroup)>,
 }
 
 struct RayMaskTargets {
@@ -458,6 +483,7 @@ fn draw_solid_chunks(
     cutout: bool,
     max_distance_squared: f32,
 ) {
+    let mut bound_page: Option<u32> = None;
     for &(distance_squared, draw_ref) in arena.opaque_draw_list() {
         if distance_squared > max_distance_squared {
             break;
@@ -470,9 +496,19 @@ fn draw_solid_chunks(
             }
         });
         if let Some(mesh) = mesh {
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            let need_bind = mesh.page_id == crate::arena::STANDALONE_PAGE_ID
+                || bound_page != Some(mesh.page_id);
+            if need_bind {
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                bound_page = (mesh.page_id != crate::arena::STANDALONE_PAGE_ID)
+                    .then_some(mesh.page_id);
+            }
+            pass.draw_indexed(
+                mesh.first_index..mesh.first_index + mesh.index_count,
+                mesh.first_vertex as i32,
+                0..1,
+            );
         }
     }
 }
@@ -613,8 +649,30 @@ pub struct StageRenderer {
     ray_renderer: Option<RayRenderer>,
     ray_active: bool,
     ray_build_pending: bool,
+    /// Per-chunk particle anchor summary for context-aware leaves, embers, and fireflies.
+    particle_anchors: HashMap<(i32, i32), ChunkParticleAnchors>,
+    pt_worker: Option<PtWorker>,
+    pt_prev_view_proj: Option<Mat4>,
+    pt_prev_inv_view_proj: Option<Mat4>,
+    pt_prev_camera_pos: Option<Vec3>,
+    pt_frame_index: u32,
+    pt_upload_buf: Vec<u16>,
+    pt_accum_frames: u32,
+    pt_accum_samples: u32,
+    pt_target_samples: u32,
+    pt_accum_key: u64,
+    pt_accum_size: (u32, u32),
+    pt_scene_rev: u64,
+    pt_generation: u64,
+    pt_in_flight: bool,
+    pt_entities_cleared: bool,
+    pt_last_stats: Option<PathTracerStats>,
+    pt_last_render_ms: f32,
+    pt_last_launch: Option<std::time::Instant>,
+    last_render_ms: f32,
     scene_depth_bgl: wgpu::BindGroupLayout,
     gizmo_pipeline: wgpu::RenderPipeline,
+    particle_pipeline: wgpu::RenderPipeline,
 
     bloom_bright_pipeline: wgpu::RenderPipeline,
     bloom_down_pipeline: wgpu::RenderPipeline,
@@ -631,6 +689,11 @@ pub struct StageRenderer {
     entity_ib: Option<wgpu::Buffer>,
     entity_ib_cap: u64,
     entity_index_count: u32,
+    particle_vb: Option<wgpu::Buffer>,
+    particle_vb_cap: u64,
+    particle_ib: Option<wgpu::Buffer>,
+    particle_ib_cap: u64,
+    particle_index_count: u32,
     gizmo_vb: Option<wgpu::Buffer>,
     gizmo_vb_cap: u64,
     gizmo_vert_count: u32,
@@ -1361,6 +1424,7 @@ impl StageRenderer {
                 trace,
                 trace_layout,
                 scene: None,
+                cached_trace_bg: None,
             };
             if let Some(error) = block_on(device.pop_error_scope()) {
                 tracing::warn!(%error, "Hardware ray tracing pipeline unavailable");
@@ -1399,6 +1463,48 @@ impl StageRenderer {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: false,
                 depth_compare: wgpu::CompareFunction::GreaterEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let particle_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("stage_particle_pl"),
+            bind_group_layouts: &[&frame_shadow_bgl, &skin_bgl],
+            push_constant_ranges: &[],
+        });
+        let particle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("stage_particle_pipeline"),
+            layout: Some(&particle_layout),
+            vertex: wgpu::VertexState {
+                module: &entity_vertex,
+                entry_point: Some("vs_entity"),
+                buffers: &[EntityVertex::buffer_layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &entity_vertex,
+                entry_point: Some("fs_entity"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Greater,
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -1540,8 +1646,29 @@ impl StageRenderer {
             ray_renderer,
             ray_active: false,
             ray_build_pending: false,
+            particle_anchors: HashMap::new(),
+            pt_worker: None,
+            pt_prev_view_proj: None,
+            pt_prev_inv_view_proj: None,
+            pt_prev_camera_pos: None,
+            pt_frame_index: 0,
+            pt_upload_buf: Vec::new(),
+            pt_accum_frames: 0,
+            pt_accum_samples: 0,
+            pt_target_samples: 64,
+            pt_accum_key: 0,
+            pt_accum_size: (0, 0),
+            pt_scene_rev: 0,
+            pt_generation: 0,
+            pt_in_flight: false,
+            pt_entities_cleared: true,
+            pt_last_stats: None,
+            pt_last_render_ms: 0.0,
+            pt_last_launch: None,
+            last_render_ms: 0.0,
             scene_depth_bgl,
             gizmo_pipeline,
+            particle_pipeline,
             bloom_bright_pipeline,
             bloom_down_pipeline,
             bloom_up_pipeline,
@@ -1556,6 +1683,11 @@ impl StageRenderer {
             entity_ib: None,
             entity_ib_cap: 0,
             entity_index_count: 0,
+            particle_vb: None,
+            particle_vb_cap: 0,
+            particle_ib: None,
+            particle_ib_cap: 0,
+            particle_index_count: 0,
             gizmo_vb: None,
             gizmo_vb_cap: 0,
             gizmo_vert_count: 0,
@@ -1765,13 +1897,15 @@ impl StageRenderer {
             }
         }
 
-        let layer_count = layers.len() as u32;
+        let next_layer = layers.len() as u32;
+        // Pre-allocate headroom in the skin array texture so new player skins upload incrementally.
+        let capacity = next_layer.max(64).next_power_of_two();
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("stage_player_skins_array"),
             size: wgpu::Extent3d {
                 width: 64,
                 height: 64,
-                depth_or_array_layers: layer_count.max(2),
+                depth_or_array_layers: capacity,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1811,7 +1945,7 @@ impl StageRenderer {
             label: Some("stage_player_skins_view"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             base_array_layer: 0,
-            array_layer_count: Some(layer_count.max(2)),
+            array_layer_count: Some(capacity),
             ..Default::default()
         });
 
@@ -1830,10 +1964,19 @@ impl StageRenderer {
             ],
         });
 
+        let mut cpu_layers = Vec::with_capacity(layers.len() * SKIN_BYTES);
+        for rgba in &layers {
+            cpu_layers.extend_from_slice(rgba);
+        }
+
         SkinBankGpuResources {
-            _skin_array_tex: tex,
+            skin_array_tex: tex,
+            capacity,
             bind_group,
             lookup,
+            next_layer,
+            cpu_layers,
+            cpu_dirty: true,
         }
     }
 
@@ -1846,41 +1989,429 @@ impl StageRenderer {
     ) {
         self.atlas_gpu =
             Self::build_atlas_gpu(device, queue, &self.atlas_bgl, &self.atlas_sampler, atlas);
+        if let Some(worker) = &self.pt_worker {
+            worker.upload_atlas(atlas.clone());
+        }
+        self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
     }
 
     /// Uploads 64x64 player skin textures (`"steve"`, `"alex"`, and any custom player skin hashes).
+    /// Incrementally writes new/updated skins into the pre-allocated array texture without
+    /// rebuilding the entire texture array until capacity is exceeded.
     pub fn upload_player_skins(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         skins: &[PlayerSkinUpload],
     ) {
-        self.skin_gpu =
-            Self::build_skin_bank_gpu(device, queue, &self.skin_bgl, &self.skin_sampler, skins);
+        const SKIN_BYTES: usize = 64 * 64 * 4;
+        let new_count = skins
+            .iter()
+            .filter(|s| s.rgba.len() == SKIN_BYTES)
+            .filter(|s| {
+                let k = s.key.to_ascii_lowercase();
+                !self.skin_gpu.lookup.contains_key(&k)
+            })
+            .count() as u32;
+
+        if self.skin_gpu.next_layer + new_count > self.skin_gpu.capacity {
+            self.skin_gpu =
+                Self::build_skin_bank_gpu(device, queue, &self.skin_bgl, &self.skin_sampler, skins);
+            return;
+        }
+
+        for s in skins {
+            if s.rgba.len() != SKIN_BYTES {
+                continue;
+            }
+            let k = s.key.to_ascii_lowercase();
+            let layer_idx = if let Some(&existing) = self.skin_gpu.lookup.get(&k) {
+                existing
+            } else {
+                let idx = self.skin_gpu.next_layer;
+                self.skin_gpu.next_layer += 1;
+                self.skin_gpu.lookup.insert(k, idx);
+                idx
+            };
+            let byte_off = (layer_idx as usize) * SKIN_BYTES;
+            if byte_off + SKIN_BYTES > self.skin_gpu.cpu_layers.len() {
+                self.skin_gpu.cpu_layers.resize(byte_off + SKIN_BYTES, 0);
+            }
+            self.skin_gpu.cpu_layers[byte_off..byte_off + SKIN_BYTES].copy_from_slice(&s.rgba);
+            self.skin_gpu.cpu_dirty = true;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.skin_gpu.skin_array_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer_idx,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &s.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(64 * 4),
+                    rows_per_image: Some(64),
+                },
+                wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     pub fn upload_chunk(&mut self, device: &wgpu::Device, upload: ChunkMeshUpload, cam_pos: Vec3) {
+        if matches!(upload.kind, MeshKind::Full) {
+            let anchors = extract_chunk_particle_anchors(&upload);
+            self.particle_anchors.insert((upload.cx, upload.cz), anchors);
+            if let Some(worker) = &self.pt_worker {
+                worker.upsert_chunk(upload.clone());
+            }
+            self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
+        }
         self.arena.upload_chunk(device, upload, cam_pos);
     }
 
     pub fn remove_chunk(&mut self, cx: i32, cz: i32) {
+        self.particle_anchors.remove(&(cx, cz));
+        if let Some(worker) = &self.pt_worker {
+            worker.remove_chunk(cx, cz);
+            self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
+        }
         self.arena.remove_chunk(cx, cz);
     }
 
     /// Removes only the specified mesh tier (`Full` or `Lod`) at `(cx, cz)`.
     pub fn remove_chunk_kind(&mut self, cx: i32, cz: i32, kind: MeshKind) {
+        if matches!(kind, MeshKind::Full) {
+            self.particle_anchors.remove(&(cx, cz));
+            if let Some(worker) = &self.pt_worker {
+                worker.remove_chunk(cx, cz);
+                self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
+            }
+        }
         self.arena.remove_chunk_kind(cx, cz, kind);
     }
 
     pub fn clear_chunks(&mut self) {
         self.arena.clear();
+        self.particle_anchors.clear();
         if let Some(renderer) = &mut self.ray_renderer {
             renderer.scene = None;
+            renderer.cached_trace_bg = None;
         }
+        if let Some(worker) = &self.pt_worker {
+            worker.clear_chunks();
+        }
+        self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
+        self.pt_generation = self.pt_generation.wrapping_add(1);
+        self.pt_in_flight = false;
+        self.pt_prev_view_proj = None;
+        self.pt_prev_inv_view_proj = None;
+        self.pt_prev_camera_pos = None;
+        self.pt_accum_frames = 0;
+        self.pt_accum_samples = 0;
+        self.pt_accum_key = 0;
+        self.pt_accum_size = (0, 0);
+        self.pt_entities_cleared = true;
+        self.pt_last_stats = None;
+        self.pt_last_launch = None;
     }
 
     pub fn supports_ray_tracing(&self) -> bool {
         self.ray_renderer.is_some()
+    }
+
+    /// Attaches an external hardware path tracer backend (e.g. `stage_nvidia::OptixPathTracer`)
+    /// running on a dedicated background worker thread.
+    pub fn set_path_tracer(&mut self, backend: Option<Box<dyn PathTracerBackend>>) {
+        if let Some(old) = self.pt_worker.take() {
+            old.shutdown();
+        }
+        self.pt_worker = backend.map(PtWorker::spawn);
+        self.pt_generation = self.pt_generation.wrapping_add(1);
+        self.pt_in_flight = false;
+        self.pt_prev_view_proj = None;
+        self.pt_prev_inv_view_proj = None;
+        self.pt_prev_camera_pos = None;
+        self.pt_frame_index = 0;
+        self.pt_accum_frames = 0;
+        self.pt_accum_samples = 0;
+        self.pt_accum_key = 0;
+        self.pt_accum_size = (0, 0);
+        self.pt_entities_cleared = true;
+        self.pt_last_stats = None;
+        self.pt_last_render_ms = 0.0;
+        self.pt_last_launch = None;
+        self.skin_gpu.cpu_dirty = true;
+    }
+
+    /// Cleanly shuts down and joins the background path tracer worker thread so OptiX
+    /// tears down safely before the wgpu device and window context exit.
+    pub fn detach_path_tracer(&mut self) {
+        if let Some(worker) = self.pt_worker.take() {
+            worker.shutdown();
+        }
+        self.pt_generation = self.pt_generation.wrapping_add(1);
+        self.pt_in_flight = false;
+        self.pt_prev_view_proj = None;
+        self.pt_prev_inv_view_proj = None;
+        self.pt_prev_camera_pos = None;
+        self.pt_frame_index = 0;
+        self.pt_accum_frames = 0;
+        self.pt_accum_samples = 0;
+        self.pt_accum_key = 0;
+        self.pt_accum_size = (0, 0);
+        self.pt_entities_cleared = true;
+        self.pt_last_stats = None;
+        self.pt_last_render_ms = 0.0;
+        self.pt_last_launch = None;
+    }
+
+    /// Time spent rendering the most recent viewport frame (milliseconds).
+    pub fn last_render_ms(&self) -> f32 {
+        self.last_render_ms
+    }
+
+    /// Stats reported by the most recent hardware path-traced frame, if any.
+    pub fn pt_stats(&self) -> Option<PathTracerStats> {
+        self.pt_last_stats
+    }
+
+    pub fn supports_path_tracing(&self) -> bool {
+        self.pt_worker.is_some()
+    }
+
+    /// Returns `true` while the viewport path tracer is progressively refining a still frame.
+    pub fn pt_is_converging(&self) -> bool {
+        self.pt_worker.is_some()
+            && (self.pt_in_flight
+                || (self.pt_accum_frames > 0
+                    && self.pt_accum_samples < self.pt_target_samples.max(1)))
+    }
+
+    /// Returns `(current_samples, target_samples)` for the Blender-style sample progress HUD.
+    pub fn pt_progress(&self) -> Option<(u32, u32)> {
+        if self.pt_worker.is_some() && self.pt_target_samples > 0 {
+            Some((
+                self.pt_accum_samples.min(self.pt_target_samples),
+                self.pt_target_samples,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Builds a lightweight `ParticleContext` from loaded chunks near `cam_pos`.
+    fn build_particle_context(&self, cam_pos: Vec3) -> ParticleContext {
+        let mut ctx = ParticleContext::default();
+        if self.particle_anchors.is_empty() {
+            return ctx;
+        }
+        let cam_cx = (cam_pos.x / 16.0).floor() as i32;
+        let cam_cz = (cam_pos.z / 16.0).floor() as i32;
+        const RADIUS_CHUNKS: i32 = 4;
+        for dz in -RADIUS_CHUNKS..=RADIUS_CHUNKS {
+            for dx in -RADIUS_CHUNKS..=RADIUS_CHUNKS {
+                if let Some(a) = self.particle_anchors.get(&(cam_cx + dx, cam_cz + dz)) {
+                    ctx.has_land |= a.has_land;
+                    ctx.has_water |= a.has_water;
+                    ctx.leaf_anchors.extend_from_slice(&a.leaf_anchors);
+                    ctx.emissive_anchors.extend_from_slice(&a.emissive_anchors);
+                    ctx.land_anchors.extend_from_slice(&a.land_anchors);
+                }
+            }
+        }
+        ctx
+    }
+
+    /// Builds a `PtRenderRequest` snapshot on the UI thread for the background worker.
+    fn build_pt_render_request(
+        &mut self,
+        width: u32,
+        height: u32,
+        frame: &RenderFrameParams,
+        config: &mut PathTracerConfig,
+        generation: u64,
+        added_samples: u32,
+        progressive: bool,
+    ) -> PtRenderRequest {
+        let particle_ctx = self.build_particle_context(frame.camera.position);
+        let particles = build_particle_mesh_with_context(
+            frame.camera.position.to_array(),
+            frame.camera.right().to_array(),
+            frame.camera.up().to_array(),
+            frame.time_secs,
+            &frame.look.weather,
+            &frame.look.wind,
+            &frame.look.particles,
+            Some(&particle_ctx),
+        );
+
+        let has_entities = !(frame.entities.is_empty() && particles.is_empty());
+        let (mut ent_verts, mut ent_inds) = if !has_entities || frame.entities.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            build_entity_geometry(&frame.entities, frame.time_secs, &self.skin_gpu.lookup)
+        };
+        if !particles.is_empty() {
+            let base_v = ent_verts.len() as u32;
+            ent_verts.extend_from_slice(&particles.vertices);
+            ent_inds.extend(particles.indices.iter().map(|&idx| idx + base_v));
+        }
+        let skin_atlas_rgba = if has_entities && self.skin_gpu.cpu_dirty && self.skin_gpu.next_layer > 0
+        {
+            self.skin_gpu.cpu_dirty = false;
+            Some(self.skin_gpu.cpu_layers.clone())
+        } else {
+            None
+        };
+        let skin_count = if skin_atlas_rgba.is_some() {
+            self.skin_gpu.next_layer
+        } else {
+            0
+        };
+
+        let aspect = width as f32 / height.max(1) as f32;
+        let view = frame.camera.view_matrix();
+        let proj = reversed_camera_projection(
+            frame.camera.fov_deg,
+            aspect,
+            frame.near_plane,
+            frame.far_plane,
+        );
+        let view_proj = proj * view;
+        let inv_view_proj = view_proj.inverse();
+        let prev_vp = self.pt_prev_view_proj.unwrap_or(view_proj);
+        let prev_inv_vp = self.pt_prev_inv_view_proj.unwrap_or(inv_view_proj);
+        let prev_cam_pos = self.pt_prev_camera_pos.unwrap_or(frame.camera.position);
+        if self.pt_prev_view_proj.is_none() {
+            config.reset_history = true;
+        }
+        config.frame_index = self.pt_frame_index;
+
+        let sun_dir = compute_sun_direction(&frame.look);
+        let (sky_zenith, sky_horizon, sun_color, sun_intensity) =
+            Self::compute_sky_palette(&frame.look, sun_dir);
+        let pt_cfg = &frame.look.path_tracer;
+        let weather_kind = match frame.look.weather.kind {
+            stage_types::WeatherKind::Clear => 0u32,
+            stage_types::WeatherKind::Rain => 1u32,
+            stage_types::WeatherKind::Storm => 2u32,
+            stage_types::WeatherKind::Snow => 3u32,
+        };
+        let params = PathTracerFrameParams {
+            view_proj: view_proj.to_cols_array_2d(),
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            prev_view_proj: prev_vp.to_cols_array_2d(),
+            prev_inv_view_proj: prev_inv_vp.to_cols_array_2d(),
+            camera_pos: frame.camera.position.to_array(),
+            prev_camera_pos: prev_cam_pos.to_array(),
+            time_secs: frame.time_secs,
+            sun_dir: sun_dir.to_array(),
+            sun_intensity,
+            sun_color,
+            weather_rain: frame.look.weather_rain,
+            sky_zenith,
+            fog_density: frame.look.fog_density,
+            sky_horizon,
+            exposure_ev: frame.look.exposure_ev,
+            water_reflection: frame.look.water_reflection,
+            water_caustics: frame.look.water_caustics,
+            vanilla: frame.look.style == stage_types::VisualStyle::Vanilla,
+            light_mix: std::array::from_fn(|i| frame.look.lights.strength[i].clamp(0.0, 16.0)),
+            cloud_coverage: frame.look.cloud_coverage,
+            cloud_density: frame.look.cloud_density,
+            dof_enabled: pt_cfg.dof_enabled,
+            dof_f_stop: pt_cfg.dof_f_stop,
+            dof_focal_distance: pt_cfg.dof_focal_distance,
+            dof_aperture_blades: pt_cfg.dof_aperture_blades,
+            adaptive_sampling: pt_cfg.adaptive_sampling,
+            adaptive_threshold: pt_cfg.adaptive_threshold,
+            bloom_intensity: pt_cfg.bloom_intensity,
+            bloom_threshold: pt_cfg.bloom_threshold,
+            caustics_strength: pt_cfg.caustics_strength,
+            volumetric_fog_steps: pt_cfg.volumetric_fog_steps,
+            motion_blur_shutter: pt_cfg.motion_blur_shutter,
+            weather_kind,
+            weather_intensity: frame.look.weather.intensity,
+            wetness: frame.look.weather.wetness,
+            puddle_coverage: frame.look.weather.puddle_coverage,
+            wave_height: frame.look.waves.height,
+            wave_choppiness: frame.look.waves.choppiness,
+            wave_speed: frame.look.waves.speed,
+            wind_strength: frame.look.wind.strength,
+            wind_direction_deg: frame.look.wind.direction_deg,
+            wind_gustiness: frame.look.wind.gustiness,
+        };
+
+        self.pt_prev_view_proj = Some(view_proj);
+        self.pt_prev_inv_view_proj = Some(inv_view_proj);
+        self.pt_prev_camera_pos = Some(frame.camera.position);
+        self.pt_frame_index = self.pt_frame_index.wrapping_add(1);
+        self.pt_last_launch = Some(std::time::Instant::now());
+        self.pt_entities_cleared = !has_entities;
+
+        PtRenderRequest {
+            generation,
+            width,
+            height,
+            params,
+            config: *config,
+            entities: ent_verts,
+            entity_indices: ent_inds,
+            skin_atlas_rgba,
+            skin_count,
+            has_entities,
+            added_samples,
+            progressive,
+        }
+    }
+
+    /// Renders a frame synchronously using the background path tracer worker into `out_rgba16f`
+    /// (`width * height * 4` IEEE 754 f16 bits). Used by offscreen export and benchmarks.
+    pub fn render_path_traced_rgba16f(
+        &mut self,
+        width: u32,
+        height: u32,
+        frame: &RenderFrameParams,
+        config: &mut PathTracerConfig,
+        out_rgba16f: &mut [u16],
+    ) -> Result<PathTracerStats> {
+        if self.pt_worker.is_none() {
+            anyhow::bail!("No path tracer backend attached");
+        }
+        self.pt_generation = self.pt_generation.wrapping_add(1);
+        let req_gen = self.pt_generation;
+        let req = self.build_pt_render_request(
+            width,
+            height,
+            frame,
+            config,
+            req_gen,
+            config.spp,
+            config.accumulate,
+        );
+        let res = self
+            .pt_worker
+            .as_ref()
+            .unwrap()
+            .render_sync(req)?;
+        if let Some(err) = res.err {
+            anyhow::bail!("{err}");
+        }
+        let stats = res.stats.unwrap_or_default();
+        self.pt_last_render_ms = res.render_ms;
+        self.last_render_ms = res.render_ms;
+        self.pt_last_stats = Some(stats);
+        let copy_len = out_rgba16f.len().min(res.buf.len());
+        out_rgba16f[..copy_len].copy_from_slice(&res.buf[..copy_len]);
+        Ok(stats)
     }
 
     #[cfg(test)]
@@ -1958,7 +2489,7 @@ impl StageRenderer {
             w,
             h,
             wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
         );
         let (hdr_composite_tex, hdr_composite_view) = make_tex(
             "stage_hdr_composite",
@@ -2197,6 +2728,195 @@ impl StageRenderer {
             texture_footprint: 1.0,
             first: true,
         };
+        if frame.look.renderer == RenderMode::PathTracing && self.pt_worker.is_some() {
+            self.ensure_targets(device, width, height);
+            let w = self.targets.as_ref().unwrap().width;
+            let h = self.targets.as_ref().unwrap().height;
+
+            // 1. Non-blocking harvest of any completed HDR buffer from the background PT worker.
+            let maybe_res = self.pt_worker.as_ref().and_then(|wk| wk.try_recv_latest());
+            if let Some(res) = maybe_res {
+                self.pt_in_flight = false;
+                if res.generation == self.pt_generation && res.width == w && res.height == h {
+                    if let Some(err) = res.err {
+                        tracing::warn!("Viewport path trace failed: {err}");
+                    } else if res.buf.len() == (w as usize) * (h as usize) * 4 {
+                        let targets = self.targets.as_ref().unwrap();
+                        queue.write_texture(
+                            targets._hdr_scene_tex.as_image_copy(),
+                            bytemuck::cast_slice(&res.buf),
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(w * 8),
+                                rows_per_image: Some(h),
+                            },
+                            wgpu::Extent3d {
+                                width: w,
+                                height: h,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        if res.progressive {
+                            let prev_spp = self.pt_accum_samples.saturating_sub(1);
+                            self.pt_accum_samples = if self.pt_accum_frames <= 1 || prev_spp == 0 {
+                                res.added_samples
+                            } else {
+                                self.pt_accum_samples + res.added_samples
+                            };
+                        } else {
+                            self.pt_accum_samples = res.added_samples;
+                        }
+                        self.pt_accum_frames = self.pt_accum_frames.saturating_add(1);
+                        self.pt_last_stats = res.stats;
+                        self.pt_last_render_ms = res.render_ms;
+                        self.last_render_ms = res.render_ms;
+                    }
+                }
+            }
+
+            // 2. Hash EVERY camera, look, PT, weather, wave, wind, particle, and entity parameter
+            //    so any Inspector slider change immediately cancels stale accumulation.
+            let pt_cfg = frame.look.path_tracer;
+            let sun_dir = compute_sun_direction(&frame.look);
+            let max_samples = pt_cfg.max_samples.clamp(4, 512);
+            let spp_per_pass = pt_cfg.spp_per_pass.clamp(1, 16);
+            let max_bounces = pt_cfg.max_bounces.clamp(1, 8);
+            self.pt_target_samples = max_samples;
+
+            let mut key = self.pt_scene_rev;
+            let mix = |k: &mut u64, bits: u64| {
+                *k = k.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(bits);
+            };
+            mix(&mut key, (w as u64) << 32 | h as u64);
+            for v in [
+                frame.camera.position.x,
+                frame.camera.position.y,
+                frame.camera.position.z,
+                frame.camera.yaw_deg,
+                frame.camera.pitch_deg,
+                frame.camera.roll_deg,
+                frame.camera.fov_deg,
+                frame.look.time_of_day,
+                frame.look.sun_elevation_deg,
+                frame.look.sun_azimuth_deg,
+                frame.look.weather_rain,
+                frame.look.exposure_ev,
+                frame.look.fog_density,
+                frame.look.cloud_coverage,
+                frame.look.cloud_density,
+                frame.look.water_reflection,
+                frame.look.water_caustics,
+                sun_dir.x,
+                sun_dir.y,
+                sun_dir.z,
+                pt_cfg.dof_f_stop,
+                pt_cfg.dof_focal_distance,
+                pt_cfg.adaptive_threshold,
+                pt_cfg.bloom_intensity,
+                pt_cfg.bloom_threshold,
+                pt_cfg.caustics_strength,
+                pt_cfg.motion_blur_shutter,
+                frame.look.weather.intensity,
+                frame.look.weather.wetness,
+                frame.look.weather.puddle_coverage,
+                frame.look.waves.height,
+                frame.look.waves.choppiness,
+                frame.look.waves.speed,
+                frame.look.wind.strength,
+                frame.look.wind.direction_deg,
+                frame.look.wind.gustiness,
+                frame.look.particles.density,
+                frame.look.particles.rain,
+                frame.look.particles.snow,
+                frame.look.particles.embers,
+                frame.look.particles.fireflies,
+                frame.look.particles.dust,
+                frame.look.particles.leaves,
+                frame.look.particles.splashes,
+            ] {
+                mix(&mut key, v.to_bits() as u64);
+            }
+            for &s in &frame.look.lights.strength {
+                mix(&mut key, s.to_bits() as u64);
+            }
+            mix(&mut key, u64::from(frame.look.custom_sun));
+            mix(&mut key, frame.look.style as u64);
+            mix(&mut key, u64::from(pt_cfg.denoiser));
+            mix(&mut key, u64::from(pt_cfg.upscale_2x));
+            mix(&mut key, u64::from(pt_cfg.denoise_still));
+            mix(&mut key, u64::from(pt_cfg.adaptive_sampling));
+            mix(&mut key, u64::from(max_bounces));
+            mix(&mut key, u64::from(spp_per_pass));
+            mix(&mut key, u64::from(max_samples));
+            mix(&mut key, u64::from(pt_cfg.dof_enabled));
+            mix(&mut key, u64::from(pt_cfg.dof_aperture_blades));
+            mix(&mut key, u64::from(pt_cfg.volumetric_fog_steps));
+            mix(&mut key, frame.look.weather.kind as u64);
+            mix(&mut key, u64::from(frame.look.particles.enabled));
+            mix(&mut key, u64::from(frame.look.particles.max_particles));
+            mix(&mut key, frame.entities.len() as u64);
+            for ent in &frame.entities {
+                mix(&mut key, ent.id as u32 as u64);
+                for c in ent.position {
+                    mix(&mut key, c.to_bits() as u64);
+                }
+                mix(&mut key, ent.yaw_rad.to_bits() as u64);
+                mix(&mut key, ent.pitch_rad.to_bits() as u64);
+            }
+
+            let moved = key != self.pt_accum_key || self.pt_accum_size != (w, h);
+            if moved {
+                self.pt_accum_key = key;
+                self.pt_accum_size = (w, h);
+                self.pt_generation = self.pt_generation.wrapping_add(1);
+                self.pt_accum_frames = 0;
+                self.pt_accum_samples = 0;
+            }
+
+            // 3. Submit next async PT pass if the background worker is free and not yet converged.
+            let converged = !moved && self.pt_accum_samples >= max_samples;
+            if !self.pt_in_flight && !converged {
+                let progressive = !moved && self.pt_accum_frames >= 1;
+                let can_upscale =
+                    pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
+                let use_denoise = if progressive {
+                    pt_cfg.denoise_still && pt_cfg.denoiser
+                } else {
+                    pt_cfg.denoiser
+                };
+                let mut cfg = PathTracerConfig {
+                    spp: if progressive { spp_per_pass } else { 1 },
+                    max_bounces,
+                    denoise: use_denoise,
+                    temporal: !progressive && use_denoise,
+                    upscale_2x: !progressive && use_denoise && can_upscale,
+                    reset_history: !progressive,
+                    frame_index: self.pt_frame_index,
+                    accumulate: progressive,
+                };
+                let added_samples = cfg.spp;
+                let req = self.build_pt_render_request(
+                    w,
+                    h,
+                    frame,
+                    &mut cfg,
+                    self.pt_generation,
+                    added_samples,
+                    progressive,
+                );
+                if self.pt_worker.as_ref().is_some_and(|wk| wk.submit_render(req)) {
+                    self.pt_in_flight = true;
+                }
+            }
+
+            // 4. Always run the fast wgpu bloom/lens/tonemap pass on the latest completed HDR
+            //    texture immediately so the egui UI runs smoothly at 60–144 FPS.
+            self.write_pt_post_uniforms(queue, w, h, frame, fxaa_convert_to_linear);
+            self.encode_bloom(encoder, frame);
+            self.encode_sdr_tonemap(encoder);
+            return;
+        }
+        let raster_t0 = std::time::Instant::now();
         self.encode_scene(
             device,
             queue,
@@ -2210,6 +2930,72 @@ impl StageRenderer {
         );
         self.encode_bloom(encoder, frame);
         self.encode_sdr_tonemap(encoder);
+        self.last_render_ms = raster_t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// Writes `frame_uniform_buf` for Path Tracing post-processing so bloom, lens effects
+    /// (streaks, flares, vignette, chromatic aberration), color grading, exposure, tonemapper,
+    /// and FXAA sRGB conversion match Raster mode identically.
+    fn write_pt_post_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        frame: &RenderFrameParams,
+        fxaa_convert_to_linear: bool,
+    ) {
+        let aspect = w as f32 / h.max(1) as f32;
+        let sun_dir = compute_sun_direction(&frame.look);
+        let vanilla = frame.look.style == stage_types::VisualStyle::Vanilla;
+        let (zen, hor, sun_col, sun_int) = Self::compute_sky_palette(&frame.look, sun_dir);
+        let lens = frame.look.lens;
+        let (streak_y, streak_x) = lens.streak_angle_deg.to_radians().sin_cos();
+        let tm_id = match frame.look.tonemapper {
+            TonemapperKind::AgxPunchy => 0.0,
+            TonemapperKind::AcesFilmic => 1.0,
+            TonemapperKind::KhronosPbrNeutral => 2.0,
+            TonemapperKind::ReinhardExtended => 3.0,
+            TonemapperKind::AgX => 4.0,
+        };
+        let uniforms = FrameUniforms {
+            camera_pos_time: [
+                frame.camera.position.x,
+                frame.camera.position.y,
+                frame.camera.position.z,
+                frame.time_secs,
+            ],
+            sun_dir_tod: [sun_dir.x, sun_dir.y, sun_dir.z, frame.look.time_of_day],
+            sun_color_intensity: [sun_col[0], sun_col[1], sun_col[2], sun_int],
+            sky_zenith_rain: [zen[0], zen[1], zen[2], frame.look.weather_rain],
+            sky_horizon_fog: [hor[0], hor[1], hor[2], frame.look.fog_density],
+            grade_params: [
+                frame.look.exposure_ev,
+                frame.look.vibrance,
+                frame.look.saturation,
+                frame.look.contrast,
+            ],
+            post_params: [
+                frame.look.bloom_intensity,
+                tm_id,
+                if fxaa_convert_to_linear { 1.0 } else { 0.0 },
+                (frame.render_distance_chunks.max(8) as f32) * 16.0,
+            ],
+            viewport_depth: [1.0 / w as f32, 1.0 / h as f32, 0.0, 0.0],
+            lens_effects: [
+                lens.streaks.clamp(0.0, 1.0),
+                lens.flares.clamp(0.0, 1.0),
+                lens.vignette.clamp(0.0, 1.0),
+                lens.chromatic_aberration.clamp(0.0, 1.0),
+            ],
+            lens_style: [
+                streak_x / aspect.max(0.05),
+                streak_y,
+                f32::from(vanilla),
+                1.0,
+            ],
+            ..FrameUniforms::default()
+        };
+        queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
     /// Draws every sample of an offscreen frame and leaves the averaged scene in the HDR target.
@@ -2361,7 +3147,10 @@ impl StageRenderer {
             self.ray_build_pending = false;
         }
         if let Some(renderer) = self.ray_renderer.as_mut().filter(|_| sample.first) {
-            if frame.look.renderer == RenderMode::RayTracing {
+            if matches!(
+                frame.look.renderer,
+                RenderMode::RayTracing | RenderMode::PathTracing
+            ) {
                 let scene = renderer.scene.get_or_insert_with(|| RayScene::new(device));
                 let (ready, pending) = scene.prepare(
                     device,
@@ -2373,8 +3162,12 @@ impl StageRenderer {
                 );
                 self.ray_build_pending = pending;
                 self.ray_active = ready;
+                if pending || !ready {
+                    renderer.cached_trace_bg = None;
+                }
             } else {
                 renderer.scene = None;
+                renderer.cached_trace_bg = None;
             }
         }
         let w = self.targets.as_ref().unwrap().width;
@@ -2439,6 +3232,7 @@ impl StageRenderer {
             TonemapperKind::AcesFilmic => 1.0,
             TonemapperKind::KhronosPbrNeutral => 2.0,
             TonemapperKind::ReinhardExtended => 3.0,
+            TonemapperKind::AgX => 4.0,
         };
 
         let uniforms = FrameUniforms {
@@ -2504,12 +3298,49 @@ impl StageRenderer {
                     frame.look.lights.strength[row * 4 + col].clamp(0.0, 16.0)
                 })
             }),
+            wave_weather: [
+                frame.look.waves.height,
+                frame.look.waves.choppiness,
+                frame.look.waves.speed,
+                match frame.look.weather.kind {
+                    stage_types::WeatherKind::Clear => 0.0,
+                    stage_types::WeatherKind::Rain => 1.0,
+                    stage_types::WeatherKind::Storm => 2.0,
+                    stage_types::WeatherKind::Snow => 3.0,
+                },
+            ],
+            wind_params: [
+                frame.look.wind.strength,
+                frame.look.wind.direction_deg.to_radians(),
+                frame.look.wind.gustiness,
+                frame.look.weather.intensity,
+            ],
+            surface_weather: [
+                frame.look.weather.wetness,
+                frame.look.weather.puddle_coverage,
+                match frame.look.weather.kind {
+                    stage_types::WeatherKind::Rain => frame.look.weather.intensity,
+                    stage_types::WeatherKind::Storm => (frame.look.weather.intensity * 1.35).min(1.0),
+                    _ => frame.look.weather_rain * 0.65,
+                },
+                0.0,
+            ],
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
+        let rt_covers_shadows = self.ray_active
+            && self
+                .ray_renderer
+                .as_ref()
+                .is_some_and(|r| r.scene.is_some())
+            && self
+                .targets
+                .as_ref()
+                .is_some_and(|t| t.ray_mask.is_some());
+
         if sample.first {
             self.prepare_frame_geometry(device, queue, frame, &cascades);
-            if !vanilla && sun_dir.y > -0.08 {
+            if !vanilla && sun_dir.y > -0.08 && !rt_covers_shadows {
                 self.encode_shadows(encoder, &cascades);
             }
         }
@@ -2525,7 +3356,7 @@ impl StageRenderer {
         );
 
         let (pipelines, scene_bg) = if self.ray_active
-            && let Some(renderer) = &self.ray_renderer
+            && let Some(renderer) = &mut self.ray_renderer
             && let Some(scene) = &renderer.scene
             && let Some(mask) = &targets.ray_mask
         {
@@ -2552,34 +3383,43 @@ impl StageRenderer {
                 pass.set_pipeline(&renderer.depth_cutout);
                 draw_solid_chunks(&mut pass, &self.arena, true, receiver_distance_squared);
             }
-            let trace_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("stage_trace_lighting_bg"),
-                layout: &renderer.trace_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.frame_uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&targets.depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: scene.binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&mask.view),
-                    },
-                ],
-            });
+            let trace_bg = if let Some((cw, ch, ref bg)) = renderer.cached_trace_bg
+                && cw == w
+                && ch == h
+            {
+                bg
+            } else {
+                let new_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("stage_trace_lighting_bg"),
+                    layout: &renderer.trace_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.frame_uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&targets.depth_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: scene.binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&mask.view),
+                        },
+                    ],
+                });
+                renderer.cached_trace_bg = Some((w, h, new_bg));
+                &renderer.cached_trace_bg.as_ref().unwrap().2
+            };
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("stage_trace_lighting"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&renderer.trace);
-            pass.set_bind_group(0, &trace_bg, &[]);
+            pass.set_bind_group(0, trace_bg, &[]);
             pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
             (&renderer.pipelines, &mask.frame)
         } else {
@@ -2634,7 +3474,10 @@ impl StageRenderer {
             }
         }
 
-        if !self.arena.translucent_draw_list().is_empty() || self.gizmo_vert_count > 0 {
+        if !self.arena.translucent_draw_list().is_empty()
+            || self.particle_index_count > 0
+            || self.gizmo_vert_count > 0
+        {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stage_translucent_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2656,14 +3499,39 @@ impl StageRenderer {
             rpass.set_bind_group(0, scene_bg, &[]);
             rpass.set_bind_group(1, &self.atlas_gpu.bind_group, &[]);
             rpass.set_bind_group(2, &targets.scene_depth_bg, &[]);
+            let mut bound_page: Option<u32> = None;
             for &(_, draw_ref) in self.arena.translucent_draw_list() {
                 if let Some(chunk) = self.arena.get_entry(draw_ref)
                     && let Some(tr) = &chunk.translucent
                 {
-                    rpass.set_vertex_buffer(0, tr.vertex_buffer.slice(..));
-                    rpass.set_index_buffer(tr.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..tr.index_count, 0, 0..1);
+                    let need_bind = tr.page_id == crate::arena::STANDALONE_PAGE_ID
+                        || bound_page != Some(tr.page_id);
+                    if need_bind {
+                        rpass.set_vertex_buffer(0, tr.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(
+                            tr.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        bound_page = (tr.page_id != crate::arena::STANDALONE_PAGE_ID)
+                            .then_some(tr.page_id);
+                    }
+                    rpass.draw_indexed(
+                        tr.first_index..tr.first_index + tr.index_count,
+                        tr.first_vertex as i32,
+                        0..1,
+                    );
                 }
+            }
+
+            if self.particle_index_count > 0
+                && let (Some(vb), Some(ib)) = (&self.particle_vb, &self.particle_ib)
+            {
+                rpass.set_pipeline(&self.particle_pipeline);
+                rpass.set_bind_group(0, &self.frame_shadow_bg, &[]);
+                rpass.set_bind_group(1, &self.skin_gpu.bind_group, &[]);
+                rpass.set_vertex_buffer(0, vb.slice(..));
+                rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..self.particle_index_count, 0, 0..1);
             }
 
             if self.gizmo_vert_count > 0
@@ -2687,6 +3555,7 @@ impl StageRenderer {
         frame: &RenderFrameParams,
         cascades: &[(Mat4, f32); SHADOW_CASCADE_COUNT],
     ) {
+        self.arena.flush_pending_writes(queue);
         for (i, (svp, _)) in cascades.iter().enumerate() {
             let su = ShadowPassUniforms {
                 light_vp: svp.to_cols_array_2d(),
@@ -2738,6 +3607,53 @@ impl StageRenderer {
             self.entity_index_count = 0;
         }
 
+        // Build per-frame context-aware particle billboards (rain, snow, embers, fireflies, dust, leaves, splashes)
+        let particle_ctx = self.build_particle_context(frame.camera.position);
+        let particles = build_particle_mesh_with_context(
+            frame.camera.position.to_array(),
+            frame.camera.right().to_array(),
+            frame.camera.up().to_array(),
+            frame.time_secs,
+            &frame.look.weather,
+            &frame.look.wind,
+            &frame.look.particles,
+            Some(&particle_ctx),
+        );
+        if !particles.is_empty() {
+            let v_bytes = bytemuck::cast_slice(&particles.vertices);
+            let i_bytes = bytemuck::cast_slice(&particles.indices);
+            let v_len = v_bytes.len() as u64;
+            let i_len = i_bytes.len() as u64;
+
+            if v_len > self.particle_vb_cap || self.particle_vb.is_none() {
+                let cap = v_len.next_power_of_two().max(4096);
+                self.particle_vb = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("stage_particle_vb"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.particle_vb_cap = cap;
+            }
+            if i_len > self.particle_ib_cap || self.particle_ib.is_none() {
+                let cap = i_len.next_power_of_two().max(2048);
+                self.particle_ib = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("stage_particle_ib"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.particle_ib_cap = cap;
+            }
+            if let (Some(vb), Some(ib)) = (&self.particle_vb, &self.particle_ib) {
+                queue.write_buffer(vb, 0, v_bytes);
+                queue.write_buffer(ib, 0, i_bytes);
+            }
+            self.particle_index_count = particles.indices.len() as u32;
+        } else {
+            self.particle_index_count = 0;
+        }
+
         if frame.show_gizmos && !frame.gizmos.is_empty() {
             let g_bytes = bytemuck::cast_slice(&frame.gizmos);
             let g_len = g_bytes.len() as u64;
@@ -2787,24 +3703,52 @@ impl StageRenderer {
             rpass.set_bind_group(1, &self.atlas_gpu.bind_group, &[]);
 
             rpass.set_pipeline(&self.shadow_opaque_pipeline);
+            let mut bound_page: Option<u32> = None;
             for &draw_ref in self.arena.shadow_draw_list() {
                 if let Some(chunk) = self.arena.get_entry(draw_ref)
                     && let Some(op) = &chunk.opaque
                 {
-                    rpass.set_vertex_buffer(0, op.vertex_buffer.slice(..));
-                    rpass.set_index_buffer(op.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..op.index_count, 0, 0..1);
+                    let need_bind = op.page_id == crate::arena::STANDALONE_PAGE_ID
+                        || bound_page != Some(op.page_id);
+                    if need_bind {
+                        rpass.set_vertex_buffer(0, op.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(
+                            op.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        bound_page = (op.page_id != crate::arena::STANDALONE_PAGE_ID)
+                            .then_some(op.page_id);
+                    }
+                    rpass.draw_indexed(
+                        op.first_index..op.first_index + op.index_count,
+                        op.first_vertex as i32,
+                        0..1,
+                    );
                 }
             }
 
             rpass.set_pipeline(&self.shadow_cutout_pipeline);
+            let mut bound_cut_page: Option<u32> = None;
             for &draw_ref in self.arena.shadow_draw_list() {
                 if let Some(chunk) = self.arena.get_entry(draw_ref)
                     && let Some(cut) = &chunk.cutout
                 {
-                    rpass.set_vertex_buffer(0, cut.vertex_buffer.slice(..));
-                    rpass.set_index_buffer(cut.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..cut.index_count, 0, 0..1);
+                    let need_bind = cut.page_id == crate::arena::STANDALONE_PAGE_ID
+                        || bound_cut_page != Some(cut.page_id);
+                    if need_bind {
+                        rpass.set_vertex_buffer(0, cut.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(
+                            cut.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        bound_cut_page = (cut.page_id != crate::arena::STANDALONE_PAGE_ID)
+                            .then_some(cut.page_id);
+                    }
+                    rpass.draw_indexed(
+                        cut.first_index..cut.first_index + cut.index_count,
+                        cut.first_vertex as i32,
+                        0..1,
+                    );
                 }
             }
 
@@ -2902,6 +3846,91 @@ impl StageRenderer {
         height: u32,
         frame: &RenderFrameParams,
     ) -> &wgpu::Texture {
+        let w = width.max(16);
+        let h = height.max(16);
+        let use_optix = frame.look.renderer == stage_types::RenderMode::PathTracing
+            && self.pt_worker.is_some();
+        if use_optix {
+            self.ensure_targets(device, w, h);
+            let needed = (w as usize) * (h as usize) * 4;
+            let mut buf = std::mem::take(&mut self.pt_upload_buf);
+            buf.resize(needed, 0);
+
+            let pt_cfg = &frame.look.path_tracer;
+            let max_samples = pt_cfg.max_samples.max(1);
+            let spp_per_pass = pt_cfg.spp_per_pass.max(1);
+            let max_bounces = pt_cfg.max_bounces.clamp(1, 8);
+            let can_upscale =
+                pt_cfg.upscale_2x && w >= 640 && h >= 360 && w % 2 == 0 && h % 2 == 0;
+
+            let mut accumulated = 0u32;
+            let mut pass = 0u32;
+            let mut ok = true;
+            while accumulated < max_samples {
+                let remaining = max_samples - accumulated;
+                let spp = spp_per_pass.min(remaining);
+                let is_last = accumulated + spp >= max_samples;
+                let mut cfg = PathTracerConfig {
+                    spp,
+                    max_bounces,
+                    denoise: is_last && pt_cfg.denoiser,
+                    temporal: false,
+                    upscale_2x: is_last && pt_cfg.denoiser && can_upscale,
+                    reset_history: pass == 0,
+                    frame_index: self.pt_frame_index,
+                    accumulate: pass > 0,
+                };
+                match self.render_path_traced_rgba16f(w, h, frame, &mut cfg, &mut buf) {
+                    Ok(_) => {
+                        accumulated += spp;
+                        pass += 1;
+                    }
+                    Err(err) => {
+                        tracing::warn!("Offscreen OptiX path trace failed: {err:#}; falling back to raster.");
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let targets = self.targets.as_ref().unwrap();
+                queue.write_texture(
+                    targets._hdr_scene_tex.as_image_copy(),
+                    bytemuck::cast_slice(&buf),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 8),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            self.pt_upload_buf = buf;
+            if ok {
+                self.write_pt_post_uniforms(queue, w, h, frame, false);
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("stage_offscreen_pt_hdr_enc"),
+                });
+                self.encode_bloom(&mut encoder, frame);
+                let targets = self.targets.as_ref().unwrap();
+                fullscreen_pass(
+                    &mut encoder,
+                    "stage_hdr_composite_pass",
+                    &targets.hdr_composite_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    &self.hdr_composite_pipeline,
+                    &targets.bg_composite,
+                    0.0,
+                );
+                queue.submit(Some(encoder.finish()));
+                return &self.targets.as_ref().unwrap().hdr_composite_tex;
+            }
+        }
+
         self.render_samples(device, queue, width, height, frame);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("stage_offscreen_hdr_enc"),
@@ -3026,4 +4055,66 @@ fn viewport_callback(
             frame,
         },
     )
+}
+
+#[derive(Debug, Clone, Default)]
+struct ChunkParticleAnchors {
+    leaf_anchors: Vec<[f32; 3]>,
+    emissive_anchors: Vec<[f32; 3]>,
+    land_anchors: Vec<[f32; 3]>,
+    has_land: bool,
+    has_water: bool,
+}
+
+/// Samples a compact set of world-space leaf, emissive, and land/water anchors from a chunk mesh
+/// so particles only spawn where they belong (leaves near trees, embers near torches/lava,
+/// fireflies over land/foliage instead of open ocean).
+fn extract_chunk_particle_anchors(upload: &ChunkMeshUpload) -> ChunkParticleAnchors {
+    use crate::types::{MAT_FLAG_FOLIAGE, MAT_FLAG_LOD, MAT_FLAG_WATER};
+
+    const MAX_PER_BUCKET: usize = 24;
+    let mut out = ChunkParticleAnchors::default();
+
+    // Sample cutout vertices for foliage (leaves) and emissive blocks (torches/lanterns)
+    let cutout_step = (upload.cutout.vertices.len() / (MAX_PER_BUCKET * 4)).max(4);
+    for v in upload.cutout.vertices.iter().step_by(cutout_step) {
+        let flags = ((v.normal_ao_light >> 24) & 0xff) as u8;
+        let emissive = ((v.tint_emissive >> 24) & 0xff) as u8;
+        if (flags & MAT_FLAG_FOLIAGE) != 0 && out.leaf_anchors.len() < MAX_PER_BUCKET {
+            out.leaf_anchors.push(v.pos);
+            out.has_land = true;
+        }
+        if emissive >= 128 && out.emissive_anchors.len() < MAX_PER_BUCKET {
+            out.emissive_anchors.push(v.pos);
+        }
+    }
+
+    // Sample opaque vertices for emissive blocks (lava/glowstone/sea lanterns) and solid land
+    let opaque_step = (upload.opaque.vertices.len() / (MAX_PER_BUCKET * 8)).max(4);
+    for v in upload.opaque.vertices.iter().step_by(opaque_step) {
+        let flags = ((v.normal_ao_light >> 24) & 0xff) as u8;
+        let emissive = ((v.tint_emissive >> 24) & 0xff) as u8;
+        if (flags & MAT_FLAG_LOD) == 0 && (flags & MAT_FLAG_WATER) == 0 {
+            let normal_id = v.normal_ao_light & 7;
+            if normal_id == 0 {
+                out.has_land = true;
+                if out.land_anchors.len() < MAX_PER_BUCKET {
+                    out.land_anchors.push(v.pos);
+                }
+            }
+        }
+        if emissive >= 128 && out.emissive_anchors.len() < MAX_PER_BUCKET {
+            out.emissive_anchors.push(v.pos);
+        }
+    }
+
+    // Check translucent mesh for water
+    if upload.translucent.vertices.iter().any(|v| {
+        let flags = ((v.normal_ao_light >> 24) & 0xff) as u8;
+        (flags & MAT_FLAG_WATER) != 0
+    }) {
+        out.has_water = true;
+    }
+
+    out
 }

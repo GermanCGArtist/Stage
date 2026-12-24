@@ -50,6 +50,12 @@ pub struct FrameUniforms {
     pub lens_style: [f32; 4],
     /// Three rows of four per-source light gains, indexed by SceneLight.
     pub light_mix: [[f32; 4]; 3],
+    /// `x = wave_height`, `y = wave_choppiness`, `z = wave_speed`, `w = weather_kind` (0=Clear, 1=Rain, 2=Storm, 3=Snow)
+    pub wave_weather: [f32; 4],
+    /// `x = wind_strength`, `y = wind_direction_rad`, `z = wind_gustiness`, `w = weather_intensity`
+    pub wind_params: [f32; 4],
+    /// `x = wetness`, `y = puddle_coverage`, `z = rain_ripple_strength`, `w = reserved`
+    pub surface_weather: [f32; 4],
 }
 
 /// Per-cascade uniforms allow all shadow passes to share one encoder.
@@ -90,6 +96,9 @@ struct FrameUniforms {
     lens_effects: vec4<f32>,
     lens_style: vec4<f32>,
     light_mix: array<vec4<f32>, 3>,
+    wave_weather: vec4<f32>,
+    wind_params: vec4<f32>,
+    surface_weather: vec4<f32>,
 };
 "#;
 
@@ -527,9 +536,15 @@ fn vs_terrain(in: TerrainVsIn) -> TerrainVsOut {{
     var wpos = in.pos;
     let t = frame.camera_pos_time.w;
     if ((flags & 2u) != 0u) {{
-        let phase = wpos.x * 0.65 + wpos.z * 0.55 + wpos.y * 0.35;
-        wpos.x += sin(t * 2.0 + phase) * 0.042;
-        wpos.z += cos(t * 1.65 + phase * 1.2) * 0.032;
+        let wind_str = max(frame.wind_params.x, 0.0);
+        let wind_dir = vec2<f32>(sin(frame.wind_params.y), -cos(frame.wind_params.y));
+        let gustiness = max(frame.wind_params.z, 0.0);
+        let phase = wpos.x * 0.45 + wpos.z * 0.38 + wpos.y * 0.25;
+        let gust = 1.0 + gustiness * 0.65 * sin(t * 1.1 + wpos.x * 0.08 + wpos.z * 0.06);
+        let sway = (sin(t * (1.8 + wind_str * 1.4) + phase) * 0.65 + cos(t * 1.35 + phase * 1.3) * 0.35)
+                 * (0.018 + wind_str * 0.065) * gust;
+        wpos.x += wind_dir.x * sway + sin(t * 2.1 + phase) * 0.015 * wind_str;
+        wpos.z += wind_dir.y * sway + cos(t * 1.7 + phase * 1.2) * 0.015 * wind_str;
     }}
     var out: TerrainVsOut;
     out.clip_pos = frame.view_proj * vec4<f32>(wpos, 1.0);
@@ -627,13 +642,13 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
 
     let is_lod = (in.flags & 4u) != 0u;
     let is_foliage = (in.flags & 2u) != 0u;
-    let base_albedo = select(tex_albedo.rgb * in.tint_rgb, in.tint_rgb, is_lod);
+    let base_albedo_raw = select(tex_albedo.rgb * in.tint_rgb, in.tint_rgb, is_lod);
 
     let n = normalize(in.normal);
     if (frame.lens_style.z > 0.5) {{
         let light = vanilla_light(n, in.ao_sky_block_emissive.y, in.ao_sky_block_emissive.z);
         let ao = mix(0.55, 1.0, in.ao_sky_block_emissive.x) * contact_light(in.clip_pos);
-        let color = base_albedo * max(light * ao, in.ao_sky_block_emissive.w);
+        let color = base_albedo_raw * max(light * ao, in.ao_sky_block_emissive.w);
         return vec4<f32>(vanilla_fog(color, in.world_pos), 1.0);
     }}
     let tex_spec = textureSampleGrad(atlas_specular, atlas_sampler, uvg.uv, uvg.dx, uvg.dy);
@@ -647,8 +662,35 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
     let block_light = in.ao_sky_block_emissive.z;
     let emissive = in.ao_sky_block_emissive.w;
 
+    // Weather wetness darkening, rain puddles, and animated raindrop ripple rings on top faces
+    let wetness = clamp(max(frame.surface_weather.x, rain * 0.85), 0.0, 1.0);
+    let puddle_cov = clamp(frame.surface_weather.y, 0.0, 1.0);
+    let ripple_str = clamp(frame.surface_weather.z, 0.0, 1.0);
+    let up_facing = smoothstep(0.65, 0.95, n.y);
+    let sky_exposed = smoothstep(0.35, 0.85, sky_light);
+    let wet_mask = wetness * up_facing * sky_exposed;
+    let puddle_noise = sin(in.world_pos.x * 0.37 + sin(in.world_pos.z * 0.29) * 1.5)
+                     * cos(in.world_pos.z * 0.41 + cos(in.world_pos.x * 0.23) * 1.2) * 0.5 + 0.5;
+    let puddle_mask = smoothstep(1.0 - puddle_cov * 0.85, 1.0 - puddle_cov * 0.25 + 0.05, puddle_noise)
+                    * wet_mask * select(0.0, 1.0, !is_foliage && puddle_cov > 0.01);
+    let base_albedo = base_albedo_raw * mix(1.0, 0.62, wet_mask * 0.72 + puddle_mask * 0.28);
+
+    var surf_n = n;
+    if (puddle_mask > 0.05 && ripple_str > 0.01) {{
+        let t = frame.camera_pos_time.w;
+        let cell = floor(in.world_pos.xz * 1.35);
+        let local = fract(in.world_pos.xz * 1.35) - 0.5;
+        let seed = fract(sin(dot(cell, vec2<f32>(127.1, 311.7))) * 43758.5453);
+        let age = fract(t * 1.15 + seed);
+        let dist = length(local);
+        let ring_r = age * 0.46;
+        let ring = sin((dist - ring_r) * 52.0) * exp(-abs(dist - ring_r) * 24.0) * (1.0 - age);
+        let dir = local / max(dist, 0.001);
+        surf_n = normalize(n + vec3<f32>(dir.x, 0.0, dir.y) * ring * ripple_str * puddle_mask * 0.28);
+    }}
+
     let shadow = scene_shadow(in.world_pos, n, sun_dir, in.clip_pos);
-    let ndl = max(dot(n, sun_dir), 0.0);
+    let ndl = max(dot(surf_n, sun_dir), 0.0);
     let direct_sun = frame.sun_color_intensity.rgb * frame.sun_color_intensity.w * ndl * shadow * sun_vis * (1.0 - rain * 0.60);
 
     // Foliage subsurface translucent backlighting (BSL/Complementary warmth through leaves & grass!)
@@ -661,13 +703,23 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
         sss = base_albedo * frame.sun_color_intensity.rgb * (0.28 * wrap + 0.65 * back_dot) * (0.35 + 0.65 * shadow) * sun_vis * (1.0 - rain * 0.6);
     }}
 
-    // Crisp PBR specular highlight (LabPBR smoothness + wet rain sheen)
+    // Crisp PBR specular highlight (LabPBR smoothness + wet rain sheen + puddle gloss)
     let half_v = normalize(sun_dir + view_dir);
     let smoothness = select(0.16, tex_spec.r, frame.atlas_grid.w > 0.5);
-    let wet_smooth = mix(smoothness, max(smoothness, 0.68), rain * max(n.y, 0.0));
-    let spec_pow = mix(14.0, 112.0, wet_smooth);
-    let spec_strength = mix(0.035, 0.36, wet_smooth);
-    let spec = pow(max(dot(n, half_v), 0.0), spec_pow) * spec_strength * shadow * sun_vis * ndl;
+    let wet_smooth = mix(smoothness, max(smoothness, 0.92), clamp(wet_mask * 0.65 + puddle_mask * 0.85, 0.0, 1.0));
+    let spec_pow = mix(14.0, 160.0, wet_smooth);
+    let spec_strength = mix(0.035, 0.48, wet_smooth);
+    let spec = pow(max(dot(surf_n, half_v), 0.0), spec_pow) * spec_strength * shadow * sun_vis * ndl;
+
+    // Glossy puddle sky reflection
+    var puddle_refl = vec3<f32>(0.0);
+    if (puddle_mask > 0.01) {{
+        let rdir = reflect(-view_dir, surf_n);
+        let sky_r = mix(frame.sky_horizon_fog.rgb, frame.sky_zenith_rain.rgb, pow(clamp(rdir.y, 0.0, 1.0), 0.55));
+        let ndv = clamp(dot(surf_n, view_dir), 0.0, 1.0);
+        let pf = 0.04 + 0.88 * pow(1.0 - ndv, 4.0);
+        puddle_refl = sky_r * pf * puddle_mask * (0.35 + 0.65 * sky_light);
+    }}
 
     // BSL/Complementary Hemisphere Ambient: cool azure sky fill in shadows + warm subtle ground bounce
     let hemi = n.y * 0.5 + 0.5;
@@ -690,6 +742,7 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
     var lit = base_albedo * (direct_sun + hemi_ambient * contact + warm_block_light)
             + sss
             + frame.sun_color_intensity.rgb * spec
+            + puddle_refl
             + emissive_hdr;
 
     lit = apply_atmospheric_fog(lit, in.world_pos);
@@ -742,14 +795,20 @@ fn fs_translucent(in: TerrainVsOut) -> @location(0) vec4<f32> {{
 
     if (is_water) {{
         let base_normal = normalize(in.normal);
+        let wave_h = max(frame.wave_weather.x, 0.0);
+        let wave_chop = max(frame.wave_weather.y, 0.0);
+        let wave_spd = max(frame.wave_weather.z, 0.0);
+        let wt = t * wave_spd;
+        let wave_amp = wave_h * (0.75 + wave_chop * 0.85);
         let wave_a = vec2<f32>(1.05, 0.42);
         let wave_b = vec2<f32>(-0.58, 1.48);
         let wave_c = vec2<f32>(2.7, -2.05);
         let wave_d = vec2<f32>(4.5, 5.2);
-        let slope = 0.032 * ripple_slope(wave_a, dot(wp, wave_a) + t * 1.6, footprint)
-                  + 0.021 * ripple_slope(wave_b, dot(wp, wave_b) - t * 1.3, footprint)
-                  + 0.009 * ripple_slope(wave_c, dot(wp, wave_c) + t * 2.25, footprint)
-                  + 0.004 * ripple_slope(wave_d, dot(wp, wave_d) - t * 2.8, footprint);
+        let slope = wave_amp * (
+                    0.075 * ripple_slope(wave_a, dot(wp, wave_a) + wt * 1.6, footprint)
+                  + 0.048 * ripple_slope(wave_b, dot(wp, wave_b) - wt * 1.3, footprint)
+                  + 0.022 * ripple_slope(wave_c, dot(wp, wave_c) + wt * 2.25, footprint)
+                  + 0.010 * ripple_slope(wave_d, dot(wp, wave_d) - wt * 2.8, footprint));
         let n = normalize(base_normal - vec3<f32>(slope.x, 0.0, slope.y) * abs(base_normal.y));
         let ndv = clamp(abs(dot(n, view_dir)), 0.0, 1.0);
         let reflect_strength = clamp(frame.cloud_water.z, 0.0, 1.0);
@@ -866,6 +925,13 @@ fn fs_entity(in: EntityVsOut) -> @location(0) vec4<f32> {{
 
     if (is_skinned && skin_sample.a < 0.12) {{
         discard;
+    }}
+
+    if (!is_skinned && max(in.color.r, max(in.color.g, in.color.b)) > 1.01) {{
+        // Linear HDR emissive particle (embers / fireflies)
+        let dist = length(in.world_pos - frame.camera_pos_time.xyz);
+        let fog_f = clamp(1.0 - exp(-dist / max(frame.post_params.w, 64.0) * (0.45 + frame.sky_horizon_fog.w * 0.5)), 0.0, 0.65);
+        return vec4<f32>(in.color.rgb * (1.0 - fog_f), in.color.a);
     }}
 
     let albedo = select(pow(in.color.rgb, vec3<f32>(2.2)), skin_sample.rgb, is_skinned);

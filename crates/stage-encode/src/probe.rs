@@ -1,7 +1,9 @@
 //! Native Rust GPU + FFmpeg capability probe with multi-path modern FFmpeg auto-discovery
 //! (NVENC, Apple VideoToolbox, and CPU software encoders).
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -478,9 +480,108 @@ fn score_report(r: &EncoderCapabilityReport) -> (u32, u32, u32, u32) {
     (1 + hw_count * 10, r.ffmpeg_major, r.ffmpeg_minor, sw_count)
 }
 
+/// Cache key tying a probed FFmpeg report to the exact binary metadata and GPU model.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct ProbeCacheKey {
+    path: String,
+    mtime_secs: u64,
+    size_bytes: u64,
+    gpu_name: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ProbeCacheFile {
+    version: u32,
+    entries: Vec<(ProbeCacheKey, EncoderCapabilityReport)>,
+}
+
+const PROBE_CACHE_VERSION: u32 = 1;
+
+fn default_probe_cache_path() -> Option<PathBuf> {
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        return Some(
+            PathBuf::from(local_app)
+                .join("Stage")
+                .join("cache")
+                .join("ffmpeg_probe_v1.json"),
+        );
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(xdg).join("stage").join("ffmpeg_probe_v1.json"));
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".cache").join("stage").join("ffmpeg_probe_v1.json"))
+}
+
+fn make_probe_cache_key(path: &str, gpu_name: Option<&str>) -> Option<ProbeCacheKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(ProbeCacheKey {
+        path: path.to_string(),
+        mtime_secs,
+        size_bytes: meta.len(),
+        gpu_name: gpu_name.unwrap_or("").to_string(),
+    })
+}
+
+fn load_probe_cache(cache_path: &Path) -> HashMap<ProbeCacheKey, EncoderCapabilityReport> {
+    let Ok(bytes) = std::fs::read(cache_path) else {
+        return HashMap::new();
+    };
+    let Ok(file) = serde_json::from_slice::<ProbeCacheFile>(&bytes) else {
+        return HashMap::new();
+    };
+    if file.version != PROBE_CACHE_VERSION {
+        return HashMap::new();
+    }
+    file.entries.into_iter().collect()
+}
+
+fn save_probe_cache(
+    cache_path: &Path,
+    map: &HashMap<ProbeCacheKey, EncoderCapabilityReport>,
+) {
+    if let Some(parent) = cache_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = ProbeCacheFile {
+        version: PROBE_CACHE_VERSION,
+        entries: map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    };
+    if let Ok(json) = serde_json::to_vec(&file) {
+        let _ = std::fs::write(cache_path, json);
+    }
+}
+
+fn has_confirmed_hw_encoder(report: &EncoderCapabilityReport) -> bool {
+    report.ffmpeg_gte_7
+        && report.codecs.iter().any(|c| {
+            matches!(
+                c.best_backend,
+                ResolvedBackend::Nvenc | ResolvedBackend::VideoToolbox
+            )
+        })
+}
+
 /// Probes local GPU hardware and auto-discovers the best working modern FFmpeg binary
 /// (preferring working hardware NVENC/VideoToolbox + highest FFmpeg version).
+/// Results are cached on disk keyed by `(path, mtime, size, gpu_name)`.
 pub fn probe_capabilities(custom_ffmpeg_path: Option<&str>) -> EncoderCapabilityReport {
+    let cache_path = default_probe_cache_path();
+    probe_capabilities_with_cache(custom_ffmpeg_path, cache_path.as_deref())
+}
+
+/// Same as [`probe_capabilities`] using an explicit cache file path (useful for tests).
+pub fn probe_capabilities_with_cache(
+    custom_ffmpeg_path: Option<&str>,
+    cache_path: Option<&Path>,
+) -> EncoderCapabilityReport {
     #[allow(unused_mut)]
     let (mut gpu_name, gpu_vram_mb) = probe_nvidia_smi();
     let has_nvidia_gpu = gpu_name.is_some();
@@ -494,44 +595,67 @@ pub fn probe_capabilities(custom_ffmpeg_path: Option<&str>) -> EncoderCapability
         gpu_name = probe_macos_gpu();
     }
 
-    if let Some(custom) = custom_ffmpeg_path.map(str::trim).filter(|s| !s.is_empty()) {
-        return probe_single_ffmpeg(
-            custom.to_string(),
-            gpu_name,
-            gpu_vram_mb,
-            has_nvidia_gpu,
-            has_nvenc_av1_hw,
-        );
-    }
+    let mut cache = cache_path.map(load_probe_cache).unwrap_or_default();
+    let mut cache_dirty = false;
 
-    let candidates = discover_ffmpeg_candidates();
-    let mut best: Option<EncoderCapabilityReport> = None;
-
-    for cand in candidates {
+    let mut probe_or_cached = |cand: String| -> EncoderCapabilityReport {
+        if let Some(key) = make_probe_cache_key(&cand, gpu_name.as_deref())
+            && let Some(hit) = cache.get(&key)
+        {
+            return hit.clone();
+        }
         let rep = probe_single_ffmpeg(
-            cand,
+            cand.clone(),
             gpu_name.clone(),
             gpu_vram_mb,
             has_nvidia_gpu,
             has_nvenc_av1_hw,
         );
-        if best
-            .as_ref()
-            .is_none_or(|b| score_report(&rep) > score_report(b))
+        if rep.ffmpeg_found
+            && let Some(key) = make_probe_cache_key(&cand, gpu_name.as_deref())
         {
-            best = Some(rep);
+            cache.insert(key, rep.clone());
+            cache_dirty = true;
         }
+        rep
+    };
+
+    let result = if let Some(custom) = custom_ffmpeg_path.map(str::trim).filter(|s| !s.is_empty()) {
+        probe_or_cached(custom.to_string())
+    } else {
+        let candidates = discover_ffmpeg_candidates();
+        let mut best: Option<EncoderCapabilityReport> = None;
+
+        for cand in candidates {
+            let rep = probe_or_cached(cand);
+            let short_circuit = has_confirmed_hw_encoder(&rep);
+            if best
+                .as_ref()
+                .is_none_or(|b| score_report(&rep) > score_report(b))
+            {
+                best = Some(rep);
+            }
+            if short_circuit {
+                break;
+            }
+        }
+
+        best.unwrap_or_else(|| {
+            probe_single_ffmpeg(
+                "ffmpeg".into(),
+                gpu_name,
+                gpu_vram_mb,
+                has_nvidia_gpu,
+                has_nvenc_av1_hw,
+            )
+        })
+    };
+
+    if cache_dirty && let Some(path) = cache_path {
+        save_probe_cache(path, &cache);
     }
 
-    best.unwrap_or_else(|| {
-        probe_single_ffmpeg(
-            "ffmpeg".into(),
-            gpu_name,
-            gpu_vram_mb,
-            has_nvidia_gpu,
-            has_nvenc_av1_hw,
-        )
-    })
+    result
 }
 
 fn build_cap(

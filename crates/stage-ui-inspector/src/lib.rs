@@ -1,13 +1,17 @@
 //! Collapsible right studio inspector:
 //! Camera & Keyframe Transform/FOV/DOF/Easing, Vibrant Visuals & HDR, and World/Streaming Performance.
 
-use eframe::egui::{self, Margin, RichText, Vec2};
-use stage_types::{
-    CameraInterpolation, ClockSource, EasingKind, HdrMode, LookPresetKind, RenderMode,
-    StageProject, TonemapperKind, VisualStyle,
-};
+mod look_tab;
+mod widgets;
+mod world_tab;
 
+use eframe::egui::{self, Margin, RichText, Vec2};
+use stage_types::{CameraInterpolation, EasingKind, StageProject};
 use stage_ui::{self as theme, ButtonTone, Palette};
+
+use crate::look_tab::ui_look_hdr_section;
+use crate::widgets::{prop_slider, prop_slider_prefix, section_header};
+use crate::world_tab::ui_world_section;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorTab {
@@ -31,6 +35,9 @@ impl InspectorTab {
 pub enum InspectorAction {
     JumpToPlayer,
     FrameWorld,
+    OpenWorld,
+    AttachWorld,
+    RemoveWorld,
 }
 
 pub fn show_inspector(
@@ -43,11 +50,13 @@ pub fn show_inspector(
     ray_tracing_available: bool,
 ) -> Vec<InspectorAction> {
     let mut actions = Vec::new();
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for (t, lbl) in InspectorTab::ALL_TABS {
             if theme::term_tab(ui, palette, lbl, *tab == t).clicked() {
                 *tab = t;
+                changed = true;
             }
         }
     });
@@ -58,7 +67,7 @@ pub fn show_inspector(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if matches!(*tab, InspectorTab::All | InspectorTab::Camera) {
-                ui_camera_section(
+                changed |= ui_camera_section(
                     ui,
                     palette,
                     project,
@@ -69,14 +78,17 @@ pub fn show_inspector(
                 ui.add_space(6.0);
             }
             if matches!(*tab, InspectorTab::All | InspectorTab::LookHdr) {
-                ui_look_hdr_section(ui, palette, project, ray_tracing_available);
+                changed |= ui_look_hdr_section(ui, palette, project, ray_tracing_available);
                 ui.add_space(6.0);
             }
             if matches!(*tab, InspectorTab::All | InspectorTab::World) {
-                ui_world_section(ui, palette, project);
+                changed |= ui_world_section(ui, palette, project, &mut actions);
                 ui.add_space(4.0);
             }
         });
+    if changed || !actions.is_empty() {
+        ui.ctx().request_repaint();
+    }
     actions
 }
 
@@ -87,8 +99,9 @@ fn ui_camera_section(
     selected_camera_idx: usize,
     selected_keyframe_idx: &mut usize,
     actions: &mut Vec<InspectorAction>,
-) {
-    theme::section_header(ui, "CAMERA / KEYFRAME", palette.player);
+) -> bool {
+    let mut changed = false;
+    section_header(ui, "CAMERA / KEYFRAME", palette.player);
     ui.add_space(3.0);
 
     ui.horizontal(|ui| {
@@ -111,7 +124,7 @@ fn ui_camera_section(
                 .size(11.0)
                 .color(palette.ink_muted),
         );
-        return;
+        return changed;
     };
 
     theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
@@ -119,9 +132,11 @@ fn ui_camera_section(
 
         // Track name & Interpolation selector
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut track.name).desired_width(135.0))
-                .on_hover_text("Camera name");
-            ui.checkbox(&mut track.locked, "Lock");
+            changed |= ui
+                .add(egui::TextEdit::singleline(&mut track.name).desired_width(110.0))
+                .on_hover_text("Camera name")
+                .changed();
+            changed |= ui.checkbox(&mut track.locked, "Lock").changed();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 theme::term_badge(
                     ui,
@@ -134,8 +149,8 @@ fn ui_camera_section(
         ui.add_space(3.0);
 
         ui.add_enabled_ui(!track.locked, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 for mode in CameraInterpolation::ALL {
                     let tone = if track.interpolation == mode {
                         ButtonTone::Focus
@@ -144,6 +159,7 @@ fn ui_camera_section(
                     };
                     if theme::term_button_compact(ui, palette, mode.label(), tone).clicked() {
                         track.interpolation = mode;
+                        changed = true;
                     }
                 }
             });
@@ -157,14 +173,14 @@ fn ui_camera_section(
 
             ui.add_space(4.0);
             // Keyframe selector strip
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 ui.label(
                     RichText::new("KF:")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
                 );
-                ui.spacing_mut().item_spacing.x = 3.0;
                 for i in 0..track.keyframes.len() {
                     let tone = if *selected_keyframe_idx == i {
                         ButtonTone::Player
@@ -175,6 +191,7 @@ fn ui_camera_section(
                         .clicked()
                     {
                         *selected_keyframe_idx = i;
+                        changed = true;
                     }
                 }
             });
@@ -191,28 +208,34 @@ fn ui_camera_section(
                         .size(10.0)
                         .color(palette.danger),
                 );
-                ui.add(
-                    egui::DragValue::new(&mut kf.position.x)
-                        .speed(1.0)
-                        .max_decimals(1),
-                );
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut kf.position.x)
+                            .speed(1.0)
+                            .max_decimals(1),
+                    )
+                    .changed();
                 ui.label(RichText::new("Y").monospace().size(10.0).color(palette.mr));
-                ui.add(
-                    egui::DragValue::new(&mut kf.position.y)
-                        .speed(1.0)
-                        .max_decimals(1),
-                );
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut kf.position.y)
+                            .speed(1.0)
+                            .max_decimals(1),
+                    )
+                    .changed();
                 ui.label(
                     RichText::new("Z")
                         .monospace()
                         .size(10.0)
                         .color(palette.player),
                 );
-                ui.add(
-                    egui::DragValue::new(&mut kf.position.z)
-                        .speed(1.0)
-                        .max_decimals(1),
-                );
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut kf.position.z)
+                            .speed(1.0)
+                            .max_decimals(1),
+                    )
+                    .changed();
             });
 
             // Rotation row
@@ -224,39 +247,43 @@ fn ui_camera_section(
                         .size(10.0)
                         .color(palette.ink_muted),
                 );
-                ui.add(
-                    egui::DragValue::new(&mut kf.yaw_deg)
-                        .speed(0.5)
-                        .suffix("°")
-                        .max_decimals(1),
-                );
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut kf.yaw_deg)
+                            .speed(0.5)
+                            .suffix("°")
+                            .max_decimals(1),
+                    )
+                    .changed();
                 ui.label(
                     RichText::new("PIT")
                         .monospace()
                         .size(10.0)
                         .color(palette.ink_muted),
                 );
-                ui.add(
-                    egui::DragValue::new(&mut kf.pitch_deg)
-                        .range(-89.0..=89.0)
-                        .speed(0.5)
-                        .suffix("°")
-                        .max_decimals(1),
-                );
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut kf.pitch_deg)
+                            .range(-89.0..=89.0)
+                            .speed(0.5)
+                            .suffix("°")
+                            .max_decimals(1),
+                    )
+                    .changed();
             });
 
-            prop_slider(
+            changed |= prop_slider(
                 ui,
                 palette,
                 "ROLL",
                 &mut kf.roll_deg,
                 -180.0..=180.0,
-                " deg",
+                "°",
             );
 
             // Lens / FOV / DOF
-            prop_slider(ui, palette, "FOV", &mut kf.fov_deg, 24.0..=110.0, "°");
-            prop_slider(
+            changed |= prop_slider(ui, palette, "FOV", &mut kf.fov_deg, 24.0..=110.0, "°");
+            changed |= prop_slider(
                 ui,
                 palette,
                 "FOCUS",
@@ -264,13 +291,14 @@ fn ui_camera_section(
                 10.0..=400.0,
                 "m",
             );
-            prop_slider(
+            changed |= prop_slider_prefix(
                 ui,
                 palette,
                 "APERT",
                 &mut kf.aperture_fstop,
                 1.4..=16.0,
                 "f/",
+                1,
             );
 
             ui.add_space(3.0);
@@ -290,480 +318,11 @@ fn ui_camera_section(
                     };
                     if theme::term_button_compact(ui, palette, ease.label(), tone).clicked() {
                         kf.easing = ease;
+                        changed = true;
                     }
                 }
             });
         });
-    });
-}
-
-fn ui_look_hdr_section(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    project: &mut StageProject,
-    ray_tracing_available: bool,
-) {
-    theme::section_header(ui, "VIBRANT VISUALS & HDR", palette.warn);
-    ui.add_space(3.0);
-
-    theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
-        ui.set_width(ui.available_width());
-
-        ui.horizontal(|ui| {
-            ui.selectable_value(
-                &mut project.look.style,
-                VisualStyle::Vibrant,
-                "Vibrant Visuals",
-            );
-            ui.selectable_value(&mut project.look.style, VisualStyle::Vanilla, "Vanilla");
-        });
-        ui.horizontal(|ui| {
-            ui.label("Renderer");
-            ui.selectable_value(&mut project.look.renderer, RenderMode::Raster, "Raster");
-            ui.add_enabled_ui(ray_tracing_available, |ui| {
-                ui.selectable_value(
-                    &mut project.look.renderer,
-                    RenderMode::RayTracing,
-                    "Ray tracing",
-                )
-                .on_hover_text("Hardware ray-traced terrain shadows and contact shading");
-            });
-        });
-        if !ray_tracing_available {
-            ui.label(
-                RichText::new("Ray tracing unavailable on this GPU backend")
-                    .small()
-                    .color(palette.ink_muted),
-            );
-        }
-        let mut clock = project.look.clock_source();
-        egui::ComboBox::from_id_salt("clock_source")
-            .selected_text(match clock {
-                ClockSource::Manual => "Manual clock",
-                ClockSource::Timeline => "Sky cues",
-                ClockSource::Replay => "Replay clock",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut clock, ClockSource::Manual, "Manual clock");
-                ui.selectable_value(&mut clock, ClockSource::Timeline, "Sky cues");
-                ui.selectable_value(&mut clock, ClockSource::Replay, "Replay clock");
-            });
-        project.look.clock = Some(clock);
-        if clock != ClockSource::Replay {
-            prop_slider(
-                ui,
-                palette,
-                "TIME",
-                &mut project.look.time_of_day,
-                0.0..=23.999,
-                "h",
-            );
-            prop_slider(
-                ui,
-                palette,
-                "RAIN",
-                &mut project.look.weather_rain,
-                0.0..=1.0,
-                "",
-            );
-            if theme::term_button_compact(ui, palette, "SET SKY CUE", ButtonTone::Focus)
-                .on_hover_text("Keyframe this time and weather at the playhead")
-                .clicked()
-            {
-                project.capture_sky_cue(project.look.time_of_day, project.look.weather_rain);
-                project.look.clock = Some(ClockSource::Timeline);
-            }
-        }
-        egui::CollapsingHeader::new("Block lights").show(ui, |ui| {
-            let label_font = egui::TextStyle::Body.resolve(ui.style());
-            let label_width = stage_types::SceneLight::ALL
-                .iter()
-                .map(|(_, name)| {
-                    ui.painter()
-                        .layout_no_wrap((*name).into(), label_font.clone(), palette.ink)
-                        .size()
-                        .x
-                })
-                .fold(0.0, f32::max);
-            let value_font = ui.style().drag_value_text_style.resolve(ui.style());
-            let value_width = ui
-                .painter()
-                .layout_no_wrap("2.00×".into(), value_font, palette.ink)
-                .size()
-                .x
-                + 2.0 * ui.spacing().button_padding.x
-                + 2.0;
-            let width = ui
-                .available_width()
-                .min(ui.clip_rect().right() - ui.cursor().left());
-            let slider_width = (width - label_width - value_width - 20.0).clamp(28.0, 130.0);
-            egui::Grid::new("block_light_mix")
-                .num_columns(3)
-                .min_col_width(0.0)
-                .spacing([6.0, 2.0])
-                .show(ui, |ui| {
-                    ui.spacing_mut().slider_width = slider_width;
-                    for (source, name) in stage_types::SceneLight::ALL {
-                        let gain = &mut project.look.lights.strength[source as usize];
-                        ui.label(name);
-                        ui.add(egui::Slider::new(gain, 0.0..=2.0).show_value(false))
-                            .on_hover_text(name);
-                        ui.add(
-                            egui::DragValue::new(gain)
-                                .range(0.0..=2.0)
-                                .speed(0.01)
-                                .fixed_decimals(2)
-                                .suffix("×"),
-                        );
-                        ui.end_row();
-                    }
-                });
-            if ui.button("Reset lights").clicked() {
-                project.look.lights = stage_types::SceneLightMix::default();
-            }
-        });
-        let vibrant = project.look.style == VisualStyle::Vibrant;
-        if vibrant {
-            ui.checkbox(&mut project.look.custom_sun, "Custom sun angles");
-            if project.look.custom_sun {
-                prop_slider(
-                    ui,
-                    palette,
-                    "SUN EL",
-                    &mut project.look.sun_elevation_deg,
-                    -80.0..=89.0,
-                    " deg",
-                );
-                prop_slider(
-                    ui,
-                    palette,
-                    "SUN AZ",
-                    &mut project.look.sun_azimuth_deg,
-                    0.0..=360.0,
-                    " deg",
-                );
-            }
-        }
-
-        // HDR Output Space pills
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            for mode in HdrMode::ALL {
-                let lbl = match mode {
-                    HdrMode::SdrRec709 => "SDR",
-                    HdrMode::Hdr10Pq => "HDR10 PQ",
-                    HdrMode::Hlg => "HLG",
-                };
-                let tone = if project.look.hdr_mode == mode {
-                    ButtonTone::Warn
-                } else {
-                    ButtonTone::Subtle
-                };
-                if theme::term_button_compact(ui, palette, lbl, tone).clicked() {
-                    project.look.hdr_mode = mode;
-                    project.export.hdr_mode = mode;
-                }
-            }
-        });
-
-        ui.add_enabled_ui(vibrant, |ui| {
-            ui.add_space(3.0);
-            let mut touched = false;
-            touched |= prop_slider(
-                ui,
-                palette,
-                "PEAK",
-                &mut project.look.peak_nits,
-                200.0..=2000.0,
-                "n",
-            );
-            touched |= prop_slider(
-                ui,
-                palette,
-                "EXPOS",
-                &mut project.look.exposure_ev,
-                -2.0..=2.0,
-                "EV",
-            );
-            touched |= prop_slider(
-                ui,
-                palette,
-                "VIBR",
-                &mut project.look.vibrance,
-                0.5..=1.8,
-                "x",
-            );
-            touched |= prop_slider(
-                ui,
-                palette,
-                "SATUR",
-                &mut project.look.saturation,
-                0.0..=2.0,
-                "x",
-            );
-            touched |= prop_slider(
-                ui,
-                palette,
-                "CONTR",
-                &mut project.look.contrast,
-                0.5..=1.6,
-                "x",
-            );
-            touched |= prop_slider(
-                ui,
-                palette,
-                "CLOUDS",
-                &mut project.look.cloud_coverage,
-                0.0..=1.0,
-                "",
-            );
-            touched |= prop_slider(
-                ui,
-                palette,
-                "DENSITY",
-                &mut project.look.cloud_density,
-                0.0..=1.0,
-                "",
-            );
-            touched |= prop_slider(
-                ui,
-                palette,
-                "FOG",
-                &mut project.look.fog_density,
-                0.0..=1.0,
-                "",
-            );
-            touched |= prop_slider(
-                ui,
-                palette,
-                "WATER",
-                &mut project.look.water_reflection,
-                0.0..=1.0,
-                "",
-            );
-            touched |= prop_slider(
-                ui,
-                palette,
-                "CAUSTIC",
-                &mut project.look.water_caustics,
-                0.0..=1.0,
-                "",
-            );
-            touched |= prop_slider(
-                ui,
-                palette,
-                "BLOOM",
-                &mut project.look.bloom_intensity,
-                0.0..=1.0,
-                "",
-            );
-
-            if touched {
-                project.look.preset = LookPresetKind::Custom;
-            }
-
-            ui.add_space(3.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                ui.label(
-                    RichText::new("TONEMAP")
-                        .monospace()
-                        .size(10.0)
-                        .color(palette.ink_muted),
-                );
-                for tm in TonemapperKind::ALL {
-                    let short = match tm {
-                        TonemapperKind::AgxPunchy => "AgX",
-                        TonemapperKind::AcesFilmic => "ACES",
-                        TonemapperKind::KhronosPbrNeutral => "PBR-N",
-                        TonemapperKind::ReinhardExtended => "REINH",
-                    };
-                    let tone = if project.look.tonemapper == tm {
-                        ButtonTone::Focus
-                    } else {
-                        ButtonTone::Subtle
-                    };
-                    if theme::term_button_compact(ui, palette, short, tone).clicked() {
-                        project.look.tonemapper = tm;
-                    }
-                }
-            });
-            ui.separator();
-            ui.label("Lens effects");
-            let lens = &mut project.look.lens;
-            prop_slider(ui, palette, "STREAKS", &mut lens.streaks, 0.0..=1.0, "");
-            if lens.streaks > 0.0 {
-                prop_slider(
-                    ui,
-                    palette,
-                    "ANGLE",
-                    &mut lens.streak_angle_deg,
-                    0.0..=180.0,
-                    " deg",
-                );
-            }
-            prop_slider(ui, palette, "FLARES", &mut lens.flares, 0.0..=1.0, "");
-            prop_slider(ui, palette, "VIGNETTE", &mut lens.vignette, 0.0..=1.0, "");
-            prop_slider(
-                ui,
-                palette,
-                "FRINGING",
-                &mut lens.chromatic_aberration,
-                0.0..=1.0,
-                "",
-            );
-        });
-    });
-}
-
-fn ui_world_section(ui: &mut egui::Ui, palette: &Palette, project: &mut StageProject) {
-    theme::section_header(ui, "WORLD & STREAMING PERF", palette.mr);
-    ui.add_space(3.0);
-
-    theme::term_box(ui, palette.surface, palette.border, Margin::same(8), |ui| {
-        ui.set_width(ui.available_width());
-
-        ui.horizontal(|ui| {
-            ui.label("Render distance");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut project.world.render_distance_chunks)
-                        .range(1..=u32::MAX)
-                        .suffix(" ch"),
-                )
-                .changed()
-            {
-                project.world.near_detail_chunks = project
-                    .world
-                    .near_detail_chunks
-                    .min(project.world.render_distance_chunks);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Full-detail distance");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut project.world.near_detail_chunks)
-                        .range(1..=u32::MAX)
-                        .suffix(" ch"),
-                )
-                .changed()
-            {
-                project.world.render_distance_chunks = project
-                    .world
-                    .render_distance_chunks
-                    .max(project.world.near_detail_chunks);
-            }
-        });
-        ui.add_space(3.0);
-        theme::term_toggle(
-            ui,
-            palette,
-            &mut project.world.keep_unloaded_chunks,
-            "Keep Unloaded Chunks",
-            palette.mr,
-        );
-        ui.add_space(2.0);
-        theme::term_toggle(
-            ui,
-            palette,
-            &mut project.world.distant_horizons_lods,
-            "Distant Horizons LODs",
-            palette.player,
-        );
-
-        ui.add_space(4.0);
-        prop_slider_u32(
-            ui,
-            palette,
-            "VRAM",
-            &mut project.world.vram_budget_mb,
-            2048..=24576,
-            "MB",
-        );
-        prop_slider_u32(
-            ui,
-            palette,
-            "RAM",
-            &mut project.world.ram_budget_mb,
-            4096..=65536,
-            "MB",
-        );
-        ui.horizontal(|ui| {
-            ui.label("Shadow detail");
-            egui::ComboBox::from_id_salt("shadow_resolution")
-                .selected_text(format!("{} px", project.world.shadow_resolution))
-                .show_ui(ui, |ui| {
-                    for size in [1024, 2048, 4096, 8192] {
-                        ui.selectable_value(
-                            &mut project.world.shadow_resolution,
-                            size,
-                            format!("{size} px"),
-                        );
-                    }
-                });
-        })
-        .response
-        .on_hover_text("Sharpness of sun shadows. 8192 px needs about 800 MB of GPU memory.");
-    });
-}
-
-fn prop_slider(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    label: &str,
-    val: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    suffix: &str,
-) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.allocate_ui(Vec2::new(48.0, 18.0), |ui| {
-            ui.label(
-                RichText::new(label)
-                    .monospace()
-                    .size(10.0)
-                    .color(palette.ink_muted),
-            );
-        });
-        let slider_w = (ui.available_width() - 62.0).max(70.0);
-        ui.spacing_mut().slider_width = slider_w;
-        let resp = ui.add(
-            egui::Slider::new(val, range)
-                .suffix(suffix)
-                .max_decimals(2)
-                .clamping(egui::SliderClamping::Always),
-        );
-        if resp.changed() {
-            changed = true;
-        }
     });
     changed
-}
-
-fn prop_slider_u32(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    label: &str,
-    val: &mut u32,
-    range: std::ops::RangeInclusive<u32>,
-    suffix: &str,
-) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui(Vec2::new(50.0, 18.0), |ui| {
-            ui.label(
-                RichText::new(label)
-                    .monospace()
-                    .size(10.0)
-                    .color(palette.ink_muted),
-            );
-        });
-        let slider_w = (ui.available_width() - 64.0).max(70.0);
-        ui.spacing_mut().slider_width = slider_w;
-        ui.add(
-            egui::Slider::new(val, range)
-                .suffix(suffix)
-                .clamping(egui::SliderClamping::Always),
-        );
-    });
 }

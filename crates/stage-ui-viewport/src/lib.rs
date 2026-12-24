@@ -765,27 +765,47 @@ pub fn show_viewport(
     };
     let focal = active_track.map_or(35.0, |(_, e)| e.focal_length_mm);
 
-    let cam_line = format!(
-        "{} · {:.0}mm · FOV {:.0}°{}{}",
-        cam_name,
-        focal,
-        camera.fov_deg,
-        if frozen {
-            " · VIEWPORT PAUSED"
-        } else if is_real_replay {
-            " · WGPU LIVE"
-        } else if is_saved_world {
-            " · SAVED WORLD"
-        } else {
-            " · WGPU DEMO"
-        },
-        if playing && !frozen {
-            " · ● PLAY"
-        } else {
-            ""
-        }
-    );
-    paint_hud_plate(
+    let narrow = rect.width() < 760.0;
+    let cam_line = if narrow {
+        format!(
+            "{} · {:.0}mm · {:.0}°{}{}",
+            cam_name,
+            focal,
+            camera.fov_deg,
+            if frozen {
+                " · PAUSED"
+            } else if is_real_replay {
+                " · LIVE"
+            } else if is_saved_world {
+                " · WORLD"
+            } else {
+                " · DEMO"
+            },
+            if playing && !frozen { " · ●" } else { "" }
+        )
+    } else {
+        format!(
+            "{} · {:.0}mm · FOV {:.0}°{}{}",
+            cam_name,
+            focal,
+            camera.fov_deg,
+            if frozen {
+                " · VIEWPORT PAUSED"
+            } else if is_real_replay {
+                " · WGPU LIVE"
+            } else if is_saved_world {
+                " · SAVED WORLD"
+            } else {
+                " · WGPU DEMO"
+            },
+            if playing && !frozen {
+                " · ● PLAY"
+            } else {
+                ""
+            }
+        )
+    };
+    let cam_plate = paint_hud_plate(
         &painter,
         Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
         &cam_line,
@@ -795,79 +815,27 @@ pub fn show_viewport(
         false,
     );
 
-    let controls_bg = Rect::from_min_size(
-        Pos2::new(rect.left() + 10.0, rect.top() + 34.0),
-        Vec2::new((rect.width() - 260.0).clamp(320.0, 488.0), 25.0),
-    );
-    painter.rect_filled(controls_bg, CornerRadius::ZERO, hud_bg);
-    painter.rect_stroke(
-        controls_bg,
-        CornerRadius::ZERO,
-        Stroke::new(1.0_f32, hud_border),
-        StrokeKind::Inside,
-    );
-    let controls_rect = controls_bg.shrink2(Vec2::new(3.0, 2.0));
-    let mut hud_ui = ui.new_child(egui::UiBuilder::new().max_rect(controls_rect));
-    hud_ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let sp_tone = if state.show_splines {
-            theme::ButtonTone::Focus
-        } else {
-            theme::ButtonTone::Secondary
-        };
-        if theme::term_button_compact(ui, palette, "GIZMOS", sp_tone)
-            .on_hover_text("Show camera paths, key diamonds, and frustums")
-            .clicked()
-        {
-            state.show_splines = !state.show_splines;
-            state.show_frustum = state.show_splines;
-        }
-        let sf_tone = if state.safe_frame != SafeFrameMode::Off {
-            theme::ButtonTone::Player
-        } else {
-            theme::ButtonTone::Secondary
-        };
-        if theme::term_button_compact(ui, palette, state.safe_frame.label(), sf_tone).clicked() {
-            state.safe_frame = state.safe_frame.next();
-        }
-        let th_tone = if state.show_thirds {
-            theme::ButtonTone::Meta
-        } else {
-            theme::ButtonTone::Secondary
-        };
-        if theme::term_button_compact(ui, palette, "3RDS", th_tone).clicked() {
-            state.show_thirds = !state.show_thirds;
-        }
-        if theme::term_button_compact(ui, palette, "CAM [0]", theme::ButtonTone::Secondary)
-            .on_hover_text("Toggle the director camera (Numpad 0)")
-            .clicked()
-        {
-            state.toggle_timeline_camera(project);
-        }
-        if theme::term_button_compact(ui, palette, "PLAYER [F]", theme::ButtonTone::Player)
-            .on_hover_text("Jump camera to player entity (Hotkey: F)")
-            .clicked()
-        {
-            actions.push(ViewportAction::JumpToPlayer);
-        }
-        if theme::term_button_compact(ui, palette, "FRAME", theme::ButtonTone::Secondary)
-            .on_hover_text("Frame the loaded world (Home)")
-            .clicked()
-        {
-            actions.push(ViewportAction::FrameWorld);
-        }
-    });
-
     // Top-right HUD plates: live FPS / Chunks + HDR mode
     let tel = &project.telemetry;
     let total_chunks = tel.chunks_full + tel.chunks_lod;
-    let perf_line = format!(
-        "{:.0} FPS · {} CHUNKS [{} FULL + {} LOD]",
-        tel.fps, total_chunks, tel.chunks_full, tel.chunks_lod
-    );
-    paint_hud_plate(
+    let perf_line = if narrow {
+        format!("{:.0} FPS · {} CH", tel.fps, total_chunks)
+    } else {
+        format!(
+            "{:.0} FPS · {} CHUNKS [{} FULL + {} LOD]",
+            tel.fps, total_chunks, tel.chunks_full, tel.chunks_lod
+        )
+    };
+    let perf_y = if cam_plate.right() + 8.0 + measure_hud_plate_width(&painter, &perf_line)
+        > rect.right() - 10.0
+    {
+        cam_plate.bottom() + 4.0
+    } else {
+        rect.top() + 10.0
+    };
+    let perf_plate = paint_hud_plate(
         &painter,
-        Pos2::new(rect.right() - 10.0, rect.top() + 10.0),
+        Pos2::new(rect.right() - 10.0, perf_y),
         &perf_line,
         palette.mr,
         hud_bg,
@@ -875,21 +843,121 @@ pub fn show_viewport(
         true,
     );
 
-    let look = &project.look;
-    let hdr_text = format!(
-        "{} · {:.0} NITS · {}",
-        look.hdr_mode.short_badge(),
-        look.peak_nits,
-        look.tonemapper.label().to_uppercase()
+    // Row 2 left: auto-sized controls bar hugging actual button content
+    let controls_top = rect.top() + 34.0;
+    let controls_max = Rect::from_min_max(
+        Pos2::new(rect.left() + 10.0, controls_top),
+        Pos2::new((rect.right() - 10.0).max(rect.left() + 120.0), controls_top + 30.0),
     );
+    let mut hud_ui = ui.new_child(egui::UiBuilder::new().max_rect(controls_max));
+    let controls_bg = egui::Frame::new()
+        .fill(hud_bg)
+        .stroke(Stroke::new(1.0_f32, hud_border))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(egui::Margin::symmetric(3, 2))
+        .show(&mut hud_ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let sp_tone = if state.show_splines {
+                    theme::ButtonTone::Focus
+                } else {
+                    theme::ButtonTone::Secondary
+                };
+                let giz_lbl = if narrow { "GIZ" } else { "GIZMOS" };
+                if theme::term_button_compact(ui, palette, giz_lbl, sp_tone)
+                    .on_hover_text("Show camera paths, key diamonds, and frustums")
+                    .clicked()
+                {
+                    state.show_splines = !state.show_splines;
+                    state.show_frustum = state.show_splines;
+                }
+                let sf_tone = if state.safe_frame != SafeFrameMode::Off {
+                    theme::ButtonTone::Player
+                } else {
+                    theme::ButtonTone::Secondary
+                };
+                let sf_lbl = if narrow {
+                    match state.safe_frame {
+                        SafeFrameMode::Off => "SAFE",
+                        SafeFrameMode::Aspect16x9 => "16:9",
+                        SafeFrameMode::Aspect21x9 => "21:9",
+                    }
+                } else {
+                    state.safe_frame.label()
+                };
+                if theme::term_button_compact(ui, palette, sf_lbl, sf_tone).clicked() {
+                    state.safe_frame = state.safe_frame.next();
+                }
+                let th_tone = if state.show_thirds {
+                    theme::ButtonTone::Meta
+                } else {
+                    theme::ButtonTone::Secondary
+                };
+                if theme::term_button_compact(ui, palette, "3RDS", th_tone).clicked() {
+                    state.show_thirds = !state.show_thirds;
+                }
+                let cam_lbl = if narrow { "CAM" } else { "CAM [0]" };
+                if theme::term_button_compact(ui, palette, cam_lbl, theme::ButtonTone::Secondary)
+                    .on_hover_text("Toggle the director camera (Numpad 0)")
+                    .clicked()
+                {
+                    state.toggle_timeline_camera(project);
+                }
+                let plr_lbl = if narrow { "PLR" } else { "PLAYER [F]" };
+                if theme::term_button_compact(ui, palette, plr_lbl, theme::ButtonTone::Player)
+                    .on_hover_text("Jump camera to player entity (Hotkey: F)")
+                    .clicked()
+                {
+                    actions.push(ViewportAction::JumpToPlayer);
+                }
+                let frm_lbl = if narrow { "FRM" } else { "FRAME" };
+                if theme::term_button_compact(ui, palette, frm_lbl, theme::ButtonTone::Secondary)
+                    .on_hover_text("Frame the loaded world (Home)")
+                    .clicked()
+                {
+                    actions.push(ViewportAction::FrameWorld);
+                }
+            });
+        })
+        .response
+        .rect;
+
+    let look = &project.look;
+    let hdr_text = if narrow {
+        format!("{} · {:.0}N", look.hdr_mode.short_badge(), look.peak_nits)
+    } else {
+        format!(
+            "{} · {:.0} NITS · {}",
+            look.hdr_mode.short_badge(),
+            look.peak_nits,
+            look.tonemapper.label().to_uppercase()
+        )
+    };
+    let hdr_w = measure_hud_plate_width(&painter, &hdr_text);
+    let hdr_y = if controls_bg.right() + 8.0 + hdr_w > rect.right() - 10.0 {
+        controls_bg.bottom().max(perf_plate.bottom()) + 4.0
+    } else {
+        perf_plate.bottom() + 4.0
+    };
     paint_hud_plate(
         &painter,
-        Pos2::new(rect.right() - 10.0, rect.top() + 34.0),
+        Pos2::new(rect.right() - 10.0, hdr_y),
         &hdr_text,
         palette.warn,
         hud_bg,
         palette.warn,
         true,
+    );
+
+    // Bottom-right HUD plate: Discrete pixel VRAM & RAM meters
+    let meter_w = 216.0;
+    let meter_h = 40.0;
+    let meter_rect = Rect::from_min_size(
+        Pos2::new(
+            rect.right() - 10.0 - meter_w,
+            rect.bottom() - 10.0 - meter_h,
+        ),
+        Vec2::new(meter_w, meter_h),
     );
 
     // Bottom-left HUD plate: Coordinates & Replay progress / Fly hints
@@ -904,19 +972,37 @@ pub fn show_viewport(
     } else {
         "WASD+QE MOVE | RMB LOOK | MMB ORBIT"
     };
-    let coord_line = format!(
-        "XYZ ({:.0}, {:.0}, {:.0}) · {} ({:.0}%) · TOD {:02.0}:{:02.0}",
-        camera.position.x,
-        camera.position.y,
-        camera.position.z,
-        hint,
-        replay_norm * 100.0,
-        tod.floor(),
-        (tod.fract() * 60.0).floor()
-    );
+    let coord_line = if narrow {
+        format!(
+            "XYZ ({:.0}, {:.0}, {:.0}) · {:.0}% · {:02.0}:{:02.0}",
+            camera.position.x,
+            camera.position.y,
+            camera.position.z,
+            replay_norm * 100.0,
+            tod.floor(),
+            (tod.fract() * 60.0).floor()
+        )
+    } else {
+        format!(
+            "XYZ ({:.0}, {:.0}, {:.0}) · {} ({:.0}%) · TOD {:02.0}:{:02.0}",
+            camera.position.x,
+            camera.position.y,
+            camera.position.z,
+            hint,
+            replay_norm * 100.0,
+            tod.floor(),
+            (tod.fract() * 60.0).floor()
+        )
+    };
+    let coord_w = measure_hud_plate_width(&painter, &coord_line);
+    let coord_y = if rect.left() + 10.0 + coord_w + 8.0 > meter_rect.left() {
+        meter_rect.top() - 24.0
+    } else {
+        rect.bottom() - 30.0
+    };
     paint_hud_plate(
         &painter,
-        Pos2::new(rect.left() + 10.0, rect.bottom() - 28.0),
+        Pos2::new(rect.left() + 10.0, coord_y),
         &coord_line,
         palette.ink_dim,
         hud_bg,
@@ -924,16 +1010,6 @@ pub fn show_viewport(
         false,
     );
 
-    // Bottom-right HUD plate: Discrete pixel VRAM & RAM meters
-    let meter_w = 216.0;
-    let meter_h = 40.0;
-    let meter_rect = Rect::from_min_size(
-        Pos2::new(
-            rect.right() - 10.0 - meter_w,
-            rect.bottom() - 10.0 - meter_h,
-        ),
-        Vec2::new(meter_w, meter_h),
-    );
     painter.rect_filled(meter_rect, CornerRadius::ZERO, hud_bg);
     painter.rect_stroke(
         meter_rect,
@@ -1007,6 +1083,15 @@ fn fit_aspect_rect(bounds: Rect, target_aspect: f32) -> Rect {
     Rect::from_center_size(bounds.center(), Vec2::new(w, h))
 }
 
+fn measure_hud_plate_width(painter: &egui::Painter, text: &str) -> f32 {
+    let font = FontId::monospace(10.5);
+    painter
+        .layout_no_wrap(text.to_string(), font, Color32::WHITE)
+        .size()
+        .x
+        + 12.0
+}
+
 fn paint_hud_plate(
     painter: &egui::Painter,
     anchor: Pos2,
@@ -1015,7 +1100,7 @@ fn paint_hud_plate(
     bg: Color32,
     border: Color32,
     right_align: bool,
-) {
+) -> Rect {
     let font = FontId::monospace(10.5);
     let galley = painter.layout_no_wrap(text.to_string(), font, fg);
     let size = Vec2::new(galley.size().x + 12.0, 20.0);
@@ -1037,6 +1122,7 @@ fn paint_hud_plate(
         galley,
         fg,
     );
+    rect
 }
 
 #[cfg(test)]

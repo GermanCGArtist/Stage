@@ -4,7 +4,8 @@
 
 use bytemuck::{Pod, Zeroable};
 use stage_assets::{
-    BLOCK_FLAG_LOD, BakedQuad, BlockRegistryVisuals, BlockVisual, FaceDir, RenderLayer,
+    BLOCK_FLAG_LOD, BakedQuad, BlockRegistryVisuals, BlockVisual, FaceDir, NORMAL_UP_FOLIAGE,
+    RenderLayer,
 };
 
 use stage_types::SceneLight;
@@ -270,6 +271,7 @@ pub fn mesh_chunk_full(
                     emit_custom_block_quads(
                         hood,
                         registry,
+                        sid,
                         lx as i32,
                         wy,
                         lz as i32,
@@ -361,7 +363,7 @@ fn mesh_section_direction_greedy(
                     } else {
                         hood.get_block(lx, wy + 1, lz)
                     };
-                    !registry.get(above_sid).is_water()
+                    !registry.get(above_sid).is_water_or_waterlogged()
                 } else {
                     false
                 };
@@ -522,7 +524,7 @@ fn should_cull_face(
     if neighbor_vis.occludes_neighbor() {
         return true;
     }
-    if vis.is_water() && neighbor_vis.is_water() {
+    if vis.is_water() && neighbor_vis.is_water_or_waterlogged() {
         return true;
     }
     if vis.render_layer == RenderLayer::Translucent && neighbor_sid == sid {
@@ -670,10 +672,87 @@ fn emit_greedy_quad(
     buf.push_quad(verts, flip);
 }
 
+/// Deterministic per-voxel XZ/Y jitter (`OffsetType::XZ`) for grass, flowers, ferns,
+/// and bamboo so fields look organic rather than grid-locked.
+///
+/// Intentionally hashes `(wx, wz)` without `wy` so stacked multi-block plants
+/// (tall grass, large ferns, sunflowers, bamboo columns) stay aligned vertically.
+#[inline]
+pub fn voxel_foliage_offset(wx: i32, wz: i32) -> [f32; 3] {
+    let mut seed = (wx.wrapping_mul(3_129_871) as i64) ^ ((wz as i64).wrapping_mul(116_129_781));
+    seed = seed
+        .wrapping_mul(seed)
+        .wrapping_mul(42_317_861)
+        .wrapping_add(seed.wrapping_mul(11));
+    let ox = (((seed >> 16) & 0xF) as f32 / 15.0 - 0.5) * 0.5; // [-0.25, 0.25]
+    let oy = (((seed >> 20) & 0xF) as f32 / 15.0 - 1.0) * 0.06; // [-0.06, 0.0]
+    let oz = (((seed >> 24) & 0xF) as f32 / 15.0 - 0.5) * 0.5; // [-0.25, 0.25]
+    [ox, oy, oz]
+}
+
+fn should_jitter_foliage(
+    vis: &BlockVisual,
+    block_name: Option<&str>,
+    quads: &[BakedQuad],
+) -> bool {
+    if !vis.is_foliage() && block_name.is_none() {
+        return false;
+    }
+    if let Some(full_name) = block_name {
+        let short = full_name.strip_prefix("minecraft:").unwrap_or(full_name);
+        return short.ends_with("_tulip")
+            || short.ends_with("_sapling")
+            || matches!(
+                short,
+                "short_grass"
+                    | "tall_grass"
+                    | "fern"
+                    | "large_fern"
+                    | "bamboo"
+                    | "bamboo_sapling"
+                    | "dandelion"
+                    | "poppy"
+                    | "blue_orchid"
+                    | "allium"
+                    | "azure_bluet"
+                    | "oxeye_daisy"
+                    | "cornflower"
+                    | "lily_of_the_valley"
+                    | "wither_rose"
+                    | "torchflower"
+                    | "sunflower"
+                    | "lilac"
+                    | "rose_bush"
+                    | "peony"
+                    | "pitcher_plant"
+                    | "dead_bush"
+                    | "sweet_berry_bush"
+                    | "bush"
+                    | "firefly_bush"
+                    | "wildflowers"
+                    | "closed_eyeblossom"
+                    | "open_eyeblossom"
+                    | "seagrass"
+                    | "tall_seagrass"
+                    | "kelp"
+                    | "kelp_plant"
+                    | "sugar_cane"
+                    | "spore_blossom"
+            );
+    }
+    // Synthetic test fallback when block_name is unset: jitter non-cube up-foliage cross quads.
+    vis.is_foliage()
+        && !vis.is_full_cube()
+        && quads
+            .iter()
+            .any(|q| q.normal_id == NORMAL_UP_FOLIAGE && q.cull_face.is_none())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_custom_block_quads(
     hood: &ChunkNeighborhood,
     registry: &BlockRegistryVisuals,
+    sid: u32,
     lx: i32,
     wy: i32,
     lz: i32,
@@ -689,9 +768,23 @@ fn emit_custom_block_quads(
         return;
     };
 
-    let bx = (origin_x + lx) as f32;
-    let by = wy as f32;
-    let bz = (origin_z + lz) as f32;
+    let wx = origin_x + lx;
+    let wz = origin_z + lz;
+    let jitter = if should_jitter_foliage(vis, registry.block_name(sid), quads) {
+        voxel_foliage_offset(wx, wz)
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+
+    let bx = wx as f32 + jitter[0];
+    let by = wy as f32 + jitter[1];
+    let bz = wz as f32 + jitter[2];
+    let grounded = if vis.is_foliage() && vis.emissive == 0 {
+        let below_sid = hood.get_block(lx, wy - 1, lz);
+        below_sid != 0 && registry.get(below_sid).occludes_neighbor()
+    } else {
+        false
+    };
     let (self_bl, self_sl) = hood.get_light(lx, wy, lz);
     let emissive_light = vis.emissive >> 4;
     let flags = vis.shader_flags();
@@ -705,7 +798,9 @@ fn emit_custom_block_quads(
         {
             let [nx, ny, nz] = cdir.offset();
             let n_sid = hood.get_block(lx + nx, wy + ny, lz + nz);
-            if n_sid != 0 && registry.get(n_sid).occludes_neighbor() {
+            if n_sid != 0
+                && (registry.get(n_sid).occludes_neighbor() || (vis.is_foliage() && n_sid == sid))
+            {
                 continue;
             }
             let (nbl, nsl) = hood.get_light(lx + nx, wy + ny, lz + nz);
@@ -730,7 +825,7 @@ fn emit_custom_block_quads(
         let tint_emissive = TerrainVertex::pack_tint_emissive(rgb, vis.emissive);
 
         // Compute per-corner AO for axis-aligned shaded faces, else full bright AO
-        let ao_bytes: [u8; 4] = if q.shade && vis.emissive == 0 {
+        let mut ao_bytes: [u8; 4] = if q.shade && vis.emissive == 0 {
             if let Some(dir) = face_dir_from_u8(q.normal_id) {
                 let ao4 = compute_face_ao4(hood, registry, dir, lx, wy, lz);
                 [
@@ -745,6 +840,16 @@ fn emit_custom_block_quads(
         } else {
             [255; 4]
         };
+
+        // Subtle grounding AO for bottom vertices (`local_y <= 0.12`) on foliage quads
+        // resting on an occluding block so 3D plants sit naturally on terrain.
+        if grounded && q.cull_face.is_none() {
+            for i in 0..4 {
+                if q.positions[i][1] <= 0.12 {
+                    ao_bytes[i] = ((ao_bytes[i] as u16 * 184) / 255) as u8;
+                }
+            }
+        }
 
         let tile_f = q.tile_id as f32;
         let verts = [0usize, 1, 2, 3].map(|i| TerrainVertex {
@@ -783,3 +888,248 @@ fn face_dir_from_u8(id: u8) -> Option<FaceDir> {
 
 /// Helper flag re-export so LOD mesher can tag LOD vertices cleanly.
 pub const VERTEX_FLAG_LOD: u8 = BLOCK_FLAG_LOD;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::WorldStore;
+    use stage_assets::{BLOCK_FLAG_FOLIAGE, BLOCK_FLAG_FULL_CUBE, BLOCK_FLAG_OCCLUDES, TintKind};
+    use stage_replay::{ChunkSection, DecodedChunk};
+
+    #[test]
+    fn deterministic_foliage_jitter_is_bounded_and_vertical_safe() {
+        let a = voxel_foliage_offset(10, -4);
+        let b = voxel_foliage_offset(10, -4);
+        assert_eq!(a, b, "offset must be deterministic");
+
+        let mut saw_distinct = false;
+        for wx in -8..=8 {
+            for wz in -8..=8 {
+                let off = voxel_foliage_offset(wx, wz);
+                assert!((-0.25..=0.25).contains(&off[0]));
+                assert!((-0.06..=0.0).contains(&off[1]));
+                assert!((-0.25..=0.25).contains(&off[2]));
+                if off != a {
+                    saw_distinct = true;
+                }
+            }
+        }
+        assert!(
+            saw_distinct,
+            "different coordinates must produce varied jitter"
+        );
+    }
+
+    #[test]
+    fn foliage_meshing_applies_jitter_grounding_ao_and_leaf_culling() {
+        let stone = BlockVisual {
+            render_layer: RenderLayer::Opaque,
+            face_textures: [1; 6],
+            face_tint_mask: 0,
+            tint_kind: TintKind::None,
+            emissive: 0,
+            lod_color: [128, 128, 128, 255],
+            flags: BLOCK_FLAG_FULL_CUBE | BLOCK_FLAG_OCCLUDES,
+            quad_start: 0,
+            quad_count: 0,
+        };
+        let grass_quad = BakedQuad {
+            positions: [
+                [0.2, 1.0, 0.2],
+                [0.2, 0.0, 0.2],
+                [0.8, 0.0, 0.8],
+                [0.8, 1.0, 0.8],
+            ],
+            uvs: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            normal_id: NORMAL_UP_FOLIAGE,
+            cull_face: None,
+            tile_id: 2,
+            tint_index: 0,
+            shade: true,
+        };
+        let grass = BlockVisual {
+            render_layer: RenderLayer::Cutout,
+            face_textures: [2; 6],
+            face_tint_mask: 0,
+            tint_kind: TintKind::Grass,
+            emissive: 0,
+            lod_color: [90, 180, 70, 255],
+            flags: BLOCK_FLAG_FOLIAGE,
+            quad_start: 0,
+            quad_count: 1,
+        };
+        let leaf_cube_east = BakedQuad {
+            positions: [
+                [1.0, 1.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+            ],
+            uvs: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            normal_id: FaceDir::East as u8,
+            cull_face: Some(FaceDir::East as u8),
+            tile_id: 3,
+            tint_index: 0,
+            shade: true,
+        };
+        let leaf_cube_west = BakedQuad {
+            positions: [
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+            uvs: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            normal_id: FaceDir::West as u8,
+            cull_face: Some(FaceDir::West as u8),
+            tile_id: 3,
+            tint_index: 0,
+            shade: true,
+        };
+        let leaf = BlockVisual {
+            render_layer: RenderLayer::Cutout,
+            face_textures: [3; 6],
+            face_tint_mask: 0,
+            tint_kind: TintKind::Foliage,
+            emissive: 0,
+            lod_color: [60, 140, 50, 255],
+            flags: BLOCK_FLAG_FOLIAGE,
+            quad_start: 1,
+            quad_count: 2,
+        };
+
+        let registry = BlockRegistryVisuals::from_raw(
+            vec![BlockVisual::AIR, stone, grass, leaf],
+            vec![grass_quad, leaf_cube_east, leaf_cube_west],
+            vec![],
+        );
+
+        let mut sec0 = ChunkSection::empty(0);
+        // Ground stone at (4, 0, 4), double-stacked foliage at (4, 1, 4) and (4, 2, 4)
+        sec0.set_block(4, 0, 4, 1);
+        sec0.set_block(4, 1, 4, 2);
+        sec0.set_block(4, 2, 4, 2);
+        // Adjacent identical leaf blocks at (8, 5, 8) and (9, 5, 8) should cull interior East/West faces
+        sec0.set_block(8, 5, 8, 3);
+        sec0.set_block(9, 5, 8, 3);
+
+        let mut store = WorldStore::new(true, 1024);
+        store.insert_chunk(DecodedChunk {
+            cx: 0,
+            cz: 0,
+            min_y: 0,
+            sections: vec![sec0],
+        });
+
+        let hood = store.neighborhood(0, 0).expect("neighborhood");
+        let mesh = mesh_chunk_full(&hood, &registry);
+        let expected_off = voxel_foliage_offset(4, 4);
+
+        // First grass block at y=1 (4 verts), second at y=2 (4 verts), plus 2 unculled outer leaf faces (8 verts)
+        assert_eq!(mesh.cutout.vertices.len(), 16);
+
+        let v0 = mesh.cutout.vertices[0]; // top vertex of grounded grass
+        let v1 = mesh.cutout.vertices[1]; // bottom vertex of grounded grass
+        let v5 = mesh.cutout.vertices[5]; // bottom vertex of upper grass (not on solid ground)
+
+        assert!((v0.pos[0] - (4.2 + expected_off[0])).abs() < 1e-5);
+        assert!((v0.pos[2] - (4.2 + expected_off[2])).abs() < 1e-5);
+        assert!(
+            v1.ao_byte() < v0.ao_byte(),
+            "grounded bottom vertex AO ({}) should be darker than top ({})",
+            v1.ao_byte(),
+            v0.ao_byte()
+        );
+        assert_eq!(
+            v5.ao_byte(),
+            240,
+            "upper stacked plant seam must not receive grounding darkening"
+        );
+    }
+
+    #[test]
+    fn water_culls_faces_adjacent_to_underwater_plants_and_waterlogged_blocks() {
+        use stage_assets::BLOCK_FLAG_WATER;
+        use stage_assets::models::BLOCK_FLAG_WATERLOGGED;
+
+        let water = BlockVisual {
+            render_layer: RenderLayer::Translucent,
+            face_textures: [1; 6],
+            face_tint_mask: 0b0011_1111,
+            tint_kind: TintKind::Water,
+            emissive: 0,
+            lod_color: [63, 118, 228, 210],
+            flags: BLOCK_FLAG_WATER | BLOCK_FLAG_FULL_CUBE,
+            quad_start: 0,
+            quad_count: 0,
+        };
+        let kelp = BlockVisual {
+            render_layer: RenderLayer::Cutout,
+            face_textures: [2; 6],
+            face_tint_mask: 0,
+            tint_kind: TintKind::None,
+            emissive: 0,
+            lod_color: [40, 120, 40, 255],
+            flags: BLOCK_FLAG_FOLIAGE | BLOCK_FLAG_WATERLOGGED,
+            quad_start: 0,
+            quad_count: 0,
+        };
+        let registry =
+            BlockRegistryVisuals::from_raw(vec![BlockVisual::AIR, water, kelp], vec![], vec![]);
+
+        // Fill a 3x3x3 cube of water with a kelp column in the center (8, 5..=7, 8).
+        let mut sec_water_only = ChunkSection::empty(0);
+        let mut sec_with_kelp = ChunkSection::empty(0);
+        for y in 5..=7 {
+            for z in 7..=9 {
+                for x in 7..=9 {
+                    sec_water_only.set_block(x, y, z, 1);
+                    sec_with_kelp.set_block(x, y, z, 1);
+                }
+            }
+        }
+        for y in 5..=7 {
+            sec_with_kelp.set_block(8, y, 8, 2);
+        }
+
+        let mut store_a = WorldStore::new(true, 1024);
+        store_a.insert_chunk(DecodedChunk {
+            cx: 0,
+            cz: 0,
+            min_y: 0,
+            sections: vec![sec_water_only],
+        });
+        let mesh_a = mesh_chunk_full(&store_a.neighborhood(0, 0).unwrap(), &registry);
+
+        let mut store_b = WorldStore::new(true, 1024);
+        store_b.insert_chunk(DecodedChunk {
+            cx: 0,
+            cz: 0,
+            min_y: 0,
+            sections: vec![sec_with_kelp],
+        });
+        let mesh_b = mesh_chunk_full(&store_b.neighborhood(0, 0).unwrap(), &registry);
+
+        // Water around the kelp column MUST cull its shared faces instead of drawing opaque vertical walls!
+        // Because the center kelp column is removed from the top water layer too, only the outer shell
+        // exists, and crucially NO internal vertical wall vertices appear at x=8..9, z=8..9.
+        let side_wall_verts = mesh_b
+            .translucent
+            .vertices
+            .iter()
+            .filter(|v| v.normal_id() >= 2 && v.normal_id() <= 5)
+            .filter(|v| v.pos[0] >= 8.0 && v.pos[0] <= 9.0 && v.pos[2] >= 8.0 && v.pos[2] <= 9.0)
+            .count();
+        assert_eq!(
+            side_wall_verts, 0,
+            "adjacent water blocks must not draw vertical walls around kelp column"
+        );
+        // Removing the center cell splits the 3x3 top and bottom faces from 1 quad (4 verts)
+        // each into a 4-quad ring (16 verts) each = +24 verts total, with ZERO side wall verts.
+        assert_eq!(
+            mesh_b.translucent.vertices.len(),
+            mesh_a.translucent.vertices.len() + 24,
+            "only the top/bottom 3x3 ring split should change water vertex count"
+        );
+    }
+}

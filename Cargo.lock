@@ -1992,6 +1992,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lz4_flex"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "lzma-rs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3452,10 +3461,10 @@ dependencies = [
  "anyhow",
  "hashbrown 0.15.5",
  "image",
+ "rayon",
  "serde",
  "serde_json",
  "stage-types",
- "thiserror 2.0.21",
  "zip",
 ]
 
@@ -3493,6 +3502,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "stage-encode",
+ "stage-nvidia",
  "stage-render",
  "stage-replay",
  "stage-session",
@@ -3511,6 +3521,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-nvidia"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "cc",
+ "glam",
+ "hashbrown 0.15.5",
+ "image",
+ "stage-encode",
+ "stage-render",
+ "stage-types",
+ "wgpu",
+]
+
+[[package]]
 name = "stage-render"
 version = "0.0.0"
 dependencies = [
@@ -3522,6 +3548,7 @@ dependencies = [
  "hashbrown 0.15.5",
  "image",
  "parking_lot",
+ "rayon",
  "stage-types",
  "thiserror 2.0.21",
  "tracing",
@@ -3578,6 +3605,7 @@ dependencies = [
  "sha2",
  "stage-assets",
  "stage-encode",
+ "stage-nvidia",
  "stage-render",
  "stage-replay",
  "stage-types",
@@ -3669,6 +3697,7 @@ dependencies = [
  "flate2",
  "glam",
  "hashbrown 0.15.5",
+ "lz4_flex",
  "parking_lot",
  "rayon",
  "stage-assets",
@@ -4047,6 +4076,12 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "type-map"

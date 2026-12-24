@@ -267,6 +267,8 @@ pub struct VirtualTimelinePlayer {
     // Recently used and prefetched clips, oldest first
     warm_clips: VecDeque<usize>,
     prefetched_segments: VecDeque<(usize, usize)>,
+    // Single shared background prefetch worker (avoids spawning fresh OS threads per lookahead)
+    prefetch_tx: Option<crossbeam_channel::Sender<(Arc<FlashbackArchive>, usize)>>,
     // Diagnostics from the most recent seek
     last_seek_deduped_chunks: usize,
 
@@ -309,6 +311,7 @@ impl VirtualTimelinePlayer {
             loaded_cache_by_coord: HashMap::new(),
             warm_clips: VecDeque::new(),
             prefetched_segments: VecDeque::new(),
+            prefetch_tx: None,
             last_seek_deduped_chunks: 0,
             chunk_sources: HashMap::new(),
             block_overrides: HashMap::new(),
@@ -685,6 +688,28 @@ impl VirtualTimelinePlayer {
         }
     }
 
+    /// Lazily starts (or returns) the single shared replay lookahead prefetch worker.
+    fn prefetch_sender(
+        &mut self,
+    ) -> Option<&crossbeam_channel::Sender<(Arc<FlashbackArchive>, usize)>> {
+        if self.prefetch_tx.is_none() {
+            let (tx, rx) = crossbeam_channel::bounded::<(Arc<FlashbackArchive>, usize)>(8);
+            let spawned = std::thread::Builder::new()
+                .name("stage-replay-prefetch".into())
+                .spawn(move || {
+                    while let Ok((archive, seg_idx)) = rx.recv() {
+                        if let Err(e) = archive.prefetch_segment(seg_idx) {
+                            warn!("Replay lookahead (segment {seg_idx}) failed: {e}");
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                self.prefetch_tx = Some(tx);
+            }
+        }
+        self.prefetch_tx.as_ref()
+    }
+
     /// Unpacks the recordings that playback at `step` ticks per frame reaches next, so that
     /// crossing into them does not stall on decompression.
     fn prefetch_ahead(&mut self, tick: u64, step: u64) {
@@ -708,14 +733,10 @@ impl VirtualTimelinePlayer {
                 continue;
             }
             let archive = Arc::clone(archive);
-            let spawned = std::thread::Builder::new()
-                .name("stage-replay-lookahead".into())
-                .spawn(move || {
-                    if let Err(e) = archive.prefetch_segment(seg_idx) {
-                        warn!("Replay lookahead (segment {seg_idx}) failed: {e}");
-                    }
-                });
-            if spawned.is_ok() {
+            let queued = self
+                .prefetch_sender()
+                .is_some_and(|tx| tx.try_send((archive, seg_idx)).is_ok());
+            if queued {
                 self.prefetched_segments.push_back(key);
                 while self.prefetched_segments.len() > 8 {
                     self.prefetched_segments.pop_front();

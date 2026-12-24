@@ -68,7 +68,7 @@ pub struct FfmpegCommandSpec {
 /// Aligns output dimensions so YUV 4:2:0 / 10-bit encoders always receive valid even multiples.
 pub fn align_dimensions(width: u32, height: u32, pix_fmt: PixelOutputFormat) -> (u32, u32) {
     let w_align = match pix_fmt {
-        PixelOutputFormat::Yuv420P10Le => 4,
+        PixelOutputFormat::Yuv420P10Le | PixelOutputFormat::Nv12 => 4,
         _ => 2,
     };
     let w = (width.max(16) / w_align) * w_align;
@@ -91,6 +91,29 @@ pub fn normalize_output_path(raw_path: &str, codec: VideoCodec) -> String {
     trimmed.to_string()
 }
 
+/// Selects the optimal raw pixel format produced by the GPU colorspace compute shader.
+/// Hardware NVENC / VideoToolbox HDR exports emit `P010Le` directly to avoid an FFmpeg CPU swscale repack.
+pub fn select_input_pixel_format(
+    codec: VideoCodec,
+    hdr_mode: HdrMode,
+    backend: ResolvedBackend,
+) -> PixelOutputFormat {
+    match (codec, hdr_mode, backend) {
+        // Both ProRes tiers are 10-bit+ with more colour resolution than 4:2:0.
+        (VideoCodec::ProRes422 | VideoCodec::ProRes4444, _, _) => PixelOutputFormat::Rgba64Le,
+        // NVENC & VideoToolbox consume P010LE natively for HDR10/HLG — skip CPU swscale repack.
+        (
+            _,
+            HdrMode::Hdr10Pq | HdrMode::Hlg,
+            ResolvedBackend::Nvenc | ResolvedBackend::VideoToolbox,
+        ) => PixelOutputFormat::P010Le,
+        // Software x265/SVT-AV1/aom consume planar yuv420p10le natively.
+        (_, HdrMode::Hdr10Pq | HdrMode::Hlg, _) => PixelOutputFormat::Yuv420P10Le,
+        // GPU outputs NV12 directly (1.5 B/px vs 4 B/px RGBA) and skips FFmpeg CPU swscale.
+        (_, HdrMode::SdrRec709, _) => PixelOutputFormat::Nv12,
+    }
+}
+
 /// Builds the complete FFmpeg invocation for NVENC, VideoToolbox, or software fallback
 /// with full SDR Rec.709 / HDR10 PQ (ST.2084) / HLG (Rec.2100) color metadata and ProRes `.mov` enforcement.
 pub fn build_ffmpeg_command(
@@ -100,12 +123,7 @@ pub fn build_ffmpeg_command(
     let s = &cfg.settings;
     let selected = select_encoder(s.codec, s.backend, s.hdr_mode, report)?;
 
-    let input_pixel_format = match (s.codec, s.hdr_mode) {
-        // Both are 10-bit with more colour resolution than 4:2:0.
-        (VideoCodec::ProRes422 | VideoCodec::ProRes4444, _) => PixelOutputFormat::Rgba64Le,
-        (_, HdrMode::Hdr10Pq | HdrMode::Hlg) => PixelOutputFormat::Yuv420P10Le,
-        (_, HdrMode::SdrRec709) => PixelOutputFormat::Rgba8Sdr,
-    };
+    let input_pixel_format = select_input_pixel_format(s.codec, s.hdr_mode, selected.backend);
 
     let (raw_w, raw_h) = s.dimensions();
     let (width, height) = align_dimensions(raw_w, raw_h, input_pixel_format);
@@ -132,7 +150,10 @@ pub fn build_ffmpeg_command(
         "pipe:0".into(),
         "-an".into(),
     ];
-    if input_pixel_format != PixelOutputFormat::Yuv420P10Le {
+    if !matches!(
+        input_pixel_format,
+        PixelOutputFormat::Yuv420P10Le | PixelOutputFormat::P010Le | PixelOutputFormat::Nv12
+    ) {
         // FFmpeg converts RGB with the BT.601 matrix unless told otherwise, whatever the tags say.
         let matrix = if s.hdr_mode == HdrMode::SdrRec709 {
             "bt709"
@@ -180,12 +201,25 @@ pub fn build_ffmpeg_command(
             } else if enc == "hevc_nvenc" {
                 args.extend([
                     "-pix_fmt".into(),
-                    "yuv420p".into(),
+                    if input_pixel_format == PixelOutputFormat::Nv12 {
+                        "nv12"
+                    } else {
+                        "yuv420p"
+                    }
+                    .into(),
                     "-tag:v".into(),
                     "hvc1".into(),
                 ]);
             } else {
-                args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                args.extend([
+                    "-pix_fmt".into(),
+                    if input_pixel_format == PixelOutputFormat::Nv12 {
+                        "nv12"
+                    } else {
+                        "yuv420p"
+                    }
+                    .into(),
+                ]);
             }
         }
         "h264_videotoolbox" | "hevc_videotoolbox" => {
@@ -381,6 +415,36 @@ fn build_preview_thumbnail(
                     if src_idx + 4 <= raw.len() {
                         out[dst_idx..dst_idx + 4].copy_from_slice(&raw[src_idx..src_idx + 4]);
                     }
+                }
+            }
+        }
+        PixelOutputFormat::Nv12 => {
+            let y_bytes = sw * sh;
+            let ch = sh / 2;
+            for dy in 0..ph as usize {
+                let sy = (dy * sh) / ph as usize;
+                let cy = (sy / 2).min(ch.saturating_sub(1));
+                for dx in 0..pw as usize {
+                    let sx = (dx * sw) / pw as usize;
+                    let cx = (sx / 2) * 2;
+                    let y8 = raw.get(sy * sw + sx).copied().unwrap_or(16);
+                    let uv_idx = y_bytes + cy * sw + cx;
+                    let (u8v, v8v) = if uv_idx + 1 < raw.len() {
+                        (raw[uv_idx], raw[uv_idx + 1])
+                    } else {
+                        (128, 128)
+                    };
+                    let y = ((y8 as f32 - 16.0) / 219.0).clamp(0.0, 1.0);
+                    let cb = (u8v as f32 - 128.0) / 224.0;
+                    let cr = (v8v as f32 - 128.0) / 224.0;
+                    let r = (y + 1.5748 * cr).clamp(0.0, 1.0);
+                    let g = (y - 0.1873 * cb - 0.4681 * cr).clamp(0.0, 1.0);
+                    let b = (y + 1.8556 * cb).clamp(0.0, 1.0);
+                    let dst_idx = (dy * pw as usize + dx) * 4;
+                    out[dst_idx] = (r * 255.0).round() as u8;
+                    out[dst_idx + 1] = (g * 255.0).round() as u8;
+                    out[dst_idx + 2] = (b * 255.0).round() as u8;
+                    out[dst_idx + 3] = 255;
                 }
             }
         }
@@ -587,18 +651,129 @@ impl FfmpegSession {
     }
 }
 
+struct WriterFrame {
+    bytes: Vec<u8>,
+    frame_idx: u64,
+    want_preview: bool,
+}
+
+struct AsyncFfmpegWriter {
+    tx: Option<crossbeam_channel::Sender<WriterFrame>>,
+    recycle_rx: crossbeam_channel::Receiver<Vec<u8>>,
+    handle: Option<JoinHandle<Result<()>>>,
+}
+
+impl AsyncFfmpegWriter {
+    fn spawn(
+        mut session: FfmpegSession,
+        width: u32,
+        height: u32,
+        fmt: PixelOutputFormat,
+        total_frames: u64,
+        encoder_name: String,
+        backend: ResolvedBackend,
+        started_at: Instant,
+        progress_tx: Option<Sender<ExportProgress>>,
+    ) -> Self {
+        let frame_bytes = fmt.frame_byte_len(width, height);
+        let (tx, rx) = crossbeam_channel::bounded::<WriterFrame>(2);
+        let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<Vec<u8>>(3);
+        // Pre-allocate 2 reusable frame buffers to eliminate per-frame allocations.
+        for _ in 0..2 {
+            let _ = recycle_tx.try_send(Vec::with_capacity(frame_bytes));
+        }
+
+        let handle = thread::Builder::new()
+            .name("stage-ffmpeg-writer".into())
+            .spawn(move || {
+                let mut write_err: Option<anyhow::Error> = None;
+                while let Ok(frame) = rx.recv() {
+                    if write_err.is_none()
+                        && let Err(e) = session.write_frame(&frame.bytes)
+                    {
+                        write_err = Some(e);
+                    }
+                    let preview = if frame.want_preview && progress_tx.is_some() {
+                        Some(build_preview_thumbnail(&frame.bytes, width, height, fmt))
+                    } else {
+                        None
+                    };
+                    let _ = recycle_tx.try_send(frame.bytes);
+                    if let Some(ref ptx) = progress_tx {
+                        let elapsed = started_at.elapsed().as_secs_f32().max(0.001);
+                        let fps = frame.frame_idx as f32 / elapsed;
+                        let rem = total_frames.saturating_sub(frame.frame_idx);
+                        let eta_secs = if fps > 0.05 { rem as f32 / fps } else { 0.0 };
+                        let _ = ptx.try_send(ExportProgress {
+                            frame: frame.frame_idx,
+                            total_frames,
+                            fps,
+                            eta_secs,
+                            encoder_name: encoder_name.clone(),
+                            backend,
+                            status: ExportStatus::Encoding,
+                            preview_rgba: preview,
+                        });
+                    }
+                }
+                if let Some(e) = write_err {
+                    session.abort();
+                    return Err(e);
+                }
+                session.finish()
+            })
+            .expect("failed to spawn stage-ffmpeg-writer thread");
+
+        Self {
+            tx: Some(tx),
+            recycle_rx,
+            handle: Some(handle),
+        }
+    }
+
+    fn take_buffer(&self, expected_len: usize) -> Vec<u8> {
+        self.recycle_rx
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(expected_len))
+    }
+
+    fn send(&self, frame: WriterFrame) -> Result<()> {
+        let Some(tx) = &self.tx else {
+            bail!("FFmpeg writer thread already closed");
+        };
+        tx.send(frame)
+            .map_err(|_| anyhow::anyhow!("FFmpeg writer thread exited unexpectedly"))
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            return h
+                .join()
+                .map_err(|_| anyhow::anyhow!("FFmpeg writer thread panicked"))?;
+        }
+        Ok(())
+    }
+
+    fn abort(mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// High-level pipelined GPU-to-FFmpeg exporter combining `GpuReadbackRing` (double-buffered),
-/// `FfmpegSession`, live `crossbeam_channel` progress updates with `320x180` preview thumbnails,
-/// and `AtomicBool` cancellation.
+/// dedicated bounded `AsyncFfmpegWriter` thread (stdin writes + preview thumbnails),
+/// live `crossbeam_channel` progress updates, and `AtomicBool` cancellation.
 pub struct VideoExporter {
     spec: FfmpegCommandSpec,
     ring: GpuReadbackRing,
-    session: Option<FfmpegSession>,
+    writer: Option<AsyncFfmpegWriter>,
     conv_params: ConversionParams,
     total_frames: u64,
     frames_written: u64,
     pending_slot: Option<usize>,
-    scratch_buf: Vec<u8>,
     started_at: Instant,
     last_preview_at: Option<Instant>,
     progress_tx: Option<Sender<ExportProgress>>,
@@ -616,6 +791,19 @@ impl VideoExporter {
         let spec = build_ffmpeg_command(cfg, report)?;
         let ring = GpuReadbackRing::new(device, spec.width, spec.height, spec.input_pixel_format)?;
         let session = FfmpegSession::spawn(&spec)?;
+        let started_at = Instant::now();
+        let total_frames = cfg.total_frames.max(1);
+        let writer = AsyncFfmpegWriter::spawn(
+            session,
+            spec.width,
+            spec.height,
+            spec.input_pixel_format,
+            total_frames,
+            spec.selected_encoder.ffmpeg_encoder.clone(),
+            spec.selected_encoder.backend,
+            started_at,
+            progress_tx.clone(),
+        );
 
         let exporter = Self {
             conv_params: ConversionParams {
@@ -626,14 +814,13 @@ impl VideoExporter {
                 contrast: cfg.contrast,
                 vanilla: cfg.vanilla,
             },
-            scratch_buf: Vec::with_capacity(ring.frame_bytes()),
             spec,
             ring,
-            session: Some(session),
-            total_frames: cfg.total_frames.max(1),
+            writer: Some(writer),
+            total_frames,
             frames_written: 0,
             pending_slot: None,
-            started_at: Instant::now(),
+            started_at,
             last_preview_at: None,
             progress_tx,
             cancel,
@@ -687,7 +874,7 @@ impl VideoExporter {
     }
 
     /// Submits one rendered linear `Rgba16Float` HDR texture to the double-buffered GPU compute
-    /// conversion + staging ring and pipes the previous completed frame to FFmpeg.
+    /// conversion + staging ring and hands the previous completed frame to the bounded writer thread.
     pub fn submit_hdr_frame(
         &mut self,
         device: &wgpu::Device,
@@ -695,8 +882,8 @@ impl VideoExporter {
         hdr_texture: &wgpu::Texture,
     ) -> Result<()> {
         if self.is_cancelled() {
-            if let Some(sess) = self.session.take() {
-                sess.abort();
+            if let Some(writer) = self.writer.take() {
+                writer.abort();
             }
             self.emit_progress(ExportStatus::Cancelled, None);
             bail!("Export cancelled by user");
@@ -707,24 +894,25 @@ impl VideoExporter {
             .enqueue_convert(device, queue, hdr_texture, self.conv_params);
 
         if let Some(prev_slot) = self.pending_slot.replace(new_slot) {
-            self.ring
-                .read_slot_into(device, prev_slot, &mut self.scratch_buf)?;
-            if let Some(sess) = self.session.as_mut() {
-                sess.write_frame(&self.scratch_buf)?;
-            }
+            let want_preview = self.should_emit_preview();
+            let frame_bytes = self.ring.frame_bytes();
+            let mut buf = self
+                .writer
+                .as_ref()
+                .map(|w| w.take_buffer(frame_bytes))
+                .unwrap_or_else(|| Vec::with_capacity(frame_bytes));
+            self.ring.read_slot_into(device, prev_slot, &mut buf)?;
             self.frames_written += 1;
-            let preview = if self.should_emit_preview() {
+            if want_preview {
                 self.last_preview_at = Some(Instant::now());
-                Some(build_preview_thumbnail(
-                    &self.scratch_buf,
-                    self.spec.width,
-                    self.spec.height,
-                    self.spec.input_pixel_format,
-                ))
-            } else {
-                None
-            };
-            self.emit_progress(ExportStatus::Encoding, preview);
+            }
+            if let Some(writer) = self.writer.as_ref() {
+                writer.send(WriterFrame {
+                    bytes: buf,
+                    frame_idx: self.frames_written,
+                    want_preview,
+                })?;
+            }
         }
 
         Ok(())
@@ -733,34 +921,34 @@ impl VideoExporter {
     /// Drains the last in-flight GPU frame, flushes FFmpeg, and finalizes the output file.
     pub fn finish(mut self, device: &wgpu::Device) -> Result<()> {
         if self.is_cancelled() {
-            if let Some(sess) = self.session.take() {
-                sess.abort();
+            if let Some(writer) = self.writer.take() {
+                writer.abort();
             }
             self.emit_progress(ExportStatus::Cancelled, None);
             bail!("Export cancelled by user");
         }
 
-        let mut last_preview = None;
         if let Some(last_slot) = self.pending_slot.take() {
-            self.ring
-                .read_slot_into(device, last_slot, &mut self.scratch_buf)?;
-            if let Some(sess) = self.session.as_mut() {
-                sess.write_frame(&self.scratch_buf)?;
-            }
+            let frame_bytes = self.ring.frame_bytes();
+            let mut buf = self
+                .writer
+                .as_ref()
+                .map(|w| w.take_buffer(frame_bytes))
+                .unwrap_or_else(|| Vec::with_capacity(frame_bytes));
+            self.ring.read_slot_into(device, last_slot, &mut buf)?;
             self.frames_written += 1;
-            if self.progress_tx.is_some() {
-                last_preview = Some(build_preview_thumbnail(
-                    &self.scratch_buf,
-                    self.spec.width,
-                    self.spec.height,
-                    self.spec.input_pixel_format,
-                ));
+            if let Some(writer) = self.writer.as_ref() {
+                writer.send(WriterFrame {
+                    bytes: buf,
+                    frame_idx: self.frames_written,
+                    want_preview: self.progress_tx.is_some(),
+                })?;
             }
         }
 
-        self.emit_progress(ExportStatus::Finalizing, last_preview);
-        if let Some(sess) = self.session.take()
-            && let Err(err) = sess.finish()
+        self.emit_progress(ExportStatus::Finalizing, None);
+        if let Some(writer) = self.writer.take()
+            && let Err(err) = writer.finish()
         {
             self.emit_progress(ExportStatus::Failed(err.to_string()), None);
             return Err(err);

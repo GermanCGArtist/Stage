@@ -6,6 +6,7 @@ mod startup;
 mod updates;
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Instant;
 
 use cli::{CliArgs, parse_cli_args};
@@ -20,9 +21,11 @@ use stage_ui::{self as theme, ButtonTone, Palette, ThemePreset};
 use stage_ui_inspector::{InspectorAction, InspectorTab, show_inspector};
 use stage_ui_left_rail::{LeftRailAction, LeftTab, show_left_rail};
 use stage_ui_modals::export_modal::{self, ExportModalAction, ExportModalState, show_export_modal};
+use stage_ui_modals::minimap::{MinimapAction, MinimapSnapshot, MinimapState, show_minimap_window};
 use stage_ui_modals::mub_import_modal::{
     MubImportAction, MubImportModalState, show_mub_import_modal,
 };
+use stage_ui_modals::perf_overlay::{PerfMonitorState, PerfSnapshot, show_perf_monitor};
 use stage_ui_timeline::{TimelineAction, TimelineSelection, TimelineUiState, show_timeline_dock};
 use stage_ui_viewport::{ViewportAction, ViewportState, show_viewport};
 
@@ -55,7 +58,19 @@ struct StageApp {
     export_state: ExportModalState,
     show_mub_modal: bool,
     mub_modal_state: MubImportModalState,
+    show_minimap: bool,
+    minimap_state: MinimapState,
+    minimap_regions_cache: Vec<(i32, i32)>,
+    minimap_chunks_cache: Vec<(i32, i32, i16)>,
+    minimap_last_refresh: Instant,
+    show_perf_monitor: bool,
+    perf_state: PerfMonitorState,
+    last_update_instant: Instant,
     status_notice: Option<String>,
+
+    // Background non-blocking task receivers
+    mub_scan_rx: Option<mpsc::Receiver<Result<Vec<MubSessionSummary>, String>>>,
+    pack_reload_rx: Option<mpsc::Receiver<(SessionEngine, Result<String, String>)>>,
 
     // Automated screenshot capture state
     screenshot_path: Option<PathBuf>,
@@ -73,6 +88,34 @@ impl StageApp {
         progress("Preparing graphics");
         let session = render_state
             .map(|rs| SessionEngine::new(rs.device, rs.queue, rs.target_format, &progress));
+        #[cfg(feature = "optix-cuda")]
+        if let Some(session) = &session {
+            progress("Initializing OptiX path tracer");
+            match stage_nvidia::OptixPathTracer::new() {
+                Ok(mut pt) => {
+                    let atlas = stage_render::AtlasUpload::default_procedural();
+                    if let Err(err) = stage_render::PathTracerBackend::upload_atlas(&mut pt, &atlas)
+                    {
+                        tracing::warn!("OptiX path tracer atlas upload failed: {err:#}");
+                    }
+                    for chunk in stage_render::build_demo_citadel_chunks() {
+                        if let Err(err) =
+                            stage_render::PathTracerBackend::upsert_chunk(&mut pt, &chunk)
+                        {
+                            tracing::warn!("OptiX path tracer demo chunk upload failed: {err:#}");
+                        }
+                    }
+                    if let Err(err) = pt.build_ias() {
+                        tracing::warn!("OptiX path tracer IAS build failed: {err:#}");
+                    }
+                    session.renderer.lock().set_path_tracer(Some(Box::new(pt)));
+                    tracing::info!("OptiX 9.1 path tracer attached to live viewport");
+                }
+                Err(err) => {
+                    tracing::warn!("OptiX path tracer unavailable: {err:#}");
+                }
+            }
+        }
 
         let mut export_state = ExportModalState::default();
         if cli.open_export_modal {
@@ -102,7 +145,17 @@ impl StageApp {
             export_state,
             show_mub_modal: cli.open_mub_modal,
             mub_modal_state: MubImportModalState::default(),
+            show_minimap: false,
+            minimap_state: MinimapState::default(),
+            minimap_regions_cache: Vec::new(),
+            minimap_chunks_cache: Vec::new(),
+            minimap_last_refresh: Instant::now() - std::time::Duration::from_secs(10),
+            show_perf_monitor: false,
+            perf_state: PerfMonitorState::default(),
+            last_update_instant: Instant::now(),
             status_notice: None,
+            mub_scan_rx: None,
+            pack_reload_rx: None,
             screenshot_path: cli.screenshot_path,
             frames_rendered: 0,
             screenshot_requested: false,
@@ -254,13 +307,112 @@ impl StageApp {
     }
 
     fn rescan_mub_sessions(&mut self) {
-        match stage_replay::scan_default_mub_summaries() {
-            Ok(sessions) => {
-                self.mub_modal_state.sessions = sessions;
-                self.mub_modal_state.scan_error = None;
+        if self.mub_scan_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.mub_scan_rx = Some(rx);
+        self.mub_modal_state.scan_error = None;
+        self.status_notice = Some("Scanning MUB sessions...".into());
+        let spawned = std::thread::Builder::new()
+            .name("stage-mub-scan".into())
+            .spawn(move || {
+                let res = stage_replay::scan_default_mub_summaries()
+                    .map_err(|e| format!("MUB scan notice: {e}"));
+                let _ = tx.send(res);
+            });
+        if let Err(e) = spawned {
+            self.mub_scan_rx = None;
+            self.mub_modal_state.scan_error = Some(format!("MUB scan thread failed: {e}"));
+        }
+    }
+
+    fn reprobe_encoders_async(&mut self, custom_ffmpeg_path: Option<String>) {
+        if let Some(eng) = &mut self.session {
+            eng.reprobe_encoders_async(custom_ffmpeg_path);
+            self.export_state.invalidate_cache();
+            self.status_notice = Some("Probing FFmpeg encoders...".into());
+        }
+    }
+
+    fn reload_resource_packs_async(&mut self) {
+        if self.pack_reload_rx.is_some() {
+            return;
+        }
+        let Some(mut eng) = self.session.take() else {
+            return;
+        };
+        let project_clone = self.project.clone();
+        let (tx, rx) = mpsc::channel();
+        self.pack_reload_rx = Some(rx);
+        self.status_notice = Some("Reloading resource packs...".into());
+        let spawned = std::thread::Builder::new()
+            .name("stage-pack-reload".into())
+            .spawn(move || {
+                let res = eng
+                    .reload_resource_packs(&project_clone)
+                    .map_err(|e| format!("Pack reload failed: {e}"));
+                let _ = tx.send((eng, res));
+            });
+        if let Err(e) = spawned {
+            self.pack_reload_rx = None;
+            self.status_notice = Some(format!("Pack reload thread failed: {e}"));
+        }
+    }
+
+    fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.mub_scan_rx {
+            match rx.try_recv() {
+                Ok(Ok(sessions)) => {
+                    self.mub_modal_state.sessions = sessions;
+                    self.mub_modal_state.scan_error = None;
+                    self.mub_scan_rx = None;
+                    if self.status_notice.as_deref() == Some("Scanning MUB sessions...") {
+                        self.status_notice = None;
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.mub_modal_state.scan_error = Some(err);
+                    self.mub_scan_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.mub_scan_rx = None;
+                }
             }
-            Err(e) => {
-                self.mub_modal_state.scan_error = Some(format!("MUB scan notice: {e}"));
+        }
+
+        if let Some(eng) = &mut self.session {
+            if eng.poll_encoder_probe() {
+                self.export_state.invalidate_cache();
+                self.status_notice = Some(format!("Probed FFmpeg: {}", eng.capabilities.ffmpeg_path));
+                ctx.request_repaint();
+            } else if eng.is_probing_encoders() {
+                ctx.request_repaint();
+            }
+        }
+
+        if let Some(rx) = &self.pack_reload_rx {
+            match rx.try_recv() {
+                Ok((eng, res)) => {
+                    self.session = Some(eng);
+                    self.pack_reload_rx = None;
+                    self.status_notice = Some(match res {
+                        Ok(msg) => msg,
+                        Err(err) => err,
+                    });
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pack_reload_rx = None;
+                }
             }
         }
     }
@@ -292,6 +444,10 @@ impl StageApp {
                 Ok(msg) => {
                     let anchor = eng.world_spawn_or_center();
                     self.viewport.focus_world_anchor(anchor, &self.project);
+                    self.minimap_state.invalidate();
+                    self.minimap_regions_cache.clear();
+                    self.minimap_chunks_cache.clear();
+                    self.minimap_last_refresh = Instant::now() - std::time::Duration::from_secs(10);
                     self.player_jump_idx = 0;
                     self.mub_modal_state.load_error = None;
                     self.status_notice = Some(msg);
@@ -382,6 +538,10 @@ impl StageApp {
     }
 
     fn open_session_dir(&mut self, dir: &Path) {
+        if looks_like_world_dir(dir) {
+            self.open_world_folder(dir.to_path_buf(), false);
+            return;
+        }
         let mut zips: Vec<PathBuf> = std::fs::read_dir(dir)
             .ok()
             .into_iter()
@@ -519,12 +679,7 @@ impl StageApp {
                     },
                 );
             }
-            if let Some(eng) = &mut self.session {
-                match eng.reload_resource_packs(&self.project) {
-                    Ok(msg) => self.status_notice = Some(msg),
-                    Err(e) => self.status_notice = Some(format!("Pack reload failed: {e}")),
-                }
-            }
+            self.reload_resource_packs_async();
         }
     }
 
@@ -891,6 +1046,18 @@ impl StageApp {
             ctx.request_repaint();
         }
     }
+
+    fn shutdown(&mut self) {
+        if let Some(eng) = &mut self.session {
+            eng.renderer.lock().detach_path_tracer();
+        }
+    }
+}
+
+impl Drop for StageApp {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl eframe::App for StageApp {
@@ -898,11 +1065,23 @@ impl eframe::App for StageApp {
         self.viewport.capture_walk_buttons(raw_input);
     }
 
+    fn on_exit(&mut self) {
+        self.shutdown();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let frame_ms = (now - self.last_update_instant).as_secs_f32() * 1000.0;
+        self.last_update_instant = now;
+        self.perf_state.push_frame_ms(frame_ms);
+
         if self.theme_applied != Some(self.theme) {
             theme::apply_theme(ctx, self.theme);
             self.theme_applied = Some(self.theme);
         }
+
+        // Poll non-blocking background UI tasks (MUB scan, encoder probe, pack reload)
+        self.poll_background_tasks(ctx);
 
         // Poll background video export progress + live preview frames
         if let Some(eng) = &mut self.session {
@@ -971,61 +1150,9 @@ impl eframe::App for StageApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    theme::paint_stage_emblem(ui, &palette, 24.0);
-                    ui.label(
-                        RichText::new("STAGE")
-                            .monospace()
-                            .size(15.0)
-                            .strong()
-                            .color(palette.ink),
-                    );
-                    theme::term_badge_bordered(
-                        ui,
-                        concat!("v", env!("CARGO_PKG_VERSION")),
-                        palette.ink_muted,
-                        palette.bg,
-                        palette.border,
-                    );
 
-                    ui.label(
-                        RichText::new("/")
-                            .monospace()
-                            .size(13.0)
-                            .color(palette.border_hi),
-                    );
-                    ui.label(
-                        RichText::new(&self.project.name)
-                            .monospace()
-                            .size(12.5)
-                            .strong()
-                            .color(palette.ink_dim),
-                    );
-                    theme::term_badge(
-                        ui,
-                        &format!("MC {}", self.project.mc_version),
-                        palette.mr,
-                        palette.mr_bg,
-                    );
-
-                    if self
-                        .session
-                        .as_ref()
-                        .is_some_and(SessionEngine::is_streaming)
-                    {
-                        theme::term_badge(ui, "● STREAMING", palette.player, palette.player_bg);
-                        ctx.request_repaint();
-                    }
-
-                    if let Some(ref msg) = self.status_notice {
-                        theme::term_badge_bordered(
-                            ui,
-                            msg,
-                            palette.focus,
-                            palette.focus_bg,
-                            palette.focus,
-                        );
-                    }
-
+                    // Allocate right-to-left controls first so `project.name` truncates cleanly
+                    // in whatever left-side space remains.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
 
@@ -1043,22 +1170,26 @@ impl eframe::App for StageApp {
                         );
 
                         ui.add_space(2.0);
-                        for preset in ThemePreset::ALL.into_iter().rev() {
-                            let active = self.theme == preset;
-                            let tone = if active {
-                                ButtonTone::Focus
-                            } else {
-                                ButtonTone::Secondary
-                            };
-                            if theme::term_button_compact(ui, &palette, preset.short_label(), tone)
-                                .on_hover_text(preset.name())
-                                .clicked()
-                            {
-                                self.theme = preset;
-                            }
-                        }
+                        theme::term_menu_button(
+                            ui,
+                            &palette,
+                            &format!("THEME: {}", self.theme.short_label()),
+                            ButtonTone::Secondary,
+                            |ui| {
+                                for preset in ThemePreset::ALL {
+                                    if ui
+                                        .selectable_value(&mut self.theme, preset, preset.name())
+                                        .clicked()
+                                    {
+                                        ui.close_menu();
+                                    }
+                                }
+                            },
+                        )
+                        .response
+                        .on_hover_text("Switch terminal color theme");
 
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                         let r_tone = if self.show_right_inspector {
                             ButtonTone::Secondary
                         } else {
@@ -1075,16 +1206,48 @@ impl eframe::App for StageApp {
                         if theme::term_button_compact(ui, &palette, "RAIL", l_tone).clicked() {
                             self.show_left_rail = !self.show_left_rail;
                         }
+                        let perf_tone = if self.show_perf_monitor {
+                            ButtonTone::Mr
+                        } else {
+                            ButtonTone::Subtle
+                        };
+                        if theme::term_button_compact(ui, &palette, "PERF", perf_tone)
+                            .on_hover_text("Toggle live Performance Monitor overlay")
+                            .clicked()
+                        {
+                            self.show_perf_monitor = !self.show_perf_monitor;
+                        }
+                        let map_tone = if self.show_minimap {
+                            ButtonTone::Player
+                        } else {
+                            ButtonTone::Subtle
+                        };
+                        if theme::term_button_compact(ui, &palette, "MAP", map_tone)
+                            .on_hover_text("Toggle interactive World Minimap (click to teleport)")
+                            .clicked()
+                        {
+                            self.show_minimap = !self.show_minimap;
+                            if self.show_minimap {
+                                self.minimap_last_refresh =
+                                    Instant::now() - std::time::Duration::from_secs(10);
+                            }
+                        }
 
-                        ui.add_space(4.0);
-                        ui.menu_button("VISIBILITY", |ui| {
-                            ui.checkbox(&mut self.project.visibility.players, "Players");
-                            ui.checkbox(&mut self.project.visibility.mobs, "Mobs");
-                            ui.checkbox(
-                                &mut self.project.visibility.other_entities,
-                                "Items, vehicles and other entities",
-                            );
-                        })
+                        ui.add_space(2.0);
+                        theme::term_menu_button(
+                            ui,
+                            &palette,
+                            "VISIBILITY",
+                            ButtonTone::Secondary,
+                            |ui| {
+                                ui.checkbox(&mut self.project.visibility.players, "Players");
+                                ui.checkbox(&mut self.project.visibility.mobs, "Mobs");
+                                ui.checkbox(
+                                    &mut self.project.visibility.other_entities,
+                                    "Items, vehicles and other entities",
+                                );
+                            },
+                        )
                         .response
                         .on_hover_text("Applies to the viewport and video export");
                         let (update_label, update_tone) = if self.updater.available() {
@@ -1117,35 +1280,191 @@ impl eframe::App for StageApp {
                         {
                             self.open_project_dialog();
                         }
-                        ui.menu_button("WORLD", |ui| {
-                            if ui.button("Open world as new project…").clicked() {
-                                ui.close_menu();
-                                self.browse_world_folder(false);
-                            }
-                            let can_attach = !self.project.is_demo_project();
-                            if ui
-                                .add_enabled(can_attach, egui::Button::new("Attach saved terrain…"))
-                                .clicked()
-                            {
-                                ui.close_menu();
-                                self.browse_world_folder(true);
-                            }
-                            if let Some(path) = self.project.saved_world.as_ref() {
-                                ui.label(
-                                    path.file_name()
-                                        .unwrap_or(path.as_os_str())
-                                        .to_string_lossy(),
-                                )
-                                .on_hover_text(path.display().to_string());
-                                if ui.button("Remove saved terrain").clicked() {
+                        theme::term_menu_button(
+                            ui,
+                            &palette,
+                            "WORLD",
+                            ButtonTone::Secondary,
+                            |ui| {
+                                if ui.button("Open world as new project…").clicked() {
                                     ui.close_menu();
-                                    let mut project = self.project.clone();
-                                    project.saved_world = None;
-                                    self.switch_project(
-                                        project,
-                                        self.project_file_path.clone(),
-                                        false,
+                                    self.browse_world_folder(false);
+                                }
+                                let can_attach = !self.project.is_demo_project();
+                                if ui
+                                    .add_enabled(
+                                        can_attach,
+                                        egui::Button::new("Attach saved terrain…"),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.close_menu();
+                                    self.browse_world_folder(true);
+                                }
+                                if let Some(path) = self.project.saved_world.as_ref() {
+                                    ui.label(
+                                        path.file_name()
+                                            .unwrap_or(path.as_os_str())
+                                            .to_string_lossy(),
+                                    )
+                                    .on_hover_text(path.display().to_string());
+                                    if ui.button("Remove saved terrain").clicked() {
+                                        ui.close_menu();
+                                        let mut project = self.project.clone();
+                                        project.saved_world = None;
+                                        self.switch_project(
+                                            project,
+                                            self.project_file_path.clone(),
+                                            false,
+                                        );
+                                    }
+                                }
+                            },
+                        );
+
+                        // Remaining left-to-right space: logo, version, truncated project name, status badges
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            theme::paint_stage_emblem(ui, &palette, 24.0);
+                            ui.label(
+                                RichText::new("STAGE")
+                                    .monospace()
+                                    .size(15.0)
+                                    .strong()
+                                    .color(palette.ink),
+                            );
+                            theme::term_badge_bordered(
+                                ui,
+                                concat!("v", env!("CARGO_PKG_VERSION")),
+                                palette.ink_muted,
+                                palette.bg,
+                                palette.border,
+                            );
+                            ui.label(
+                                RichText::new("/")
+                                    .monospace()
+                                    .size(13.0)
+                                    .color(palette.border_hi),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.project.name)
+                                        .monospace()
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette.ink_dim),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&self.project.name);
+                            theme::term_badge(
+                                ui,
+                                &format!("MC {}", self.project.mc_version),
+                                palette.mr,
+                                palette.mr_bg,
+                            );
+
+                            if let Some(eng) = &self.session {
+                                let (loaded, target) = eng.world_loading_progress();
+                                let streaming = eng.is_streaming();
+                                if streaming && target > 0 {
+                                    let frac = (loaded as f32 / target.max(1) as f32).clamp(0.0, 1.0);
+                                    theme::progress_bar(
+                                        ui,
+                                        &palette,
+                                        Some(frac),
+                                        &format!("CH {loaded}/{target}"),
+                                        palette.player,
+                                        112.0,
+                                        18.0,
                                     );
+                                    ctx.request_repaint();
+                                } else if streaming {
+                                    theme::progress_bar(
+                                        ui,
+                                        &palette,
+                                        None,
+                                        "STREAMING",
+                                        palette.player,
+                                        96.0,
+                                        18.0,
+                                    );
+                                    ctx.request_repaint();
+                                }
+
+                                // Background tasks (pack reload / MUB scan / encoder probe)
+                                let bg_label = if self.pack_reload_rx.is_some() {
+                                    Some("PACKS")
+                                } else if self.mub_scan_rx.is_some() {
+                                    Some("SCANNING")
+                                } else if eng.is_probing_encoders() {
+                                    Some("FFMPEG")
+                                } else {
+                                    None
+                                };
+                                if let Some(lbl) = bg_label {
+                                    theme::progress_bar(
+                                        ui,
+                                        &palette,
+                                        None,
+                                        lbl,
+                                        palette.meta,
+                                        84.0,
+                                        18.0,
+                                    );
+                                    ctx.request_repaint();
+                                }
+
+                                // Active video export progress
+                                if let Some(job) = &eng.active_export
+                                    && matches!(
+                                        job.last_progress.status,
+                                        ExportStatus::Preparing
+                                            | ExportStatus::Encoding
+                                            | ExportStatus::Finalizing
+                                    )
+                                {
+                                    let total = job.last_progress.total_frames.max(1);
+                                    let cur = job.last_progress.frame.min(total);
+                                    let frac = (cur as f32 / total as f32).clamp(0.0, 1.0);
+                                    theme::progress_bar(
+                                        ui,
+                                        &palette,
+                                        Some(frac),
+                                        &format!("EXP {:.0}%", frac * 100.0),
+                                        palette.warn,
+                                        88.0,
+                                        18.0,
+                                    );
+                                }
+                            }
+                            if self.project.look.renderer == stage_types::RenderMode::PathTracing
+                                && let Some((cur, total)) = self
+                                    .session
+                                    .as_ref()
+                                    .and_then(|s| s.renderer.lock().pt_progress())
+                            {
+                                let pct = (cur as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                                let label = if cur >= total {
+                                    format!("PT {cur}/{total} · Done")
+                                } else {
+                                    format!("PT {cur}/{total} · {:.0}%", pct * 100.0)
+                                };
+                                theme::progress_bar(
+                                    ui,
+                                    &palette,
+                                    Some(pct),
+                                    &label,
+                                    if cur >= total {
+                                        palette.mr
+                                    } else {
+                                        palette.focus
+                                    },
+                                    122.0,
+                                    18.0,
+                                );
+                                if cur < total {
+                                    ctx.request_repaint();
                                 }
                             }
                         });
@@ -1153,11 +1472,51 @@ impl eframe::App for StageApp {
                 });
             });
 
+        if let Some(msg) = self.status_notice.clone() {
+            let mut dismiss = false;
+            egui::TopBottomPanel::top("stage_status_bar")
+                .exact_height(26.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(palette.focus_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, palette.focus))
+                        .inner_margin(egui::Margin::symmetric(10, 3)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::term_button_compact(ui, &palette, "×", ButtonTone::Subtle)
+                                .on_hover_text("Dismiss message")
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&msg)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(palette.focus),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&msg);
+                            });
+                        });
+                    });
+                });
+            if dismiss {
+                self.status_notice = None;
+            }
+        }
+
         // 2. Bottom NLE Timeline Dock
+        let dock_max_h = (ctx.screen_rect().height() - 260.0).max(300.0);
         egui::TopBottomPanel::bottom("stage_timeline_dock")
             .resizable(true)
-            .default_height(344.0)
-            .height_range(300.0..=540.0)
+            .default_height(344.0_f32.min(dock_max_h))
+            .height_range(300.0..=dock_max_h)
             .frame(
                 egui::Frame::new()
                     .fill(palette.panel)
@@ -1301,14 +1660,26 @@ impl eframe::App for StageApp {
                         &mut self.inspector_tab,
                         self.selected_camera_idx,
                         &mut self.selected_keyframe_idx,
-                        self.session
-                            .as_ref()
-                            .is_some_and(|session| session.renderer.lock().supports_ray_tracing()),
+                        self.session.as_ref().is_some_and(|session| {
+                            let r = session.renderer.lock();
+                            r.supports_ray_tracing() || r.supports_path_tracing()
+                        }),
                     );
                     for act in insp_acts {
                         match act {
                             InspectorAction::JumpToPlayer => self.jump_to_next_player(),
                             InspectorAction::FrameWorld => self.frame_loaded_world(),
+                            InspectorAction::OpenWorld => self.browse_world_folder(false),
+                            InspectorAction::AttachWorld => self.browse_world_folder(true),
+                            InspectorAction::RemoveWorld => {
+                                let mut project = self.project.clone();
+                                project.saved_world = None;
+                                self.switch_project(
+                                    project,
+                                    self.project_file_path.clone(),
+                                    false,
+                                );
+                            }
                         }
                     }
                 });
@@ -1378,12 +1749,7 @@ impl eframe::App for StageApp {
                     }
                 }
                 ExportModalAction::ReprobeEncoders(custom_path) => {
-                    if let Some(eng) = &mut self.session {
-                        eng.reprobe_encoders(custom_path.as_deref());
-                        self.export_state.invalidate_cache();
-                        self.status_notice =
-                            Some(format!("Probed FFmpeg: {}", eng.capabilities.ffmpeg_path));
-                    }
+                    self.reprobe_encoders_async(custom_path);
                 }
             }
         }
@@ -1421,17 +1787,36 @@ impl eframe::App for StageApp {
                         self.open_session_dir(&dir);
                     }
                 }
+                MubImportAction::BrowseWorldDir => {
+                    self.show_mub_modal = false;
+                    self.browse_world_folder(false);
+                }
             }
         }
 
-        if !exporting
+        let bg_active = self.mub_scan_rx.is_some()
+            || self.pack_reload_rx.is_some()
+            || self
+                .session
+                .as_ref()
+                .is_some_and(SessionEngine::is_probing_encoders);
+        let pt_converging = !exporting
+            && self.project.look.renderer == stage_types::RenderMode::PathTracing
+            && self.session.as_ref().is_some_and(|session| {
+                session
+                    .renderer
+                    .lock()
+                    .pt_progress()
+                    .is_some_and(|(cur, total)| cur < total)
+            });
+        let streaming_or_rt_pending = !exporting
             && self.session.as_ref().is_some_and(|session| {
                 session.is_streaming()
                     || self.project.look.renderer == stage_types::RenderMode::RayTracing
                         && session.renderer.lock().ray_build_pending()
-            })
-        {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            });
+        if bg_active || pt_converging || streaming_or_rt_pending {
+            ctx.request_repaint();
         }
 
         if self
@@ -1443,7 +1828,94 @@ impl eframe::App for StageApp {
         }
         self.updater.show(ctx);
 
-        // 8. Automated Screenshot Capture Lifecycle
+        // 8. Interactive World Minimap (click-to-teleport)
+        if self.show_minimap {
+            if let Some(eng) = &self.session
+                && self.minimap_last_refresh.elapsed().as_millis() >= 250
+            {
+                self.minimap_regions_cache = eng.world_saved_region_coords();
+                self.minimap_chunks_cache = eng.world_loaded_chunk_summary();
+                self.minimap_last_refresh = Instant::now();
+            }
+            let cam = self.viewport.current_camera_pose(&self.project);
+            let (spawn, loaded_total) = if let Some(eng) = &self.session {
+                (eng.world_spawn_or_center(), eng.world_loading_progress())
+            } else {
+                (glam::Vec3::new(0.0, 64.0, 0.0), (0, 0))
+            };
+            let snap = MinimapSnapshot {
+                saved_regions: &self.minimap_regions_cache,
+                loaded_chunks: &self.minimap_chunks_cache,
+                spawn_xz: (spawn.x, spawn.z),
+                default_y: spawn.y,
+                cam_pos: [cam.position.x, cam.position.y, cam.position.z],
+                cam_yaw_deg: cam.yaw_deg,
+                loaded_total,
+            };
+            if let Some(MinimapAction::Teleport { x, y, z }) = show_minimap_window(
+                ctx,
+                &palette,
+                &mut self.show_minimap,
+                &mut self.minimap_state,
+                &snap,
+            ) {
+                let target = glam::Vec3::new(x, y, z);
+                let forward = cam.forward();
+                self.viewport.jump_to_target(target, target + forward * 32.0);
+                self.status_notice = Some(format!("Teleported to ({x:.0}, {y:.0}, {z:.0})"));
+                ctx.request_repaint();
+            }
+        }
+
+        // 9. Live Performance Monitor overlay
+        if self.show_perf_monitor {
+            let (render_ms, upload_ms, pending_mesh, pending_upload, pt_progress, pt_ias_ms, pt_trace_ms, pt_denoise_ms) =
+                if let Some(eng) = &self.session {
+                    let r = eng.renderer.lock();
+                    let pt_s = r.pt_stats().unwrap_or_default();
+                    (
+                        r.last_render_ms(),
+                        eng.last_upload_ms(),
+                        eng.world_pending_mesh_jobs(),
+                        eng.pending_upload_count(),
+                        r.pt_progress(),
+                        pt_s.ias_ms,
+                        pt_s.trace_ms,
+                        pt_s.denoise_ms,
+                    )
+                } else {
+                    (0.0, 0.0, 0, 0, None, 0.0, 0.0, 0.0)
+                };
+            let tel = &self.project.telemetry;
+            let snap = PerfSnapshot {
+                fps: tel.fps,
+                frame_ms,
+                render_ms,
+                upload_ms,
+                chunks_full: tel.chunks_full as usize,
+                chunks_lod: tel.chunks_lod as usize,
+                pending_mesh,
+                pending_upload,
+                vram_used_mb: tel.vram_used_mb,
+                vram_budget_mb: tel.vram_budget_mb,
+                ram_used_mb: tel.ram_used_mb,
+                ram_budget_mb: tel.ram_budget_mb,
+                is_path_tracing: self.project.look.renderer == stage_types::RenderMode::PathTracing,
+                pt_progress,
+                pt_ias_ms,
+                pt_trace_ms,
+                pt_denoise_ms,
+            };
+            show_perf_monitor(
+                ctx,
+                &palette,
+                &mut self.show_perf_monitor,
+                &self.perf_state,
+                &snap,
+            );
+        }
+
+        // 10. Automated Screenshot Capture Lifecycle
         self.process_screenshot_lifecycle(ctx);
     }
 }
@@ -1538,4 +2010,66 @@ fn main() -> eframe::Result<()> {
         tracing::error!(%error, "Stage could not open the studio");
     }
     result
+}
+
+fn dir_has_mca(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.file_name().to_str().is_some_and(|n| {
+                n.starts_with("r.") && n.ends_with(".mca")
+            })
+        })
+}
+
+fn looks_like_world_dir_direct(dir: &Path) -> bool {
+    dir.join("level.dat").is_file()
+        || dir.join("region").is_dir()
+        || dir
+            .join("dimensions")
+            .join("minecraft")
+            .join("overworld")
+            .join("region")
+            .is_dir()
+        || dir.join("DIM-1").join("region").is_dir()
+        || dir.join("DIM1").join("region").is_dir()
+        || dir_has_mca(dir)
+}
+
+fn looks_like_world_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if looks_like_world_dir_direct(dir) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let children: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+        })
+        .collect();
+    if children.iter().any(|c| looks_like_world_dir_direct(c)) {
+        return true;
+    }
+    children.iter().any(|c| {
+        std::fs::read_dir(c)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .any(|sub| sub.is_dir() && looks_like_world_dir_direct(&sub))
+    })
 }

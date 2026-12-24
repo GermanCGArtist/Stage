@@ -69,7 +69,7 @@ impl WorldStats {
             vram_budget_mb: settings.vram_budget_mb,
             ram_used_mb: self.ram_used_mb(),
             ram_budget_mb: settings.ram_budget_mb,
-            active_workers: rayon::current_num_threads() as u32,
+            active_workers: recommended_worker_threads() as u32,
         }
     }
 }
@@ -98,6 +98,30 @@ struct ScheduledJob {
     hood: ChunkNeighborhood,
 }
 
+/// Scales world meshing and Anvil decode workers to all but one logical CPU core (min 2).
+pub fn recommended_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .saturating_sub(1)
+        .max(2)
+}
+
+fn build_mesh_pool() -> Arc<rayon::ThreadPool> {
+    let threads = recommended_worker_threads();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("stage-world-worker-{i}"))
+        .build()
+        .unwrap_or_else(|_| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("fallback rayon worker pool")
+        });
+    Arc::new(pool)
+}
+
 /// Manages chunk storage, camera-prioritized Rayon background meshing, automatic far LODs,
 /// RAM LRU eviction, and GPU upload batch generation.
 pub struct WorldMeshManager {
@@ -105,6 +129,7 @@ pub struct WorldMeshManager {
     saved_terrain: Option<SavedTerrain>,
     registry: Arc<BlockRegistryVisuals>,
     settings: WorldRenderSettings,
+    mesh_pool: Arc<rayon::ThreadPool>,
     uploaded: HashMap<(i32, i32), UploadedMeshRecord>,
     in_flight: Arc<Mutex<HashSet<(i32, i32)>>>,
     completed: Arc<Mutex<Vec<CompletedMeshJob>>>,
@@ -127,6 +152,7 @@ impl WorldMeshManager {
             saved_terrain: None,
             registry,
             settings,
+            mesh_pool: build_mesh_pool(),
             uploaded: HashMap::new(),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             completed: Arc::new(Mutex::new(Vec::new())),
@@ -252,11 +278,65 @@ impl WorldMeshManager {
     }
 
     pub fn attach_saved_world(&mut self, world: SavedWorld, version: &str) {
-        self.saved_terrain = Some(SavedTerrain::new(world, version));
+        self.saved_terrain = Some(SavedTerrain::new(
+            world,
+            version,
+            Arc::clone(&self.mesh_pool),
+        ));
+    }
+
+    /// Returns `(loaded_chunks, target_chunks)` for loading progress UI.
+    pub fn loading_progress(&self) -> (usize, usize) {
+        let loaded = self.store.chunk_count();
+        let target = self
+            .saved_terrain
+            .as_ref()
+            .map_or(loaded, SavedTerrain::target_chunks)
+            .max(loaded);
+        (loaded, target)
+    }
+
+    /// Returns total queued + in-flight background meshing jobs.
+    pub fn pending_mesh_jobs(&self) -> usize {
+        self.last_pending_count + self.in_flight.lock().len()
+    }
+
+    /// Returns all `.mca` region coordinates in the currently open `SavedWorld`.
+    pub fn saved_region_coords(&self) -> Vec<(i32, i32)> {
+        self.saved_terrain
+            .as_ref()
+            .map_or_else(Vec::new, SavedTerrain::region_coords)
+    }
+
+    /// Returns `(cx, cz, approx_surface_y)` for every currently loaded chunk for minimap rendering.
+    pub fn loaded_chunk_summary(&self) -> Vec<(i32, i32, i16)> {
+        let coords = self.store.chunk_coords();
+        let mut out = Vec::with_capacity(coords.len());
+        for (cx, cz) in coords {
+            if let Some(col) = self.store.get_chunk(cx, cz) {
+                let y = if col.min_non_air_y < col.max_non_air_y {
+                    col.max_non_air_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                } else {
+                    0
+                };
+                out.push((cx, cz, y));
+            }
+        }
+        out
     }
 
     pub fn saved_spawn(&self) -> Option<Vec3> {
         self.saved_terrain.as_ref().map(SavedTerrain::spawn)
+    }
+
+    pub fn saved_last_error(&self) -> Option<&str> {
+        self.saved_terrain.as_ref().and_then(SavedTerrain::last_error)
+    }
+
+    pub fn saved_failed_chunks(&self) -> usize {
+        self.saved_terrain
+            .as_ref()
+            .map_or(0, SavedTerrain::failed_chunks)
     }
 
     pub fn load_saved_world_sync(
@@ -310,41 +390,34 @@ impl WorldMeshManager {
         // 3. Plan jobs sorted nearest camera first
         let jobs = self.plan_jobs(camera_pos, max_dispatch, &mut updates);
 
-        // 4. Spawn Rayon background batch if any jobs were scheduled
+        // 4. Spawn per-chunk tasks on the dedicated worker pool so finished meshes trickle
+        //    back immediately without stalling behind a batch barrier.
         if !jobs.is_empty() {
-            let registry = Arc::clone(&self.registry);
-            let completed = Arc::clone(&self.completed);
-            let in_flight = Arc::clone(&self.in_flight);
-
             {
-                let mut guard = in_flight.lock();
+                let mut guard = self.in_flight.lock();
                 for j in &jobs {
                     guard.insert((j.cx, j.cz));
                 }
             }
 
-            rayon::spawn(move || {
-                let results: Vec<CompletedMeshJob> = jobs
-                    .into_par_iter()
-                    .map(|job| {
-                        let upload = execute_mesh_job(&job.hood, &registry, job.kind);
-                        CompletedMeshJob {
-                            cx: job.cx,
-                            cz: job.cz,
-                            revision: job.revision,
-                            upload,
-                        }
-                    })
-                    .collect();
-
-                let mut fl = in_flight.lock();
-                for r in &results {
-                    fl.remove(&(r.cx, r.cz));
-                }
-                drop(fl);
-
-                completed.lock().extend(results);
-            });
+            for job in jobs {
+                let registry = Arc::clone(&self.registry);
+                let completed = Arc::clone(&self.completed);
+                let in_flight = Arc::clone(&self.in_flight);
+                self.mesh_pool.spawn(move || {
+                    let upload = execute_mesh_job(&job.hood, &registry, job.kind);
+                    let done = CompletedMeshJob {
+                        cx: job.cx,
+                        cz: job.cz,
+                        revision: job.revision,
+                        upload,
+                    };
+                    // Push completed result BEFORE clearing in_flight so has_pending_work()
+                    // never observes an empty gap.
+                    completed.lock().push(done);
+                    in_flight.lock().remove(&(job.cx, job.cz));
+                });
+            }
         }
 
         updates
@@ -367,18 +440,19 @@ impl WorldMeshManager {
         let jobs = self.plan_jobs(camera_pos, usize::MAX, &mut updates);
         if !jobs.is_empty() {
             let registry = Arc::clone(&self.registry);
-            let results: Vec<CompletedMeshJob> = jobs
-                .into_par_iter()
-                .map(|job| {
-                    let upload = execute_mesh_job(&job.hood, &registry, job.kind);
-                    CompletedMeshJob {
-                        cx: job.cx,
-                        cz: job.cz,
-                        revision: job.revision,
-                        upload,
-                    }
-                })
-                .collect();
+            let results: Vec<CompletedMeshJob> = self.mesh_pool.install(|| {
+                jobs.into_par_iter()
+                    .map(|job| {
+                        let upload = execute_mesh_job(&job.hood, &registry, job.kind);
+                        CompletedMeshJob {
+                            cx: job.cx,
+                            cz: job.cz,
+                            revision: job.revision,
+                            upload,
+                        }
+                    })
+                    .collect()
+            });
 
             for job in results {
                 self.integrate_completed(job, &mut updates);

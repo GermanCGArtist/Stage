@@ -16,6 +16,7 @@ members = [
     "crates/stage-ui-modals",
     "crates/stage-gui",
     "crates/stage-resolve-worker",
+    "crates/stage-nvidia",
 ]
 
 [workspace.package]

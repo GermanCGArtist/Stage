@@ -6,12 +6,12 @@ pub mod readback;
 
 pub use ffmpeg::{
     ExportJobConfig, ExportProgress, ExportStatus, FfmpegCommandSpec, FfmpegSession, VideoExporter,
-    align_dimensions, build_ffmpeg_command, normalize_output_path,
+    align_dimensions, build_ffmpeg_command, normalize_output_path, select_input_pixel_format,
 };
 pub use probe::{
     CodecCapability, EncoderCapabilityReport, ResolvedBackend, SelectedEncoder,
     discover_ffmpeg_candidates, nvidia_gpu_supports_av1_nvenc, parse_ffmpeg_version,
-    parse_ffmpeg_video_encoders, probe_capabilities, select_encoder,
+    parse_ffmpeg_video_encoders, probe_capabilities, probe_capabilities_with_cache, select_encoder,
 };
 pub use readback::{
     ConversionParams, GpuReadbackRing, PixelOutputFormat, hlg_oetf, pq_eotf, pq_oetf,
@@ -163,7 +163,7 @@ Encoders:
 
         let spec = build_ffmpeg_command(&job, &report).expect("build cmd");
         assert_eq!(spec.selected_encoder.ffmpeg_encoder, "hevc_nvenc");
-        assert_eq!(spec.input_pixel_format, PixelOutputFormat::Yuv420P10Le);
+        assert_eq!(spec.input_pixel_format, PixelOutputFormat::P010Le);
         assert!(spec.args.contains(&"smpte2084".to_string()));
         assert!(spec.args.contains(&"bt2020".to_string()));
         assert!(spec.args.contains(&"main10".to_string()));
@@ -181,8 +181,8 @@ Encoders:
         let mut sdr_job = job.clone();
         sdr_job.settings.hdr_mode = HdrMode::SdrRec709;
         let sdr_spec = build_ffmpeg_command(&sdr_job, &report).expect("build SDR");
-        assert_eq!(sdr_spec.input_pixel_format, PixelOutputFormat::Rgba8Sdr);
-        assert!(converts(&sdr_spec, "bt709"));
+        assert_eq!(sdr_spec.input_pixel_format, PixelOutputFormat::Nv12);
+        assert!(!sdr_spec.args.contains(&"-vf".to_string()));
 
         // ProRes 422 HQ enforces -f mov, .mov extension, and omits -movflags +faststart
         let mut prores_job = job;
@@ -194,6 +194,72 @@ Encoders:
         assert!(prores_spec.resolved_output_path.ends_with(".mov"));
         assert!(prores_spec.args.windows(2).any(|w| w == ["-f", "mov"]));
         assert!(!prores_spec.args.contains(&"+faststart".to_string()));
+    }
+
+    #[test]
+    fn p010le_pixel_format_selection_for_hw_hdr() {
+        assert_eq!(
+            select_input_pixel_format(VideoCodec::Hevc, HdrMode::Hdr10Pq, ResolvedBackend::Nvenc),
+            PixelOutputFormat::P010Le
+        );
+        assert_eq!(
+            select_input_pixel_format(
+                VideoCodec::Hevc,
+                HdrMode::Hlg,
+                ResolvedBackend::VideoToolbox
+            ),
+            PixelOutputFormat::P010Le
+        );
+        assert_eq!(
+            select_input_pixel_format(VideoCodec::Av1, HdrMode::Hdr10Pq, ResolvedBackend::Nvenc),
+            PixelOutputFormat::P010Le
+        );
+        assert_eq!(
+            select_input_pixel_format(
+                VideoCodec::Hevc,
+                HdrMode::Hdr10Pq,
+                ResolvedBackend::Software
+            ),
+            PixelOutputFormat::Yuv420P10Le
+        );
+        assert_eq!(
+            select_input_pixel_format(VideoCodec::H264, HdrMode::SdrRec709, ResolvedBackend::Nvenc),
+            PixelOutputFormat::Nv12
+        );
+        assert_eq!(
+            select_input_pixel_format(
+                VideoCodec::ProRes422,
+                HdrMode::Hdr10Pq,
+                ResolvedBackend::VideoToolbox
+            ),
+            PixelOutputFormat::Rgba64Le
+        );
+    }
+
+    #[test]
+    fn ffmpeg_probe_disk_cache_persists_and_reuses_entry() {
+        let cache_file = std::env::temp_dir().join(format!(
+            "stage_probe_cache_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cache_file);
+
+        let first = probe_capabilities_with_cache(None, Some(&cache_file));
+        if first.ffmpeg_found {
+            // Second call with the same cache path must succeed and match the first probe.
+            let second = probe_capabilities_with_cache(None, Some(&cache_file));
+            assert_eq!(second.ffmpeg_path, first.ffmpeg_path);
+            assert_eq!(second.ffmpeg_version, first.ffmpeg_version);
+            assert_eq!(second.available_encoders, first.available_encoders);
+            if std::path::Path::new(&first.ffmpeg_path).is_file() {
+                assert!(
+                    cache_file.is_file(),
+                    "expected probe cache file to be written for {}",
+                    first.ffmpeg_path
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&cache_file);
     }
 
     #[test]

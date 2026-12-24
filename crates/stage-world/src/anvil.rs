@@ -140,6 +140,294 @@ mod tests {
         insert_saved(&mut store, locations[0]);
         assert_eq!(store.get_block(-15, -16, 0), stone);
     }
+
+    fn raw_nbt(cx: i32, cz: i32) -> Vec<u8> {
+        let mut nbt = Vec::new();
+        tag(&mut nbt, 10, "");
+        tag(&mut nbt, 3, "xPos");
+        nbt.extend(cx.to_be_bytes());
+        tag(&mut nbt, 3, "zPos");
+        nbt.extend(cz.to_be_bytes());
+        tag(&mut nbt, 9, "sections");
+        nbt.push(10);
+        nbt.extend(1_i32.to_be_bytes());
+        tag(&mut nbt, 1, "Y");
+        nbt.push((-1_i8) as u8);
+        tag(&mut nbt, 10, "block_states");
+        tag(&mut nbt, 9, "palette");
+        nbt.push(10);
+        nbt.extend(2_i32.to_be_bytes());
+        for block in ["minecraft:air", "minecraft:stone"] {
+            tag(&mut nbt, 8, "Name");
+            string(&mut nbt, block);
+            nbt.push(0);
+        }
+        tag(&mut nbt, 12, "data");
+        nbt.extend(256_i32.to_be_bytes());
+        nbt.extend(16_u64.to_be_bytes());
+        nbt.extend([0; 255 * 8]);
+        nbt.push(0);
+        nbt.extend([0, 0]);
+        nbt
+    }
+
+    fn encode_mc_lz4_block(raw: &[u8]) -> Vec<u8> {
+        let compressed = lz4_flex::block::compress(raw);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"LZ4Block");
+        out.push(0x20); // LZ4 method
+        out.extend((compressed.len() as u32).to_le_bytes());
+        out.extend((raw.len() as u32).to_le_bytes());
+        out.extend(0_u32.to_le_bytes()); // checksum
+        out.extend_from_slice(&compressed);
+        out
+    }
+
+    fn write_level_dat(root: &Path, version: &str, spawn: (i32, i32, i32)) {
+        use flate2::write::GzEncoder;
+        fs::create_dir_all(root).unwrap();
+        let mut nbt = Vec::new();
+        tag(&mut nbt, 10, "");
+        tag(&mut nbt, 10, "Data");
+        tag(&mut nbt, 10, "Version");
+        tag(&mut nbt, 8, "Name");
+        string(&mut nbt, version);
+        nbt.push(0);
+        tag(&mut nbt, 3, "SpawnX");
+        nbt.extend(spawn.0.to_be_bytes());
+        tag(&mut nbt, 3, "SpawnY");
+        nbt.extend(spawn.1.to_be_bytes());
+        tag(&mut nbt, 3, "SpawnZ");
+        nbt.extend(spawn.2.to_be_bytes());
+        nbt.extend([0, 0]);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&nbt).unwrap();
+        fs::write(root.join("level.dat"), enc.finish().unwrap()).unwrap();
+    }
+
+    fn write_single_chunk_region(region_dir: &Path, cx: i32, cz: i32, compression: u8, body: &[u8]) {
+        fs::create_dir_all(region_dir).unwrap();
+        let rx = cx.div_euclid(32);
+        let rz = cz.div_euclid(32);
+        let slot = (cz.rem_euclid(32) as usize) * 32 + (cx.rem_euclid(32) as usize);
+        let sector_bytes = SECTOR as usize;
+        let sectors = (body.len() + 5).div_ceil(sector_bytes).max(1);
+        let mut region = vec![0_u8; (2 + sectors) * sector_bytes];
+        let header = slot * 4;
+        region[header..header + 4].copy_from_slice(&[0, 0, 2, sectors as u8]);
+        let offset = 2 * sector_bytes;
+        region[offset..offset + 4].copy_from_slice(&((body.len() + 1) as u32).to_be_bytes());
+        region[offset + 4] = compression;
+        region[offset + 5..offset + 5 + body.len()].copy_from_slice(body);
+        fs::write(region_dir.join(format!("r.{rx}.{rz}.mca")), region).unwrap();
+    }
+
+    #[test]
+    fn mc_26_1_dimensions_layout_and_nether_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        write_level_dat(dir.path(), "26.1.1", (1000, 64, 1000));
+        let overworld_reg = dir.path().join("dimensions/minecraft/overworld/region");
+        write_single_chunk_region(&overworld_reg, 2, 3, 3, &raw_nbt(2, 3));
+
+        assert!(SavedWorld::looks_like_world(dir.path()));
+        let world = SavedWorld::open(dir.path()).unwrap();
+        assert_eq!(world.version, "26.1.1");
+        assert_eq!(world.default_sky, 15);
+        // Spawn (1000, 64, 1000) is in a missing region, so fallback snaps to populated chunk (2, 3).
+        assert_eq!(world.spawn, Vec3::new(2.0 * 16.0 + 8.0, 72.0, 3.0 * 16.0 + 8.0));
+
+        // Direct open of dimensions/minecraft/the_nether/region finds ancestor level.dat and disables sky.
+        let nether_reg = dir.path().join("dimensions/minecraft/the_nether/region");
+        write_single_chunk_region(&nether_reg, 0, 0, 3, &raw_nbt(0, 0));
+        let nether = SavedWorld::open(&nether_reg).unwrap();
+        assert_eq!(nether.version, "26.1.1");
+        assert_eq!(nether.default_sky, 0);
+    }
+
+    #[test]
+    fn nested_wrapper_folder_discovery() {
+        let outer = tempfile::tempdir().unwrap();
+        let nested = outer.path().join("download_wrapper").join("my_cool_world");
+        write_level_dat(&nested, "26.3", (8, 70, 8));
+        write_single_chunk_region(&nested.join("region"), 0, 0, 3, &raw_nbt(0, 0));
+
+        assert!(SavedWorld::looks_like_world(outer.path()));
+        let world = SavedWorld::open(outer.path()).unwrap();
+        assert_eq!(world.version, "26.3");
+        assert_eq!(world.spawn, Vec3::new(8.0, 70.0, 8.0));
+    }
+
+    #[test]
+    fn lz4_compression_type_4_decodes_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = raw_nbt(1, 0);
+        let lz4_body = encode_mc_lz4_block(&raw);
+        write_single_chunk_region(&dir.path().join("region"), 1, 0, 4, &lz4_body);
+
+        let world = SavedWorld::open(dir.path()).unwrap();
+        let states = StateIds::new(&world.version);
+        let mut files = RegionFiles::default();
+        let locs: Vec<_> = world.nearby((1, 0), 0).collect();
+        assert_eq!(locs.len(), 1);
+        let chunk = world.read(locs[0], &states, &mut files).unwrap();
+        assert_ne!(chunk.get_block(1, -16, 0), 0);
+        assert_eq!(chunk.get_block(0, -16, 0), 0);
+    }
+
+    #[test]
+    fn empty_palette_list_defaults_to_air() {
+        let mut nbt = Vec::new();
+        tag(&mut nbt, 10, "");
+        tag(&mut nbt, 3, "xPos");
+        nbt.extend(0_i32.to_be_bytes());
+        tag(&mut nbt, 3, "zPos");
+        nbt.extend(0_i32.to_be_bytes());
+        tag(&mut nbt, 9, "sections");
+        nbt.push(10);
+        nbt.extend(1_i32.to_be_bytes());
+        tag(&mut nbt, 1, "Y");
+        nbt.push(0);
+        tag(&mut nbt, 10, "block_states");
+        tag(&mut nbt, 9, "palette");
+        nbt.push(10);
+        nbt.extend(0_i32.to_be_bytes()); // empty palette
+        nbt.extend([0, 0, 0]);
+
+        let states = StateIds::new("26.3");
+        let chunk = decode_chunk(&nbt, (0, 0), &states, 15).unwrap();
+        assert_eq!(chunk.get_block(0, 0, 0), 0);
+        assert!(!chunk.section_has_blocks(0));
+    }
+
+    #[test]
+    fn spawn_snaps_to_populated_chunk_when_level_dat_spawn_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        write_level_dat(dir.path(), "26.3", (0, 0, 0));
+        // Only chunk (5, 4) is populated in r.0.0.mca; chunk (0, 0) is empty.
+        write_single_chunk_region(&dir.path().join("region"), 5, 4, 3, &raw_nbt(5, 4));
+
+        let world = SavedWorld::open(dir.path()).unwrap();
+        assert_eq!(world.spawn, Vec3::new(5.0 * 16.0 + 8.0, 72.0, 4.0 * 16.0 + 8.0));
+    }
+
+    #[test]
+    fn mc_26_3_palette_variants_decode_correctly() {
+        let mut nbt = Vec::new();
+        tag(&mut nbt, 10, "");
+        tag(&mut nbt, 3, "xPos");
+        nbt.extend(0_i32.to_be_bytes());
+        tag(&mut nbt, 3, "zPos");
+        nbt.extend(0_i32.to_be_bytes());
+        tag(&mut nbt, 9, "sections");
+        nbt.push(10);
+        nbt.extend(2_i32.to_be_bytes());
+
+        // Section 0: list<8> bare string palette (MC 26.3+)
+        tag(&mut nbt, 1, "Y");
+        nbt.push(0);
+        tag(&mut nbt, 10, "block_states");
+        tag(&mut nbt, 9, "palette");
+        nbt.push(8);
+        nbt.extend(2_i32.to_be_bytes());
+        string(&mut nbt, "minecraft:air");
+        string(&mut nbt, "minecraft:stone");
+        tag(&mut nbt, 12, "data");
+        nbt.extend(256_i32.to_be_bytes());
+        nbt.extend(16_u64.to_be_bytes()); // voxel 1 = palette[1] = stone
+        nbt.extend([0; 255 * 8]);
+        nbt.push(0); // end block_states
+        nbt.push(0); // end section 0
+
+        // Section 1: mixed list<10> with "" wrapper + lowercase id/properties (MC 26.3+)
+        tag(&mut nbt, 1, "Y");
+        nbt.push(1);
+        tag(&mut nbt, 10, "block_states");
+        tag(&mut nbt, 9, "palette");
+        nbt.push(10);
+        nbt.extend(3_i32.to_be_bytes());
+        // palette[0]: { "": "minecraft:air" }
+        tag(&mut nbt, 8, "");
+        string(&mut nbt, "minecraft:air");
+        nbt.push(0);
+        // palette[1]: { "": "minecraft:deepslate" }
+        tag(&mut nbt, 8, "");
+        string(&mut nbt, "minecraft:deepslate");
+        nbt.push(0);
+        // palette[2]: { "id": "minecraft:deepslate", "properties": { "axis": "z" } }
+        tag(&mut nbt, 8, "id");
+        string(&mut nbt, "minecraft:deepslate");
+        tag(&mut nbt, 10, "properties");
+        tag(&mut nbt, 8, "axis");
+        string(&mut nbt, "z");
+        nbt.push(0); // end properties
+        nbt.push(0); // end palette[2]
+        tag(&mut nbt, 12, "data");
+        nbt.extend(256_i32.to_be_bytes());
+        // 4 bits per entry: voxel 0 = 0 (air), voxel 1 = 1 (deepslate), voxel 2 = 2 (deepslate axis=x)
+        let first_word: u64 = (1 << 4) | (2 << 8);
+        nbt.extend(first_word.to_be_bytes());
+        nbt.extend([0; 255 * 8]);
+        nbt.push(0); // end block_states
+        nbt.push(0); // end section 1
+
+        nbt.push(0); // end root
+
+        let states = StateIds::new("26.3");
+        let chunk = decode_chunk(&nbt, (0, 0), &states, 15).unwrap();
+        assert_eq!(chunk.get_block(0, 0, 0), 0);
+        assert_ne!(chunk.get_block(1, 0, 0), 0); // stone from list<8>
+        assert_eq!(chunk.get_block(0, 16, 0), 0); // air from { "": ... }
+        let ds_default = chunk.get_block(1, 16, 0);
+        let ds_axis_x = chunk.get_block(2, 16, 0);
+        assert_ne!(ds_default, 0);
+        assert_ne!(ds_axis_x, 0);
+        assert_ne!(ds_default, ds_axis_x);
+    }
+
+    #[test]
+    fn mc_26_3_bare_grass_block_resolves_to_non_snowy_default_state() {
+        let mut nbt = Vec::new();
+        tag(&mut nbt, 10, "");
+        tag(&mut nbt, 3, "xPos");
+        nbt.extend(0_i32.to_be_bytes());
+        tag(&mut nbt, 3, "zPos");
+        nbt.extend(0_i32.to_be_bytes());
+        tag(&mut nbt, 9, "sections");
+        nbt.push(10);
+        nbt.extend(1_i32.to_be_bytes());
+        tag(&mut nbt, 1, "Y");
+        nbt.push(0);
+        tag(&mut nbt, 10, "block_states");
+        tag(&mut nbt, 9, "palette");
+        nbt.push(8); // list<8> bare strings (MC 26.3+)
+        nbt.extend(3_i32.to_be_bytes());
+        string(&mut nbt, "minecraft:air");
+        string(&mut nbt, "minecraft:grass_block");
+        string(&mut nbt, "minecraft:podzol");
+        tag(&mut nbt, 12, "data");
+        nbt.extend(256_i32.to_be_bytes());
+        let first_word: u64 = (1 << 4) | (2 << 8);
+        nbt.extend(first_word.to_be_bytes());
+        nbt.extend([0; 255 * 8]);
+        nbt.push(0); // end block_states
+        nbt.push(0); // end section
+        nbt.push(0); // end root
+
+        let states = StateIds::new("26.3");
+        let chunk = decode_chunk(&nbt, (0, 0), &states, 15).unwrap();
+        // In mc_26_3_blockstates.tsv: grass_block[snowy=true]=8, grass_block[snowy=false]=9.
+        // Podzol[snowy=true]=12, podzol[snowy=false]=13.
+        assert_eq!(
+            chunk.get_block(1, 0, 0),
+            9,
+            "bare minecraft:grass_block must resolve to snowy=false (state_id=9), not snowy=true (8)"
+        );
+        assert_eq!(
+            chunk.get_block(2, 0, 0),
+            13,
+            "bare minecraft:podzol must resolve to snowy=false (state_id=13), not snowy=true (12)"
+        );
+    }
 }
 
 pub struct SavedWorld {
@@ -150,63 +438,59 @@ pub struct SavedWorld {
 }
 
 impl SavedWorld {
-    /// Accept the save root, its region directory, or a vanilla dimension folder.
+    /// Accept the save root, MC 26.1+ `dimensions/<ns>/<dim>/region`, a vanilla
+    /// dimension folder, a direct region directory, or a 1-2 level nested wrapper folder.
     pub fn open(path: &Path) -> Result<Self> {
-        let region_dir = if path.join("region").is_dir() {
-            path.join("region")
-        } else {
-            path.to_owned()
-        };
-        let mut regions = HashMap::new();
-        for entry in fs::read_dir(&region_dir)
-            .with_context(|| format!("Cannot read {}", region_dir.display()))?
-        {
-            let entry = entry?;
-            let filename = entry.file_name();
-            let Some(name) = filename
-                .to_str()
-                .and_then(|s| s.strip_prefix("r."))
-                .and_then(|s| s.strip_suffix(".mca"))
-            else {
-                continue;
-            };
-            let Some((x, z)) = name.split_once('.') else {
-                continue;
-            };
-            let (Ok(x), Ok(z)) = (x.parse::<i32>(), z.parse::<i32>()) else {
-                continue;
-            };
-            if x.abs_diff(0) <= 62_500 && z.abs_diff(0) <= 62_500 && entry.file_type()?.is_file() {
-                regions.insert((x, z), entry.path());
-            }
-        }
-        ensure!(
-            !regions.is_empty(),
-            "No Java Edition Anvil region files found in {}",
-            region_dir.display()
-        );
+        let (region_dir, regions) = resolve_region_dir(path)?;
+        let metadata_root = find_level_dat_root(&region_dir);
+        let overworld = is_overworld_region(&region_dir, metadata_root.as_deref());
 
-        let parent = region_dir.parent().unwrap_or(path);
-        let overworld = !parent
-            .file_name()
-            .is_some_and(|name| name == "DIM-1" || name == "DIM1");
-        let fallback = regions
-            .keys()
-            .min_by_key(|&&(x, z)| (x.abs_diff(0).max(z.abs_diff(0)), x, z))
-            .map(|&(x, z)| Vec3::new(x as f32 * 512.0 + 256.0, 72.0, z as f32 * 512.0 + 256.0))
-            .unwrap();
-        let metadata_root = if overworld {
-            Some(parent)
-        } else {
-            parent.parent()
-        };
-        let metadata = metadata_root.and_then(|root| read_metadata(&root.join("level.dat")).ok());
-        let (version, spawn) = metadata.unwrap_or_else(|| ("26.3".into(), None));
-        let spawn = spawn
-            .filter(|p| {
-                overworld
-                    && regions
-                        .contains_key(&((p.x / 512.0).floor() as i32, (p.z / 512.0).floor() as i32))
+        let mut region_keys: Vec<_> = regions.keys().copied().collect();
+        region_keys.sort_by_key(|&(x, z)| (x.abs_diff(0).max(z.abs_diff(0)), x, z));
+        let fallback = region_keys
+            .iter()
+            .find_map(|&(rx, rz)| {
+                let path = &regions[&(rx, rz)];
+                let (cx, cz) = find_populated_chunk_in_region(path, (rx, rz), None)?;
+                Some(Vec3::new(cx as f32 * 16.0 + 8.0, 72.0, cz as f32 * 16.0 + 8.0))
+            })
+            .unwrap_or_else(|| {
+                let &(x, z) = &region_keys[0];
+                Vec3::new(x as f32 * 512.0 + 256.0, 72.0, z as f32 * 512.0 + 256.0)
+            });
+
+        let metadata = metadata_root
+            .as_deref()
+            .and_then(|root| read_metadata(&root.join("level.dat")).ok());
+        let (version, raw_spawn) = metadata.unwrap_or_else(|| ("26.3".into(), None));
+        let spawn = raw_spawn
+            .and_then(|p| {
+                if !overworld {
+                    return None;
+                }
+                let spawn_cx = (p.x / 16.0).floor() as i32;
+                let spawn_cz = (p.z / 16.0).floor() as i32;
+                let region_key = (spawn_cx.div_euclid(32), spawn_cz.div_euclid(32));
+                let region_path = regions.get(&region_key)?;
+                let (nearest_cx, nearest_cz) =
+                    find_populated_chunk_in_region(region_path, region_key, Some((spawn_cx, spawn_cz)))?;
+                if (nearest_cx, nearest_cz) == (spawn_cx, spawn_cz) {
+                    let y = if p.y <= -64.0 || p.y >= 320.0 || p.y == 0.0 {
+                        72.0
+                    } else {
+                        p.y
+                    };
+                    Some(Vec3::new(p.x, y, p.z))
+                } else if distance((spawn_cx, spawn_cz), (nearest_cx, nearest_cz)) <= 16 {
+                    let y = if p.y <= -64.0 || p.y >= 320.0 || p.y == 0.0 {
+                        72.0
+                    } else {
+                        p.y
+                    };
+                    Some(Vec3::new(nearest_cx as f32 * 16.0 + 8.0, y, nearest_cz as f32 * 16.0 + 8.0))
+                } else {
+                    None
+                }
             })
             .unwrap_or(fallback);
         Ok(Self {
@@ -215,6 +499,22 @@ impl SavedWorld {
             spawn,
             default_sky: if overworld { 15 } else { 0 },
         })
+    }
+
+    /// Returns true if `path` appears to be a Minecraft Java world folder (or wrapper).
+    pub fn looks_like_world(path: &Path) -> bool {
+        if !path.is_dir() {
+            return false;
+        }
+        if path.join("level.dat").is_file() {
+            return true;
+        }
+        resolve_region_dir(path).is_ok()
+    }
+
+    /// Returns all `.mca` region coordinates present in this saved world.
+    pub fn region_coords(&self) -> Vec<(i32, i32)> {
+        self.regions.keys().copied().collect()
     }
 
     pub(crate) fn nearby(&self, center: ChunkKey, radius: u32) -> Nearby<'_> {
@@ -274,6 +574,7 @@ impl SavedWorld {
             1 => decompress(GzDecoder::new(data.as_slice()))?,
             2 => decompress(ZlibDecoder::new(data.as_slice()))?,
             3 => data,
+            4 => decompress_mc_lz4(&data)?,
             other => bail!("Unsupported Anvil chunk compression {other}"),
         };
         ensure!(nbt.len() <= MAX_NBT, "Saved chunk exceeds maximum NBT size");
@@ -352,7 +653,7 @@ pub(crate) struct RegionFiles(HashMap<ChunkKey, File>);
 impl RegionFiles {
     fn open(&mut self, key: ChunkKey, path: &Path) -> Result<&mut File> {
         if !self.0.contains_key(&key) {
-            if self.0.len() >= 16 {
+            if self.0.len() >= 64 {
                 self.0.clear();
             }
             self.0.insert(key, File::open(path)?);
@@ -363,29 +664,92 @@ impl RegionFiles {
 
 type Properties = Vec<(String, String)>;
 
+#[derive(Hash)]
+struct BorrowedProps<'a>(&'a [(&'a str, &'a str)]);
+
+impl hashbrown::Equivalent<Properties> for BorrowedProps<'_> {
+    fn equivalent(&self, key: &Properties) -> bool {
+        self.0.len() == key.len()
+            && self
+                .0
+                .iter()
+                .zip(key.iter())
+                .all(|((ak, av), (bk, bv))| *ak == bk.as_str() && *av == bv.as_str())
+    }
+}
+
+/// Scores a blockstate variant's properties for Minecraft default-state preference.
+/// Used when a palette entry omits properties (common in MC 26.3 bare-string palettes),
+/// so e.g. `minecraft:grass_block` picks `snowy=false` (green!) instead of `snowy=true` (white!).
+fn default_state_score(block_name: &str, props: &[(String, String)]) -> i32 {
+    let mut score = 0i32;
+    for (k, v) in props {
+        match (k.as_str(), v.as_str()) {
+            ("snowy", "false") => score += 100,
+            ("snowy", "true") => score -= 100,
+            ("waterlogged", "false") => score += 40,
+            ("waterlogged", "true") => score -= 40,
+            ("lit", "false") => {
+                if block_name.ends_with("redstone_torch") {
+                    score -= 10;
+                } else {
+                    score += 10;
+                }
+            }
+            ("open", "false")
+            | ("powered", "false")
+            | ("persistent", "false")
+            | ("attached", "false")
+            | ("in_wall", "false")
+            | ("inverted", "false")
+            | ("locked", "false")
+            | ("triggered", "false")
+            | ("conditional", "false")
+            | ("extended", "false") => score += 5,
+            ("half", "lower") | ("half", "bottom") => score += 5,
+            ("type", "bottom") | ("type", "single") => score += 5,
+            ("part", "foot") | ("axis", "y") | ("shape", "straight") => score += 5,
+            _ => {}
+        }
+    }
+    score
+}
+
 pub(crate) struct StateIds {
-    named: HashMap<String, (u32, HashMap<Properties, u32>)>,
+    named: HashMap<String, (u32, i32, HashMap<Properties, u32>)>,
     unknown: u32,
 }
 
 impl StateIds {
     pub fn new(version: &str) -> Self {
-        let mut named = HashMap::new();
+        let mut named: HashMap<String, (u32, i32, HashMap<Properties, u32>)> = HashMap::new();
         for mut entry in parse_blockstates_tsv(builtin_blockstates_tsv(version)) {
             entry.properties.sort_unstable();
-            let (_, variants) = named
+            let score = default_state_score(&entry.block_name, &entry.properties);
+            let slot = named
                 .entry(entry.block_name)
-                .or_insert_with(|| (entry.state_id, HashMap::new()));
-            variants.insert(entry.properties, entry.state_id);
+                .or_insert_with(|| (entry.state_id, score, HashMap::new()));
+            if score > slot.1 {
+                slot.0 = entry.state_id;
+                slot.1 = score;
+            }
+            slot.2.insert(entry.properties, entry.state_id);
         }
-        let unknown = named.get("minecraft:stone").map_or(0, |(id, _)| *id);
+        let unknown = named.get("minecraft:stone").map_or(0, |(id, _, _)| *id);
         Self { named, unknown }
     }
 
     fn state_id(&self, state: &Nbt<'_>) -> Result<u32> {
+        // MC 26.3 (DataVersion 5023+) encodes block state palettes in three new forms:
+        // - bare string list (`list<8>`): `"minecraft:bedrock"`
+        // - heterogeneous `list<10>` string wrapper: `{ "": "minecraft:deepslate" }`
+        // - lowercase compound: `{ "id": "minecraft:oak_fence", "properties": { ... } }`
+        // Keep supporting the classic `{ "Name": ..., "Properties": ... }` format too.
         let name = state
-            .get("Name")
-            .and_then(Nbt::string)
+            .string()
+            .or_else(|| state.get("Name").and_then(Nbt::string))
+            .or_else(|| state.get("id").and_then(Nbt::string))
+            .or_else(|| state.get("").and_then(Nbt::string))
             .context("Block palette entry has no Name")?;
         if matches!(
             name,
@@ -398,18 +762,43 @@ impl StateIds {
             "minecraft:grass" if !self.named.contains_key(name) => "minecraft:short_grass",
             _ => name,
         };
-        let Some((fallback, variants)) = self.named.get(name) else {
+        let Some((fallback, _, variants)) = self.named.get(name) else {
             return Ok(self.unknown);
         };
-        let mut properties: Properties = state
+        // Fast path: bare string or compound with no properties tag skips Vec allocation entirely.
+        let Some(props_map) = state
             .get("Properties")
+            .or_else(|| state.get("properties"))
             .and_then(Nbt::compound)
-            .into_iter()
-            .flatten()
-            .filter_map(|(key, value)| Some(((*key).to_owned(), value.string()?.to_owned())))
+        else {
+            return Ok(*fallback);
+        };
+        if props_map.is_empty() {
+            return Ok(*fallback);
+        }
+        let mut properties: Vec<(&str, &str)> = props_map
+            .iter()
+            .filter_map(|(key, value)| Some((*key, value.string()?)))
             .collect();
         properties.sort_unstable();
-        Ok(variants.get(&properties).copied().unwrap_or(*fallback))
+        if let Some(&id) = variants.get(&BorrowedProps(&properties)) {
+            return Ok(id);
+        }
+        // Partial match fallback when a newer/older version adds or omits default properties.
+        let mut best: Option<(usize, i32, u32)> = None;
+        for (vprops, &vid) in variants {
+            let matched = properties
+                .iter()
+                .filter(|(pk, pv)| vprops.iter().any(|(vk, vv)| vk == pk && vv == pv))
+                .count();
+            if matched > 0 {
+                let dscore = default_state_score(name, vprops);
+                if best.is_none_or(|(bm, bs, _)| (matched, dscore) > (bm, bs)) {
+                    best = Some((matched, dscore, vid));
+                }
+            }
+        }
+        Ok(best.map_or(*fallback, |(_, _, vid)| vid))
     }
 }
 
@@ -558,25 +947,10 @@ fn decode_chunk(
         .or_else(|| level.get("Sections"))
         .and_then(Nbt::list)
         .context("Chunk has no sections")?;
-    let mut parsed = Vec::new();
+    let mut parsed = Vec::with_capacity(sections.len());
     let mut bounds = (i32::MAX, i32::MIN);
-    let highest = sections
-        .iter()
-        .filter(|section| {
-            let blocks = section.get("block_states").unwrap_or(section);
-            blocks
-                .get("palette")
-                .or_else(|| blocks.get("Palette"))
-                .and_then(Nbt::list)
-                .is_some_and(|palette| {
-                    palette
-                        .iter()
-                        .any(|entry| states.state_id(entry).is_ok_and(|id| id != 0))
-                })
-        })
-        .filter_map(|section| section.get("Y")?.int())
-        .max()
-        .unwrap_or(i32::MIN);
+    let mut section_palettes: Vec<(i32, &Nbt<'_>, Vec<u32>)> = Vec::with_capacity(sections.len());
+    let mut highest = i32::MIN;
     for section in sections {
         let Some(y) = section.get("Y").and_then(Nbt::int) else {
             continue;
@@ -592,12 +966,19 @@ fn decode_chunk(
             .or_else(|| blocks.get("Palette"))
             .and_then(Nbt::list)
         {
-            Some(palette) => palette
+            Some(palette) if !palette.is_empty() => palette
                 .iter()
                 .map(|state| states.state_id(state))
                 .collect::<Result<Vec<_>>>()?,
-            None => vec![0],
+            Some(_) | None => vec![0],
         };
+        if palette.iter().any(|&id| id != 0) && y > highest {
+            highest = y;
+        }
+        section_palettes.push((y, section, palette));
+    }
+    for (y, section, palette) in section_palettes {
+        let blocks = section.get("block_states").unwrap_or(section);
         ensure!(
             (1..=4096).contains(&palette.len()),
             "Invalid block palette size"
@@ -677,6 +1058,235 @@ fn decompress(decoder: impl Read) -> Result<Vec<u8>> {
     decoder.take(MAX_NBT as u64 + 1).read_to_end(&mut output)?;
     ensure!(output.len() <= MAX_NBT, "Saved NBT payload is too large");
     Ok(output)
+}
+
+/// Decompresses Minecraft Java 1.20.5+ Anvil compression type 4 (`LZ4Block` stream).
+fn decompress_mc_lz4(mut data: &[u8]) -> Result<Vec<u8>> {
+    const MAGIC: &[u8; 8] = b"LZ4Block";
+    const HEADER_LEN: usize = 21;
+    const METHOD_RAW: u8 = 0x10;
+    const METHOD_LZ4: u8 = 0x20;
+
+    let mut output = Vec::new();
+    while !data.is_empty() {
+        ensure!(data.len() >= HEADER_LEN, "Truncated LZ4Block header");
+        ensure!(&data[..8] == MAGIC, "Invalid LZ4Block magic bytes");
+        let token = data[8];
+        let method = token & 0xF0;
+        let compressed_len = u32::from_le_bytes(data[9..13].try_into().unwrap()) as usize;
+        let decompressed_len = u32::from_le_bytes(data[13..17].try_into().unwrap()) as usize;
+        // data[17..21] is xxhash32 checksum (with seed 0x9747b28c); skip for speed.
+        data = &data[HEADER_LEN..];
+
+        ensure!(
+            output.len().saturating_add(decompressed_len) <= MAX_NBT,
+            "Saved LZ4 chunk exceeds maximum NBT size"
+        );
+        if compressed_len == 0 && decompressed_len == 0 {
+            break;
+        }
+        ensure!(data.len() >= compressed_len, "Truncated LZ4Block payload");
+        let block = &data[..compressed_len];
+        data = &data[compressed_len..];
+
+        match method {
+            METHOD_RAW => {
+                ensure!(
+                    compressed_len == decompressed_len,
+                    "Mismatched raw LZ4Block lengths"
+                );
+                output.extend_from_slice(block);
+            }
+            METHOD_LZ4 => {
+                let decoded = lz4_flex::block::decompress(block, decompressed_len)
+                    .map_err(|e| anyhow::anyhow!("LZ4 block decompression failed: {e}"))?;
+                ensure!(
+                    decoded.len() == decompressed_len,
+                    "Unexpected LZ4Block decompressed length"
+                );
+                output.extend_from_slice(&decoded);
+            }
+            other => bail!("Unsupported LZ4Block compression method 0x{other:02x}"),
+        }
+    }
+    Ok(output)
+}
+
+fn collect_regions(dir: &Path) -> Result<HashMap<ChunkKey, PathBuf>> {
+    let mut regions = HashMap::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("Cannot read {}", dir.display()))? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(name) = filename
+            .to_str()
+            .and_then(|s| s.strip_prefix("r."))
+            .and_then(|s| s.strip_suffix(".mca"))
+        else {
+            continue;
+        };
+        let Some((x, z)) = name.split_once('.') else {
+            continue;
+        };
+        let (Ok(x), Ok(z)) = (x.parse::<i32>(), z.parse::<i32>()) else {
+            continue;
+        };
+        if x.abs_diff(0) <= 62_500 && z.abs_diff(0) <= 62_500 && entry.file_type()?.is_file() {
+            regions.insert((x, z), entry.path());
+        }
+    }
+    Ok(regions)
+}
+
+fn try_direct_region_dir(base: &Path) -> Option<(PathBuf, HashMap<ChunkKey, PathBuf>)> {
+    let candidates = [
+        base.join("region"),
+        base.join("dimensions")
+            .join("minecraft")
+            .join("overworld")
+            .join("region"),
+        base.join("DIM-1").join("region"),
+        base.join("DIM1").join("region"),
+        base.to_owned(),
+    ];
+    for dir in candidates {
+        if dir.is_dir()
+            && let Ok(regions) = collect_regions(&dir)
+            && !regions.is_empty()
+        {
+            return Some((dir, regions));
+        }
+    }
+    None
+}
+
+fn resolve_region_dir(path: &Path) -> Result<(PathBuf, HashMap<ChunkKey, PathBuf>)> {
+    ensure!(
+        path.is_dir(),
+        "Minecraft world path is not a directory: {}",
+        path.display()
+    );
+    if let Some(found) = try_direct_region_dir(path) {
+        return Ok(found);
+    }
+    // Probe 1-2 levels deep for zipped/wrapped map folders (e.g. `<outer>/<world>/level.dat`).
+    let mut best: Option<(bool, PathBuf, HashMap<ChunkKey, PathBuf>)> = None;
+    let level1: Vec<PathBuf> = fs::read_dir(path)
+        .with_context(|| format!("Cannot read {}", path.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+        })
+        .collect();
+    for dir1 in &level1 {
+        if let Some((reg_dir, regions)) = try_direct_region_dir(dir1) {
+            let has_level_dat = dir1.join("level.dat").is_file();
+            if has_level_dat {
+                return Ok((reg_dir, regions));
+            }
+            if best.is_none() {
+                best = Some((false, reg_dir, regions));
+            }
+        }
+    }
+    if let Some((_, reg_dir, regions)) = best {
+        return Ok((reg_dir, regions));
+    }
+    for dir1 in &level1 {
+        let Ok(entries2) = fs::read_dir(dir1) else {
+            continue;
+        };
+        for entry2 in entries2.flatten() {
+            let dir2 = entry2.path();
+            if !dir2.is_dir()
+                || dir2
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            if let Some((reg_dir, regions)) = try_direct_region_dir(&dir2) {
+                let has_level_dat = dir2.join("level.dat").is_file();
+                if has_level_dat {
+                    return Ok((reg_dir, regions));
+                }
+                if best.is_none() {
+                    best = Some((false, reg_dir, regions));
+                }
+            }
+        }
+    }
+    if let Some((_, reg_dir, regions)) = best {
+        return Ok((reg_dir, regions));
+    }
+    bail!(
+        "No Java Edition Anvil region files found in {}",
+        path.display()
+    );
+}
+
+fn find_level_dat_root(region_dir: &Path) -> Option<PathBuf> {
+    let mut current = region_dir.parent();
+    for _ in 0..6 {
+        let dir = current?;
+        if dir.join("level.dat").is_file() {
+            return Some(dir.to_owned());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn is_overworld_region(region_dir: &Path, metadata_root: Option<&Path>) -> bool {
+    let mut current = region_dir.parent();
+    for _ in 0..4 {
+        let Some(dir) = current else {
+            break;
+        };
+        if metadata_root.is_some_and(|root| dir == root) {
+            break;
+        }
+        if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if matches!(lower.as_str(), "dim-1" | "dim1" | "the_nether" | "the_end") {
+                return false;
+            }
+        }
+        current = dir.parent();
+    }
+    true
+}
+
+fn find_populated_chunk_in_region(
+    path: &Path,
+    region_key: ChunkKey,
+    near: Option<ChunkKey>,
+) -> Option<ChunkKey> {
+    let mut locations = [0_u8; 4096];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut locations))
+        .ok()?;
+    let target = near.unwrap_or((0, 0));
+    let (rx, rz) = region_key;
+    let mut best: Option<(u32, ChunkKey)> = None;
+    for (slot, word) in locations.as_chunks::<4>().0.iter().enumerate() {
+        let sector = u32::from_be_bytes([0, word[0], word[1], word[2]]);
+        let sectors = word[3];
+        if sector < 2 || sectors == 0 {
+            continue;
+        }
+        let key = (rx * 32 + slot as i32 % 32, rz * 32 + slot as i32 / 32);
+        let d = distance(target, key);
+        if best.is_none_or(|(best_d, best_k)| (d, key) < (best_d, best_k)) {
+            best = Some((d, key));
+        }
+    }
+    best.map(|(_, key)| key)
 }
 
 fn read_metadata(path: &Path) -> Result<(String, Option<Vec3>)> {

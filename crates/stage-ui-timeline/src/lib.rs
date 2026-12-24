@@ -495,8 +495,8 @@ pub fn show_timeline_dock(
     paint_track_header_box(ui, palette, t1_hdr, "01 FLASHBACK CLIPS", palette.player);
     // Inline + ADD / MUB buttons inside track 1 header bottom row
     let hdr1_btn_rect = Rect::from_min_size(
-        Pos2::new(t1_hdr.left() + 6.0, t1_hdr.bottom() - 23.0),
-        Vec2::new(TRACK_HEADER_W - 12.0, 20.0),
+        Pos2::new(t1_hdr.left() + 6.0, t1_hdr.bottom() - 22.0),
+        Vec2::new(TRACK_HEADER_W - 12.0, 21.0),
     );
     let mut hdr1_ui = ui.new_child(egui::UiBuilder::new().max_rect(hdr1_btn_rect));
     hdr1_ui.horizontal(|ui| {
@@ -953,7 +953,15 @@ pub fn show_timeline_dock(
             );
         }
         let verb = if grab.duplicate { "DUPLICATE" } else { "MOVE" };
-        ui.painter().text(
+        let p = ui.painter();
+        p.rect_filled(ruler_hdr, CornerRadius::ZERO, palette.surface);
+        p.rect_stroke(
+            ruler_hdr,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, palette.warn),
+            StrokeKind::Inside,
+        );
+        p.text(
             ruler_hdr.left_center() + Vec2::new(6.0, 0.0),
             egui::Align2::LEFT_CENTER,
             format!("{verb}  {time:.2}s"),
@@ -1079,14 +1087,20 @@ fn draw_camera_lanes(
     }
 
     let reveal_camera = state.reveal_camera.take();
+    let t4_reserved_h = 34.0;
+    let max_cam_h = (ui.available_height() - t4_reserved_h).clamp(24.0, 180.0);
+    let needs_scrollbar = project.camera_tracks.len() as f32 * 24.0 > max_cam_h;
+    let scroll_pad = if needs_scrollbar { 8.0 } else { 0.0 };
+    let cam_total_w = (total_width - scroll_pad).max(300.0);
+    let cam_lane_w = (lane_width - scroll_pad).max(120.0);
     egui::ScrollArea::vertical()
         .id_salt("camera_tracks")
-        .max_height(90.0)
+        .max_height(max_cam_h)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             for index in 0..project.camera_tracks.len() {
-                let (header, lane) = allocate_track_row(ui, total_width, lane_width, 23.0);
+                let (header, lane) = allocate_track_row(ui, cam_total_w, cam_lane_w, 23.0);
                 let track = &project.camera_tracks[index];
                 let id = ui.id().with(&track.id);
                 let (fg, bg) = palette.slot_color(track.color_slot);

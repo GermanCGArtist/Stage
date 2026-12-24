@@ -147,6 +147,9 @@ pub const BLOCK_FLAG_GLASS: u8 = 1 << 3;
 pub const BLOCK_FLAG_OCCLUDES: u8 = 1 << 4;
 /// True when the block can be emitted via the fast axis-aligned greedy mesher.
 pub const BLOCK_FLAG_FULL_CUBE: u8 = 1 << 5;
+/// True when the block occupies a water cell (inherently submerged plants or `waterlogged=true`),
+/// causing adjacent water blocks to cull shared faces without shading this block as water.
+pub const BLOCK_FLAG_WATERLOGGED: u8 = 1 << 6;
 
 /// Pre-baked non-cube quad in `[0.0..=1.0]` block-local space (CCW winding).
 #[derive(Debug, Clone, Copy)]
@@ -219,6 +222,16 @@ impl BlockVisual {
     #[inline]
     pub const fn is_water(&self) -> bool {
         (self.flags & BLOCK_FLAG_WATER) != 0
+    }
+
+    #[inline]
+    pub const fn is_waterlogged(&self) -> bool {
+        (self.flags & BLOCK_FLAG_WATERLOGGED) != 0
+    }
+
+    #[inline]
+    pub const fn is_water_or_waterlogged(&self) -> bool {
+        (self.flags & (BLOCK_FLAG_WATER | BLOCK_FLAG_WATERLOGGED)) != 0
     }
 
     #[inline]
@@ -451,6 +464,9 @@ pub fn build_assets(
     let mut block_names = vec![String::new(); table_len];
     let mut baked_quads: Vec<BakedQuad> = Vec::with_capacity(table_len * 2);
 
+    // Pre-warm blockstate JSON cache in parallel using Rayon.
+    baker.prewarm_blockstates(entries);
+
     for entry in entries {
         let idx = entry.state_id as usize;
         block_names[idx] = entry.block_name.clone();
@@ -611,6 +627,33 @@ impl<'a> ModelBaker<'a> {
         }
     }
 
+    fn prewarm_blockstates(&mut self, entries: &[BlockStateEntry]) {
+        use rayon::prelude::*;
+        let mut unique_names: Vec<&str> = Vec::new();
+        let mut seen = hashbrown::HashSet::new();
+        for entry in entries {
+            let name = entry.block_name.as_str();
+            if seen.insert(name) && !self.blockstate_cache.contains_key(name) {
+                unique_names.push(name);
+            }
+        }
+        let packs = self.packs;
+        let parsed: Vec<(String, Option<BlockstateJson>)> = unique_names
+            .par_iter()
+            .map(|&name| {
+                let rel = blockstate_id_to_asset_path(name);
+                let json = packs
+                    .read_text(&rel)
+                    .and_then(|txt| serde_json::from_str::<BlockstateJson>(&txt).ok());
+                (name.to_string(), json)
+            })
+            .collect();
+        self.blockstate_cache.reserve(parsed.len());
+        for (name, json) in parsed {
+            self.blockstate_cache.insert(name, json);
+        }
+    }
+
     fn bake_blockstate(
         &mut self,
         entry: &BlockStateEntry,
@@ -632,7 +675,7 @@ impl<'a> ModelBaker<'a> {
 
         let tint_kind = classify_tint(short_name, &entry.properties);
         let emissive = classify_emissive(short_name, &entry.properties);
-        let extra_flags = classify_flags(short_name);
+        let extra_flags = classify_flags(short_name, &entry.properties);
 
         // Select matching model variant(s) from `blockstates/<name>.json`.
         let variants = self.select_variants(&entry.block_name, &entry.properties);
@@ -726,30 +769,43 @@ impl<'a> ModelBaker<'a> {
             self.classify_render_layer(short_name, &all_quads)
         };
 
+        // Upgrade flat 2-plane vanilla cross plants (`block/cross` / `block/tinted_cross`)
+        // into richer 3D volumetric block-model geometry. Custom resource pack 3D geometry
+        // (more than 4 quads or non-cross elements) is preserved verbatim.
+        if is_flat_cross_quads(&all_quads) && is_upgradeable_cross_plant(short_name) {
+            upgrade_flat_cross_to_3d(short_name, &mut all_quads);
+        }
+
         // Check if this block is a pure single full-cube (axis-aligned 0..1 cube with 6 cardinal faces,
         // no multi-layer overlay like grass_block side overlay, and no custom sub-UVs).
         if let Some((face_textures, face_tint_mask)) = try_extract_full_cube(&all_quads) {
-            let mut flags = extra_flags | BLOCK_FLAG_FULL_CUBE;
-            if render_layer == RenderLayer::Opaque {
-                flags |= BLOCK_FLAG_OCCLUDES;
+            // Add bushy outer leaf cross-cards on vanilla single-cube `*_leaves` while
+            // preserving `cull_face` on all 6 core cube faces so interior leaf faces still cull.
+            if short_name.ends_with("_leaves") {
+                add_bushy_leaf_cross_cards(&mut all_quads);
+            } else {
+                let mut flags = extra_flags | BLOCK_FLAG_FULL_CUBE;
+                if render_layer == RenderLayer::Opaque {
+                    flags |= BLOCK_FLAG_OCCLUDES;
+                }
+                let lod_color = self.compute_lod_color(
+                    face_textures[FaceDir::Up as usize],
+                    (face_tint_mask & (1 << (FaceDir::Up as u8))) != 0,
+                    tint_kind,
+                    render_layer,
+                );
+                return BlockVisual {
+                    render_layer,
+                    face_textures,
+                    face_tint_mask,
+                    tint_kind,
+                    emissive,
+                    lod_color,
+                    flags,
+                    quad_start: 0,
+                    quad_count: 0,
+                };
             }
-            let lod_color = self.compute_lod_color(
-                face_textures[FaceDir::Up as usize],
-                (face_tint_mask & (1 << (FaceDir::Up as u8))) != 0,
-                tint_kind,
-                render_layer,
-            );
-            return BlockVisual {
-                render_layer,
-                face_textures,
-                face_tint_mask,
-                tint_kind,
-                emissive,
-                lod_color,
-                flags,
-                quad_start: 0,
-                quad_count: 0,
-            };
         }
 
         // Custom geometry (stairs, slabs, fences, rails, torches, carpets, cross-plants,
@@ -2250,27 +2306,284 @@ fn classify_emissive(short_name: &str, props: &[(String, String)]) -> u8 {
     }
 }
 
-fn classify_flags(short_name: &str) -> u8 {
+fn is_flat_cross_quads(quads: &[BakedQuad]) -> bool {
+    if quads.len() != 4 {
+        return false;
+    }
+    quads.iter().all(|q| q.normal_id == NORMAL_UP_FOLIAGE)
+}
+
+fn is_flower_block(short_name: &str) -> bool {
+    matches!(
+        short_name,
+        "poppy"
+            | "dandelion"
+            | "cornflower"
+            | "lily_of_the_valley"
+            | "oxeye_daisy"
+            | "azure_bluet"
+            | "allium"
+            | "blue_orchid"
+            | "wither_rose"
+            | "torchflower"
+            | "sunflower"
+            | "lilac"
+            | "rose_bush"
+            | "peony"
+            | "pitcher_plant"
+            | "closed_eyeblossom"
+            | "open_eyeblossom"
+    ) || short_name.ends_with("_tulip")
+}
+
+fn is_grass_or_fern_block(short_name: &str) -> bool {
+    matches!(
+        short_name,
+        "short_grass"
+            | "tall_grass"
+            | "fern"
+            | "large_fern"
+            | "seagrass"
+            | "tall_seagrass"
+            | "dead_bush"
+    )
+}
+
+fn is_upgradeable_cross_plant(short_name: &str) -> bool {
+    is_grass_or_fern_block(short_name)
+        || is_flower_block(short_name)
+        || short_name.ends_with("_sapling")
+        || matches!(
+            short_name,
+            "bush"
+                | "firefly_bush"
+                | "sweet_berry_bush"
+                | "azalea"
+                | "flowering_azalea"
+                | "wheat"
+                | "carrots"
+                | "potatoes"
+                | "beetroots"
+                | "hanging_roots"
+        )
+}
+
+/// Builds a double-sided-friendly quad in `[0..1]` block-local space rotated around `(0.5, 0.0, 0.5)`
+/// with yaw `yaw_deg` and outward pitch tilt `tilt_deg`.
+fn make_angled_blade_quad(
+    half_width: f32,
+    y_bottom: f32,
+    y_top: f32,
+    center_x: f32,
+    center_z: f32,
+    yaw_deg: f32,
+    tilt_deg: f32,
+    v_top: f32,
+    v_bottom: f32,
+    template: &BakedQuad,
+) -> BakedQuad {
+    let yaw = yaw_deg.to_radians();
+    let (sy, cy) = yaw.sin_cos();
+    let tilt = tilt_deg.to_radians();
+    let (st, ct) = tilt.sin_cos();
+    let height = y_top - y_bottom;
+
+    let transform = |local_x: f32, local_h: f32| -> [f32; 3] {
+        // Tilt the upper edge outward along local +Z as height increases.
+        let tilted_y = y_bottom + local_h * ct;
+        let tilted_z = local_h * st;
+        // Rotate around Y by yaw_deg and shift to blade anchor.
+        let wx = center_x + local_x * cy + tilted_z * sy;
+        let wz = center_z - local_x * sy + tilted_z * cy;
+        [wx, tilted_y, wz]
+    };
+
+    let positions = [
+        transform(-half_width, height),
+        transform(-half_width, 0.0),
+        transform(half_width, 0.0),
+        transform(half_width, height),
+    ];
+    let uvs = [
+        [0.0, v_top],
+        [0.0, v_bottom],
+        [1.0, v_bottom],
+        [1.0, v_top],
+    ];
+
+    BakedQuad {
+        positions,
+        uvs,
+        normal_id: NORMAL_UP_FOLIAGE,
+        cull_face: None,
+        tile_id: template.tile_id,
+        tint_index: template.tint_index,
+        shade: template.shade,
+    }
+}
+
+/// Upgrades a flat 2-plane vanilla cross (`block/cross` / `block/tinted_cross`) into
+/// richer 3D volumetric geometry suited to the plant category.
+fn upgrade_flat_cross_to_3d(short_name: &str, quads: &mut Vec<BakedQuad>) {
+    let template = quads[0];
+    if is_grass_or_fern_block(short_name) {
+        // Multi-blade 3D angled grass/fern cluster: keep original 2 crossed planes
+        // plus 4 splayed outer angled blades radiating around the tuft center.
+        let blades = [
+            (0.36, 0.0, 0.82, 0.56, 0.50, 15.0, 22.0),
+            (0.34, 0.0, 0.74, 0.44, 0.52, 105.0, 25.0),
+            (0.38, 0.0, 0.88, 0.48, 0.43, 195.0, 20.0),
+            (0.33, 0.0, 0.68, 0.54, 0.46, 285.0, 28.0),
+        ];
+        for (hw, yb, yt, cx, cz, yaw, tilt) in blades {
+            quads.push(make_angled_blade_quad(
+                hw, yb, yt, cx, cz, yaw, tilt, 0.0, 1.0, &template,
+            ));
+        }
+    } else if is_flower_block(short_name) {
+        // 3D stem + petal rosette: keep crossed stem/foliage planes and add
+        // 4 angled petal cards near the flower crown sampling the upper blossom UV region.
+        let petals = [
+            (0.24, 0.50, 0.80, 0.50, 0.50, 0.0, 38.0),
+            (0.24, 0.50, 0.80, 0.50, 0.50, 90.0, 38.0),
+            (0.24, 0.50, 0.80, 0.50, 0.50, 180.0, 38.0),
+            (0.24, 0.50, 0.80, 0.50, 0.50, 270.0, 38.0),
+        ];
+        for (hw, yb, yt, cx, cz, yaw, tilt) in petals {
+            quads.push(make_angled_blade_quad(
+                hw, yb, yt, cx, cz, yaw, tilt, 0.0, 0.55, &template,
+            ));
+        }
+    } else {
+        // Saplings, bushes, crops: add 2 rotated angled outer cross planes for fuller canopy volume.
+        let cards = [
+            (0.46, 0.02, 0.94, 0.50, 0.50, 22.5, 10.0),
+            (0.46, 0.02, 0.94, 0.50, 0.50, 112.5, 10.0),
+        ];
+        for (hw, yb, yt, cx, cz, yaw, tilt) in cards {
+            quads.push(make_angled_blade_quad(
+                hw, yb, yt, cx, cz, yaw, tilt, 0.0, 1.0, &template,
+            ));
+        }
+    }
+}
+
+/// Adds two protruding bushy outer leaf cross-cards around a core `*_leaves` cube
+/// while ensuring all 6 core cube faces keep their `cull_face` so interior leaf faces cull.
+fn add_bushy_leaf_cross_cards(quads: &mut Vec<BakedQuad>) {
+    for q in quads.iter_mut() {
+        if q.cull_face.is_none() && q.normal_id < 6 {
+            q.cull_face = Some(q.normal_id);
+        }
+    }
+    let Some(template) = quads.first().copied() else {
+        return;
+    };
+    let uvs = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+    let pad_xz = 0.16f32;
+    let pad_y = 0.08f32;
+    let lo_xz = -pad_xz;
+    let hi_xz = 1.0 + pad_xz;
+    let lo_y = -pad_y;
+    let hi_y = 1.0 + pad_y;
+
+    let card_a = [
+        [lo_xz, hi_y, lo_xz],
+        [lo_xz, lo_y, lo_xz],
+        [hi_xz, lo_y, hi_xz],
+        [hi_xz, hi_y, hi_xz],
+    ];
+    let card_b = [
+        [hi_xz, hi_y, lo_xz],
+        [hi_xz, lo_y, lo_xz],
+        [lo_xz, lo_y, hi_xz],
+        [lo_xz, hi_y, hi_xz],
+    ];
+
+    for positions in [card_a, card_b] {
+        quads.push(BakedQuad {
+            positions,
+            uvs,
+            normal_id: NORMAL_UP_FOLIAGE,
+            cull_face: None,
+            tile_id: template.tile_id,
+            tint_index: template.tint_index,
+            shade: template.shade,
+        });
+    }
+}
+
+fn is_inherently_waterlogged(short_name: &str) -> bool {
+    matches!(
+        short_name,
+        "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" | "bubble_column"
+    ) || (!short_name.ends_with("_coral_block")
+        && (short_name.starts_with("tube_coral")
+            || short_name.starts_with("brain_coral")
+            || short_name.starts_with("bubble_coral")
+            || short_name.starts_with("fire_coral")
+            || short_name.starts_with("horn_coral")))
+}
+
+fn classify_flags(short_name: &str, props: &[(String, String)]) -> u8 {
     let mut flags = 0u8;
     if short_name == "water" || short_name == "bubble_column" {
         flags |= BLOCK_FLAG_WATER;
     }
+    if is_inherently_waterlogged(short_name)
+        || props
+            .iter()
+            .any(|(k, v)| k == "waterlogged" && v == "true")
+    {
+        flags |= BLOCK_FLAG_WATERLOGGED;
+    }
     if short_name.ends_with("_leaves")
-        || short_name == "short_grass"
-        || short_name == "tall_grass"
-        || short_name == "fern"
-        || short_name == "large_fern"
-        || short_name == "vine"
         || short_name.ends_with("_sapling")
-        || short_name == "seagrass"
-        || short_name == "tall_seagrass"
-        || short_name == "kelp"
-        || short_name == "kelp_plant"
-        || short_name == "sugar_cane"
-        || short_name == "wheat"
-        || short_name == "bush"
-        || short_name == "firefly_bush"
-        || short_name == "wildflowers"
+        || short_name.ends_with("_tulip")
+        || short_name.starts_with("pitcher_")
+        || matches!(
+            short_name,
+            "short_grass"
+                | "tall_grass"
+                | "fern"
+                | "large_fern"
+                | "vine"
+                | "seagrass"
+                | "tall_seagrass"
+                | "kelp"
+                | "kelp_plant"
+                | "sugar_cane"
+                | "wheat"
+                | "carrots"
+                | "potatoes"
+                | "beetroots"
+                | "bush"
+                | "firefly_bush"
+                | "wildflowers"
+                | "pink_petals"
+                | "azalea"
+                | "flowering_azalea"
+                | "sweet_berry_bush"
+                | "moss_carpet"
+                | "hanging_roots"
+                | "spore_blossom"
+                | "big_dripleaf"
+                | "small_dripleaf"
+                | "poppy"
+                | "dandelion"
+                | "cornflower"
+                | "lily_of_the_valley"
+                | "oxeye_daisy"
+                | "azure_bluet"
+                | "allium"
+                | "blue_orchid"
+                | "wither_rose"
+                | "torchflower"
+                | "sunflower"
+                | "lilac"
+                | "rose_bush"
+                | "peony"
+        )
     {
         flags |= BLOCK_FLAG_FOLIAGE;
     }
@@ -2285,4 +2598,284 @@ fn classify_flags(short_name: &str) -> u8 {
         flags |= BLOCK_FLAG_GLASS;
     }
     flags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    fn encode_png(img: &RgbaImage) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Png)
+            .expect("encode png");
+        buf.into_inner()
+    }
+
+    #[test]
+    fn foliage_flag_covers_flowers_crops_bushes_and_dripleaves() {
+        let required_foliage = [
+            "poppy",
+            "dandelion",
+            "red_tulip",
+            "orange_tulip",
+            "white_tulip",
+            "pink_tulip",
+            "cornflower",
+            "lily_of_the_valley",
+            "oxeye_daisy",
+            "azure_bluet",
+            "allium",
+            "blue_orchid",
+            "wither_rose",
+            "torchflower",
+            "pitcher_plant",
+            "pitcher_crop",
+            "sunflower",
+            "lilac",
+            "rose_bush",
+            "peony",
+            "pink_petals",
+            "azalea",
+            "flowering_azalea",
+            "sweet_berry_bush",
+            "carrots",
+            "potatoes",
+            "beetroots",
+            "wheat",
+            "moss_carpet",
+            "hanging_roots",
+            "spore_blossom",
+            "big_dripleaf",
+            "small_dripleaf",
+            "short_grass",
+            "tall_grass",
+            "fern",
+            "large_fern",
+            "oak_sapling",
+            "oak_leaves",
+        ];
+
+        for name in required_foliage {
+            assert_ne!(
+                classify_flags(name, &[]) & BLOCK_FLAG_FOLIAGE,
+                0,
+                "expected BLOCK_FLAG_FOLIAGE for {name}"
+            );
+        }
+        assert_eq!(classify_flags("stone", &[]) & BLOCK_FLAG_FOLIAGE, 0);
+        assert_eq!(classify_flags("dirt", &[]) & BLOCK_FLAG_FOLIAGE, 0);
+    }
+
+    #[test]
+    fn waterlogged_flag_covers_underwater_plants_and_waterlogged_property() {
+        for name in [
+            "kelp",
+            "kelp_plant",
+            "seagrass",
+            "tall_seagrass",
+            "bubble_column",
+            "tube_coral",
+            "tube_coral_fan",
+            "tube_coral_wall_fan",
+            "brain_coral",
+            "bubble_coral_fan",
+            "fire_coral",
+            "horn_coral_wall_fan",
+        ] {
+            assert_ne!(
+                classify_flags(name, &[]) & BLOCK_FLAG_WATERLOGGED,
+                0,
+                "expected BLOCK_FLAG_WATERLOGGED for {name}"
+            );
+        }
+        // Solid coral blocks & dead coral are NOT inherently waterlogged.
+        assert_eq!(classify_flags("tube_coral_block", &[]) & BLOCK_FLAG_WATERLOGGED, 0);
+        assert_eq!(classify_flags("dead_brain_coral", &[]) & BLOCK_FLAG_WATERLOGGED, 0);
+        // Explicit waterlogged=true property marks any block (e.g. fence, slab, stair).
+        assert_ne!(
+            classify_flags("oak_fence", &[("waterlogged".into(), "true".into())])
+                & BLOCK_FLAG_WATERLOGGED,
+            0
+        );
+        assert_eq!(
+            classify_flags("oak_fence", &[("waterlogged".into(), "false".into())])
+                & BLOCK_FLAG_WATERLOGGED,
+            0
+        );
+        // Ensure kelp/seagrass do NOT get BLOCK_FLAG_WATER (which would shade them as water).
+        assert_eq!(classify_flags("kelp", &[]) & BLOCK_FLAG_WATER, 0);
+        assert_eq!(classify_flags("seagrass", &[]) & BLOCK_FLAG_WATER, 0);
+    }
+
+    #[test]
+    fn vanilla_cross_plants_upgrade_to_3d_and_custom_pack_models_are_preserved() {
+        let mut files = hashbrown::HashMap::new();
+        let leaf_tex = RgbaImage::from_pixel(16, 16, Rgba([60, 140, 50, 255]));
+        let grass_tex = RgbaImage::from_pixel(16, 16, Rgba([90, 180, 70, 255]));
+        let poppy_tex = RgbaImage::from_pixel(16, 16, Rgba([220, 40, 40, 255]));
+        files.insert(
+            "assets/minecraft/textures/block/oak_leaves.png".into(),
+            encode_png(&leaf_tex),
+        );
+        files.insert(
+            "assets/minecraft/textures/block/short_grass.png".into(),
+            encode_png(&grass_tex),
+        );
+        files.insert(
+            "assets/minecraft/textures/block/poppy.png".into(),
+            encode_png(&poppy_tex),
+        );
+        files.insert(
+            "assets/minecraft/textures/block/fern.png".into(),
+            encode_png(&grass_tex),
+        );
+
+        // Vanilla block/cross and block/cube_all
+        files.insert(
+            "assets/minecraft/models/block/cross.json".into(),
+            br##"{
+                "elements": [
+                    {
+                        "from": [0.8, 0, 8], "to": [15.2, 16, 8],
+                        "rotation": {"origin": [8, 8, 8], "axis": "y", "angle": 45, "rescale": true},
+                        "shade": false,
+                        "faces": {
+                            "north": {"uv": [0, 0, 16, 16], "texture": "#cross"},
+                            "south": {"uv": [0, 0, 16, 16], "texture": "#cross"}
+                        }
+                    },
+                    {
+                        "from": [8, 0, 0.8], "to": [8, 16, 15.2],
+                        "rotation": {"origin": [8, 8, 8], "axis": "y", "angle": 45, "rescale": true},
+                        "shade": false,
+                        "faces": {
+                            "west": {"uv": [0, 0, 16, 16], "texture": "#cross"},
+                            "east": {"uv": [0, 0, 16, 16], "texture": "#cross"}
+                        }
+                    }
+                ]
+            }"##
+            .to_vec(),
+        );
+        files.insert(
+            "assets/minecraft/models/block/cube_all.json".into(),
+            br##"{
+                "elements": [{
+                    "from": [0, 0, 0], "to": [16, 16, 16],
+                    "faces": {
+                        "up": {"texture": "#all", "cullface": "up"},
+                        "down": {"texture": "#all", "cullface": "down"},
+                        "north": {"texture": "#all", "cullface": "north"},
+                        "south": {"texture": "#all", "cullface": "south"},
+                        "east": {"texture": "#all", "cullface": "east"},
+                        "west": {"texture": "#all", "cullface": "west"}
+                    }
+                }]
+            }"##
+            .to_vec(),
+        );
+
+        // Vanilla plant blockstates/models
+        for (name, tex) in [
+            ("short_grass", "short_grass"),
+            ("poppy", "poppy"),
+            ("fern", "fern"),
+        ] {
+            files.insert(
+                format!("assets/minecraft/blockstates/{name}.json"),
+                format!(r#"{{"variants":{{"":{{"model":"minecraft:block/{name}"}}}}}}"#)
+                    .into_bytes(),
+            );
+            files.insert(
+                format!("assets/minecraft/models/block/{name}.json"),
+                format!(
+                    r#"{{"parent":"minecraft:block/cross","textures":{{"cross":"minecraft:block/{tex}"}}}}"#
+                )
+                .into_bytes(),
+            );
+        }
+        files.insert(
+            "assets/minecraft/blockstates/oak_leaves.json".into(),
+            br#"{"variants":{"":{"model":"minecraft:block/oak_leaves"}}}"#.to_vec(),
+        );
+        files.insert(
+            "assets/minecraft/models/block/oak_leaves.json".into(),
+            br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/oak_leaves"}}"#
+                .to_vec(),
+        );
+
+        let mut stack = AssetPackStack::new();
+        stack.push_memory_layer("vanilla", files, false);
+        let entries = vec![
+            BlockStateEntry {
+                state_id: 1,
+                block_name: "minecraft:short_grass".into(),
+                properties: vec![],
+            },
+            BlockStateEntry {
+                state_id: 2,
+                block_name: "minecraft:poppy".into(),
+                properties: vec![],
+            },
+            BlockStateEntry {
+                state_id: 3,
+                block_name: "minecraft:oak_leaves".into(),
+                properties: vec![],
+            },
+        ];
+
+        let (_atlas, reg) = build_assets(&stack, &entries, &AssetBuildConfig::default());
+        let grass_vis = reg.get(1);
+        let poppy_vis = reg.get(2);
+        let leaves_vis = reg.get(3);
+
+        // Flat 4-quad cross upgraded to richer 3D clusters (8 quads each)
+        assert!(grass_vis.is_foliage());
+        assert_eq!(grass_vis.quad_count, 8, "grass should have 8 3D quads");
+        assert!(poppy_vis.is_foliage());
+        assert_eq!(poppy_vis.quad_count, 8, "poppy should have 8 3D stem+petal quads");
+
+        // Bushy oak_leaves emits core cube (with cull_face preserved) + 2 outer cross-cards
+        assert!(leaves_vis.is_foliage());
+        assert!(!leaves_vis.is_full_cube());
+        assert_eq!(leaves_vis.quad_count, 8);
+        let leaf_quads = reg.baked_quads(leaves_vis);
+        let culled_count = leaf_quads.iter().filter(|q| q.cull_face.is_some()).count();
+        assert_eq!(culled_count, 6, "all 6 core leaf cube faces must keep cull_face");
+
+        // Resource pack override with custom 3D element geometry (1 box = 6 quads) must NOT be replaced
+        let mut pack_overlay = hashbrown::HashMap::new();
+        pack_overlay.insert(
+            "assets/minecraft/models/block/fern.json".into(),
+            br##"{
+                "textures": {"all": "minecraft:block/fern"},
+                "elements": [{
+                    "from": [4, 0, 4], "to": [12, 10, 12],
+                    "faces": {
+                        "up": {"texture": "#all"},
+                        "down": {"texture": "#all"},
+                        "north": {"texture": "#all"},
+                        "south": {"texture": "#all"},
+                        "east": {"texture": "#all"},
+                        "west": {"texture": "#all"}
+                    }
+                }]
+            }"##
+            .to_vec(),
+        );
+        stack.push_memory_layer("custom-3d-pack", pack_overlay, true);
+        let fern_entries = vec![BlockStateEntry {
+            state_id: 4,
+            block_name: "minecraft:fern".into(),
+            properties: vec![],
+        }];
+        let (_atlas2, reg2) = build_assets(&stack, &fern_entries, &AssetBuildConfig::default());
+        assert_eq!(
+            reg2.get(4).quad_count,
+            6,
+            "custom resource pack 3D geometry must be preserved verbatim"
+        );
+    }
 }

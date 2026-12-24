@@ -12,4 +12,5 @@ serde_json.workspace = true
 zip.workspace = true
 image.workspace = true
 hashbrown.workspace = true
+rayon.workspace = true
 stage-types = { path = "../stage-types" }

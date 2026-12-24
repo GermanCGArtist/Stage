@@ -30,6 +30,7 @@ pub enum MubImportAction {
     ImportSession(MubSessionSummary),
     BrowseZipFile,
     BrowseSessionDir,
+    BrowseWorldDir,
 }
 
 pub fn show_mub_import_modal(
@@ -141,6 +142,16 @@ pub fn show_mub_import_modal(
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::term_button_compact(
+                            ui,
+                            palette,
+                            "OPEN WORLD FOLDER...",
+                            ButtonTone::Secondary,
+                        )
+                        .clicked()
+                        {
+                            action = Some(MubImportAction::BrowseWorldDir);
+                        }
                         if theme::term_button_compact(
                             ui,
                             palette,
@@ -257,53 +268,6 @@ pub fn show_mub_import_modal(
                             theme::term_box(ui, bg, border, Margin::same(8), |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    let title = if s.project_name.is_empty() {
-                                        s.session_id.as_str()
-                                    } else {
-                                        s.project_name.as_str()
-                                    };
-                                    let title_resp = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(title)
-                                                .monospace()
-                                                .size(12.0)
-                                                .strong()
-                                                .color(if selected {
-                                                    palette.focus
-                                                } else {
-                                                    palette.ink
-                                                }),
-                                        )
-                                        .sense(Sense::click()),
-                                    );
-                                    if title_resp.clicked() {
-                                        state.selected_session_id = Some(s.session_id.clone());
-                                    }
-                                    if title_resp.double_clicked() {
-                                        action = Some(MubImportAction::ImportSession(s.clone()));
-                                    }
-
-                                    theme::term_badge(
-                                        ui,
-                                        &format!("MC {}", s.mc_version),
-                                        palette.mr,
-                                        palette.mr_bg,
-                                    );
-                                    if s.is_spliced {
-                                        theme::term_badge(
-                                            ui,
-                                            "SPLICED",
-                                            palette.player,
-                                            palette.player_bg,
-                                        );
-                                    } else {
-                                        theme::term_badge(
-                                            ui,
-                                            &format!("{} CLIPS · VIRTUAL STITCH", s.clips.len()),
-                                            palette.bot,
-                                            palette.bot_bg,
-                                        );
-                                    }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -329,6 +293,67 @@ pub fn show_mub_import_modal(
                                                 .monospace()
                                                 .size(10.5)
                                                 .color(palette.ink_dim),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    let title = if s.project_name.is_empty() {
+                                                        s.session_id.as_str()
+                                                    } else {
+                                                        s.project_name.as_str()
+                                                    };
+                                                    let title_resp = ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(title)
+                                                                .monospace()
+                                                                .size(12.0)
+                                                                .strong()
+                                                                .color(if selected {
+                                                                    palette.focus
+                                                                } else {
+                                                                    palette.ink
+                                                                }),
+                                                        )
+                                                        .truncate()
+                                                        .sense(Sense::click()),
+                                                    );
+                                                    if title_resp.clicked() {
+                                                        state.selected_session_id =
+                                                            Some(s.session_id.clone());
+                                                    }
+                                                    if title_resp.double_clicked() {
+                                                        action = Some(
+                                                            MubImportAction::ImportSession(
+                                                                s.clone(),
+                                                            ),
+                                                        );
+                                                    }
+
+                                                    theme::term_badge(
+                                                        ui,
+                                                        &format!("MC {}", s.mc_version),
+                                                        palette.mr,
+                                                        palette.mr_bg,
+                                                    );
+                                                    if s.is_spliced {
+                                                        theme::term_badge(
+                                                            ui,
+                                                            "SPLICED",
+                                                            palette.player,
+                                                            palette.player_bg,
+                                                        );
+                                                    } else {
+                                                        theme::term_badge(
+                                                            ui,
+                                                            &format!(
+                                                                "{} CLIPS · VIRTUAL STITCH",
+                                                                s.clips.len()
+                                                            ),
+                                                            palette.bot,
+                                                            palette.bot_bg,
+                                                        );
+                                                    }
+                                                },
                                             );
                                         },
                                     );
