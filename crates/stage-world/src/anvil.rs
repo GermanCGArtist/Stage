@@ -600,14 +600,23 @@ impl SavedWorld {
         states: &StateIds,
         files: &mut RegionFiles,
     ) -> Result<SavedChunk> {
+        let (cx, cz) = location.key;
+        let region = (cx.div_euclid(32), cz.div_euclid(32));
+        let path = &self.regions[&region];
+        self.read_from(location, states, path, files.open(region, path)?)
+    }
+    pub(crate) fn read_from(
+        &self,
+        location: ChunkLocation,
+        states: &StateIds,
+        path: &Path,
+        file: &mut (impl Read + Seek),
+    ) -> Result<SavedChunk> {
         let ChunkLocation {
             key: (cx, cz),
             sector,
             sectors,
         } = location;
-        let region = (cx.div_euclid(32), cz.div_euclid(32));
-        let path = &self.regions[&region];
-        let file = files.open(region, path)?;
         file.seek(SeekFrom::Start(u64::from(sector) * SECTOR))?;
         let mut header = [0; 5];
         file.read_exact(&mut header)?;
