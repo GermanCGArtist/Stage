@@ -18,14 +18,17 @@ concurrency:
 
 jobs:
   metal:
-    name: Build & Test (macos-15)
-    runs-on: macos-15
+    name: Build & Test (macos-26)
+    # MetalFX denoising needs the macOS 26 SDK.
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Install the Metal compiler if Xcode came without it
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
       - name: Compile shaders and bridge
         run: cargo clippy --locked -p stage-metal --features metal-pt --all-targets -- -D warnings
       - name: Render test scenes
