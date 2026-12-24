@@ -485,7 +485,12 @@ impl ChunkGpuArena {
         self.upload_ref(device, &upload, cam_pos);
     }
 
-    pub(crate) fn upload_ref(&mut self, device: &wgpu::Device, upload: &ChunkMeshUpload, cam_pos: Vec3) {
+    pub(crate) fn upload_ref(
+        &mut self,
+        device: &wgpu::Device,
+        upload: &ChunkMeshUpload,
+        cam_pos: Vec3,
+    ) {
         let key = (upload.cx, upload.cz);
         let tag = match upload.kind {
             MeshKind::Full => format!("chunk_{}_{}", upload.cx, upload.cz),

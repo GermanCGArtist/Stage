@@ -12,8 +12,7 @@ use crate::types::{MeshBufferData, TerrainVertex};
 /// Size of a padded section edge (`16 + 2 * 1`).
 pub const PADDED_SECTION_DIM: usize = 18;
 /// Total voxel entries in a padded section buffer (`18³ = 5,832`).
-pub const PADDED_SECTION_LEN: usize =
-    PADDED_SECTION_DIM * PADDED_SECTION_DIM * PADDED_SECTION_DIM;
+pub const PADDED_SECTION_LEN: usize = PADDED_SECTION_DIM * PADDED_SECTION_DIM * PADDED_SECTION_DIM;
 /// Default maximum quads emitted per render layer per section.
 pub const DEFAULT_MAX_QUADS_PER_LAYER: u32 = 24_576;
 
@@ -297,8 +296,7 @@ impl GpuChunkMesher {
             mapped_at_creation: false,
         });
 
-        let verts_size =
-            (max_quads as u64) * 4 * (std::mem::size_of::<TerrainVertex>() as u64);
+        let verts_size = (max_quads as u64) * 4 * (std::mem::size_of::<TerrainVertex>() as u64);
         let inds_size = (max_quads as u64) * 6 * (std::mem::size_of::<u32>() as u64);
         let out_data_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu_mesher_out_data"),
@@ -565,7 +563,11 @@ impl GpuChunkMesher {
         out
     }
 
-    fn read_buffer_sync<T: Pod>(device: &wgpu::Device, buffer: &wgpu::Buffer, count: usize) -> Vec<T> {
+    fn read_buffer_sync<T: Pod>(
+        device: &wgpu::Device,
+        buffer: &wgpu::Buffer,
+        count: usize,
+    ) -> Vec<T> {
         let byte_len = (count * std::mem::size_of::<T>()) as u64;
         let slice = buffer.slice(..byte_len);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -609,8 +611,12 @@ mod tests {
             GpuBlockVisual::waterlogged_non_cube(9, 0xFFFF_FFFF),
         ];
 
-        let mut mesher =
-            GpuChunkMesher::new(&ctx.device, &ctx.queue, &visuals, DEFAULT_MAX_QUADS_PER_LAYER);
+        let mut mesher = GpuChunkMesher::new(
+            &ctx.device,
+            &ctx.queue,
+            &visuals,
+            DEFAULT_MAX_QUADS_PER_LAYER,
+        );
 
         // 1) Solid 16x16x16 stone cube -> ONLY exterior faces emitted (6 * 256 = 1,536 quads).
         let solid = GpuSectionInput::from_blocks_and_light(
@@ -687,7 +693,10 @@ mod tests {
             .map(|v| (v.normal_ao_light >> 8) & 0xFF)
             .max()
             .expect("expected +Y faces");
-        assert_eq!(max_ao, 255, "Open face corner should be unoccluded (AO=255)");
+        assert_eq!(
+            max_ao, 255,
+            "Open face corner should be unoccluded (AO=255)"
+        );
         assert!(
             min_ao < 255,
             "Corner next to occluding wall must have lower AO (got {min_ao})"

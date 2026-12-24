@@ -1034,7 +1034,8 @@ pub fn progress_bar(
     width: f32,
     height: f32,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(48.0), height.max(12.0)), Sense::hover());
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width.max(48.0), height.max(12.0)), Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::ZERO, palette.bg);
@@ -1050,7 +1051,10 @@ pub fn progress_bar(
                     p.rect_filled(fill_rect, CornerRadius::ZERO, with_alpha(accent, 90));
                     let lead_x = fill_rect.right().min(rect.right() - 1.0);
                     p.line_segment(
-                        [Pos2::new(lead_x, fill_rect.top()), Pos2::new(lead_x, fill_rect.bottom())],
+                        [
+                            Pos2::new(lead_x, fill_rect.top()),
+                            Pos2::new(lead_x, fill_rect.bottom()),
+                        ],
                         Stroke::new(1.5_f32, accent),
                     );
                 }

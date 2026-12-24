@@ -95,7 +95,8 @@ pub(crate) fn ui_look_hdr_section(
                             )
                             .changed();
                     });
-                    changed |= prop_slider_u32(ui, palette, "BOUNCE", &mut pt.max_bounces, 1..=8, "");
+                    changed |=
+                        prop_slider_u32(ui, palette, "BOUNCE", &mut pt.max_bounces, 1..=8, "");
                     changed |=
                         prop_slider_u32(ui, palette, "SPP/PASS", &mut pt.spp_per_pass, 1..=16, "");
                     changed |=
@@ -160,22 +161,10 @@ pub(crate) fn ui_look_hdr_section(
                             3,
                         );
                     });
-                    changed |= prop_slider(
-                        ui,
-                        palette,
-                        "BLOOM",
-                        &mut pt.bloom_intensity,
-                        0.0..=2.0,
-                        "",
-                    );
-                    changed |= prop_slider(
-                        ui,
-                        palette,
-                        "B-THR",
-                        &mut pt.bloom_threshold,
-                        0.2..=5.0,
-                        "",
-                    );
+                    changed |=
+                        prop_slider(ui, palette, "BLOOM", &mut pt.bloom_intensity, 0.0..=2.0, "");
+                    changed |=
+                        prop_slider(ui, palette, "B-THR", &mut pt.bloom_threshold, 0.2..=5.0, "");
                     changed |= prop_slider(
                         ui,
                         palette,
@@ -554,7 +543,14 @@ fn ui_weather_env_section(
         if project.look.particles.enabled {
             let p = &mut project.look.particles;
             changed |= prop_slider(ui, palette, "DENSITY", &mut p.density, 0.0..=5.0, "×");
-            changed |= prop_slider_u32(ui, palette, "MAX CNT", &mut p.max_particles, 0..=120_000, "");
+            changed |= prop_slider_u32(
+                ui,
+                palette,
+                "MAX CNT",
+                &mut p.max_particles,
+                0..=120_000,
+                "",
+            );
             ui.add_space(2.0);
             changed |= prop_slider(ui, palette, "RAIN", &mut p.rain, 0.0..=2.0, "");
             changed |= prop_slider(ui, palette, "SNOW", &mut p.snow, 0.0..=2.0, "");

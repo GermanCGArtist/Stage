@@ -847,7 +847,10 @@ pub fn show_viewport(
     let controls_top = rect.top() + 34.0;
     let controls_max = Rect::from_min_max(
         Pos2::new(rect.left() + 10.0, controls_top),
-        Pos2::new((rect.right() - 10.0).max(rect.left() + 120.0), controls_top + 30.0),
+        Pos2::new(
+            (rect.right() - 10.0).max(rect.left() + 120.0),
+            controls_top + 30.0,
+        ),
     );
     let mut hud_ui = ui.new_child(egui::UiBuilder::new().max_rect(controls_max));
     let controls_bg = egui::Frame::new()

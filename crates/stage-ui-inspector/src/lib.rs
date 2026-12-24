@@ -272,14 +272,7 @@ fn ui_camera_section(
                     .changed();
             });
 
-            changed |= prop_slider(
-                ui,
-                palette,
-                "ROLL",
-                &mut kf.roll_deg,
-                -180.0..=180.0,
-                "°",
-            );
+            changed |= prop_slider(ui, palette, "ROLL", &mut kf.roll_deg, -180.0..=180.0, "°");
 
             // Lens / FOV / DOF
             changed |= prop_slider(ui, palette, "FOV", &mut kf.fov_deg, 24.0..=110.0, "°");

@@ -389,7 +389,8 @@ impl StageApp {
         if let Some(eng) = &mut self.session {
             if eng.poll_encoder_probe() {
                 self.export_state.invalidate_cache();
-                self.status_notice = Some(format!("Probed FFmpeg: {}", eng.capabilities.ffmpeg_path));
+                self.status_notice =
+                    Some(format!("Probed FFmpeg: {}", eng.capabilities.ffmpeg_path));
                 ctx.request_repaint();
             } else if eng.is_probing_encoders() {
                 ctx.request_repaint();
@@ -1368,7 +1369,8 @@ impl eframe::App for StageApp {
                                 let (loaded, target) = eng.world_loading_progress();
                                 let streaming = eng.is_streaming();
                                 if streaming && target > 0 {
-                                    let frac = (loaded as f32 / target.max(1) as f32).clamp(0.0, 1.0);
+                                    let frac =
+                                        (loaded as f32 / target.max(1) as f32).clamp(0.0, 1.0);
                                     theme::progress_bar(
                                         ui,
                                         &palette,
@@ -1491,18 +1493,21 @@ impl eframe::App for StageApp {
                             {
                                 dismiss = true;
                             }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&msg)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(palette.focus),
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&msg)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(palette.focus),
+                                        )
+                                        .truncate(),
                                     )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&msg);
-                            });
+                                    .on_hover_text(&msg);
+                                },
+                            );
                         });
                     });
                 });
@@ -1674,11 +1679,7 @@ impl eframe::App for StageApp {
                             InspectorAction::RemoveWorld => {
                                 let mut project = self.project.clone();
                                 project.saved_world = None;
-                                self.switch_project(
-                                    project,
-                                    self.project_file_path.clone(),
-                                    false,
-                                );
+                                self.switch_project(project, self.project_file_path.clone(), false);
                             }
                         }
                     }
@@ -1861,7 +1862,8 @@ impl eframe::App for StageApp {
             ) {
                 let target = glam::Vec3::new(x, y, z);
                 let forward = cam.forward();
-                self.viewport.jump_to_target(target, target + forward * 32.0);
+                self.viewport
+                    .jump_to_target(target, target + forward * 32.0);
                 self.status_notice = Some(format!("Teleported to ({x:.0}, {y:.0}, {z:.0})"));
                 ctx.request_repaint();
             }
@@ -1869,23 +1871,31 @@ impl eframe::App for StageApp {
 
         // 9. Live Performance Monitor overlay
         if self.show_perf_monitor {
-            let (render_ms, upload_ms, pending_mesh, pending_upload, pt_progress, pt_ias_ms, pt_trace_ms, pt_denoise_ms) =
-                if let Some(eng) = &self.session {
-                    let r = eng.renderer.lock();
-                    let pt_s = r.pt_stats().unwrap_or_default();
-                    (
-                        r.last_render_ms(),
-                        eng.last_upload_ms(),
-                        eng.world_pending_mesh_jobs(),
-                        eng.pending_upload_count(),
-                        r.pt_progress(),
-                        pt_s.ias_ms,
-                        pt_s.trace_ms,
-                        pt_s.denoise_ms,
-                    )
-                } else {
-                    (0.0, 0.0, 0, 0, None, 0.0, 0.0, 0.0)
-                };
+            let (
+                render_ms,
+                upload_ms,
+                pending_mesh,
+                pending_upload,
+                pt_progress,
+                pt_ias_ms,
+                pt_trace_ms,
+                pt_denoise_ms,
+            ) = if let Some(eng) = &self.session {
+                let r = eng.renderer.lock();
+                let pt_s = r.pt_stats().unwrap_or_default();
+                (
+                    r.last_render_ms(),
+                    eng.last_upload_ms(),
+                    eng.world_pending_mesh_jobs(),
+                    eng.pending_upload_count(),
+                    r.pt_progress(),
+                    pt_s.ias_ms,
+                    pt_s.trace_ms,
+                    pt_s.denoise_ms,
+                )
+            } else {
+                (0.0, 0.0, 0, 0, None, 0.0, 0.0, 0.0)
+            };
             let tel = &self.project.telemetry;
             let snap = PerfSnapshot {
                 fps: tel.fps,
@@ -2019,9 +2029,9 @@ fn dir_has_mca(dir: &Path) -> bool {
         .flatten()
         .flatten()
         .any(|e| {
-            e.file_name().to_str().is_some_and(|n| {
-                n.starts_with("r.") && n.ends_with(".mca")
-            })
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("r.") && n.ends_with(".mca"))
         })
 }
 

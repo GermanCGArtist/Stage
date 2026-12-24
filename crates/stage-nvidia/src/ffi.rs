@@ -239,11 +239,7 @@ unsafe extern "C" {
 
     pub fn nv_pt_clear_chunks(ctx: *mut StageNvPtContext);
 
-    pub fn nv_pt_build_ias(
-        ctx: *mut StageNvPtContext,
-        err_buf: *mut u8,
-        err_cap: usize,
-    ) -> i32;
+    pub fn nv_pt_build_ias(ctx: *mut StageNvPtContext, err_buf: *mut u8, err_cap: usize) -> i32;
 
     pub fn nv_pt_render(
         ctx: *mut StageNvPtContext,

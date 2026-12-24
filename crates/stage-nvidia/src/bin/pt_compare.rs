@@ -10,11 +10,11 @@ use std::time::Instant;
 
 use anyhow::Result;
 use glam::Vec3;
+#[cfg(feature = "optix-cuda")]
+use stage_render::{AtlasUpload, PathTracerBackend, PathTracerConfig};
 use stage_render::{
     HeadlessGpuContext, RenderFrameParams, StageRenderer, build_demo_citadel_chunks,
 };
-#[cfg(feature = "optix-cuda")]
-use stage_render::{AtlasUpload, PathTracerBackend, PathTracerConfig};
 use stage_types::{CameraPose, LookPresetKind, LookSettings, RenderMode};
 
 struct Row {
@@ -73,7 +73,13 @@ fn linear_to_srgb_u8(c: f32) -> u8 {
     (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-fn save_hdr_rgba16f_png(path: &Path, width: u32, height: u32, hdr_u16: &[u16], exposure_ev: f32) -> Result<()> {
+fn save_hdr_rgba16f_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    hdr_u16: &[u16],
+    exposure_ev: f32,
+) -> Result<()> {
     let gain = exposure_ev.exp2();
     let mut rgb = vec![0u8; (width * height * 3) as usize];
     for i in 0..(width * height) as usize {
@@ -133,7 +139,12 @@ fn make_frame(f: u32, frames: u32, look: &LookSettings) -> RenderFrameParams {
     }
 }
 
-fn read_hdr_tex(ctx: &HeadlessGpuContext, tex: &wgpu::Texture, width: u32, height: u32) -> Result<Vec<u16>> {
+fn read_hdr_tex(
+    ctx: &HeadlessGpuContext,
+    tex: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u16>> {
     let bytes_per_row = width * 8;
     let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("pt_compare_readback"),
@@ -243,7 +254,14 @@ fn main() -> Result<()> {
 
     for &(w, h) in &resolutions {
         println!("=== Resolution {w}x{h} ({frames} frames) ===");
-        rows.push(run_wgpu(RenderMode::Raster, "raster", w, h, frames, &out_dir)?);
+        rows.push(run_wgpu(
+            RenderMode::Raster,
+            "raster",
+            w,
+            h,
+            frames,
+            &out_dir,
+        )?);
         if let Ok(r) = run_wgpu(RenderMode::RayTracing, "hybrid_rt", w, h, frames, &out_dir) {
             rows.push(r);
         }
@@ -251,7 +269,8 @@ fn main() -> Result<()> {
         #[cfg(feature = "optix-cuda")]
         {
             let ctx = HeadlessGpuContext::for_mode(RenderMode::Raster)?;
-            let mut renderer = StageRenderer::new(&ctx.device, &ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
+            let mut renderer =
+                StageRenderer::new(&ctx.device, &ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
             let mut pt = stage_nvidia::OptixPathTracer::new()?;
             let atlas = AtlasUpload::default_procedural();
             pt.upload_atlas(&atlas)?;
@@ -294,7 +313,13 @@ fn main() -> Result<()> {
                 for f in 0..frames {
                     cfg.reset_history = f == 0;
                     let frame = make_frame(f, frames, &look);
-                    let st = renderer.render_path_traced_rgba16f(w, h, &frame, &mut cfg, &mut hdr_u16)?;
+                    let st = renderer.render_path_traced_rgba16f(
+                        w,
+                        h,
+                        &frame,
+                        &mut cfg,
+                        &mut hdr_u16,
+                    )?;
                     totals.push(st.total_ms as f64);
                     trace_sum += st.trace_ms as f64;
                     den_sum += st.denoise_ms as f64;
@@ -321,12 +346,22 @@ fn main() -> Result<()> {
     }
 
     println!();
-    println!("| Resolution | Mode | Internal Res | Trace (ms) | Denoise (ms) | Total mean (ms) | p95 (ms) | FPS | VRAM (MiB) |");
+    println!(
+        "| Resolution | Mode | Internal Res | Trace (ms) | Denoise (ms) | Total mean (ms) | p95 (ms) | FPS | VRAM (MiB) |"
+    );
     println!("|---|---|---|---:|---:|---:|---:|---:|---:|");
     for r in &rows {
         println!(
             "| {} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.0} |",
-            r.res, r.mode, r.render_res, r.trace_ms, r.denoise_ms, r.mean_ms, r.p95_ms, r.fps, r.vram_mib
+            r.res,
+            r.mode,
+            r.render_res,
+            r.trace_ms,
+            r.denoise_ms,
+            r.mean_ms,
+            r.p95_ms,
+            r.fps,
+            r.vram_mib
         );
     }
     println!("\nSaved comparison PNGs to {}", out_dir.display());

@@ -44,10 +44,7 @@ impl PerfMonitorState {
     }
 
     pub fn max_frame_ms(&self) -> f32 {
-        self.frame_times_ms
-            .iter()
-            .copied()
-            .fold(0.0_f32, f32::max)
+        self.frame_times_ms.iter().copied().fold(0.0_f32, f32::max)
     }
 }
 
@@ -204,7 +201,13 @@ pub fn show_perf_monitor(
             .num_columns(2)
             .spacing([10.0, 2.0])
             .show(ui, |ui| {
-                stat_row(ui, palette, "Frame", &format!("{:.2} ms", snap.frame_ms), palette.ink);
+                stat_row(
+                    ui,
+                    palette,
+                    "Frame",
+                    &format!("{:.2} ms", snap.frame_ms),
+                    palette.ink,
+                );
                 stat_row(
                     ui,
                     palette,

@@ -507,11 +507,18 @@ fn default_probe_cache_path() -> Option<PathBuf> {
         );
     }
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(xdg).join("stage").join("ffmpeg_probe_v1.json"));
+        return Some(
+            PathBuf::from(xdg)
+                .join("stage")
+                .join("ffmpeg_probe_v1.json"),
+        );
     }
-    std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(".cache").join("stage").join("ffmpeg_probe_v1.json"))
+    std::env::var("HOME").ok().map(|h| {
+        PathBuf::from(h)
+            .join(".cache")
+            .join("stage")
+            .join("ffmpeg_probe_v1.json")
+    })
 }
 
 fn make_probe_cache_key(path: &str, gpu_name: Option<&str>) -> Option<ProbeCacheKey> {
@@ -543,10 +550,7 @@ fn load_probe_cache(cache_path: &Path) -> HashMap<ProbeCacheKey, EncoderCapabili
     file.entries.into_iter().collect()
 }
 
-fn save_probe_cache(
-    cache_path: &Path,
-    map: &HashMap<ProbeCacheKey, EncoderCapabilityReport>,
-) {
+fn save_probe_cache(cache_path: &Path, map: &HashMap<ProbeCacheKey, EncoderCapabilityReport>) {
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

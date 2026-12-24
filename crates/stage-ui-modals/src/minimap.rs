@@ -88,7 +88,10 @@ fn height_color(surface_y: i16) -> Color32 {
 pub fn safe_teleport_y(loaded_chunks: &[(i32, i32, i16)], x: f32, z: f32, default_y: f32) -> f32 {
     let cx = (x / 16.0).floor() as i32;
     let cz = (z / 16.0).floor() as i32;
-    if let Some((_, _, sy)) = loaded_chunks.iter().find(|(c_x, c_z, _)| *c_x == cx && *c_z == cz) {
+    if let Some((_, _, sy)) = loaded_chunks
+        .iter()
+        .find(|(c_x, c_z, _)| *c_x == cx && *c_z == cz)
+    {
         (*sy as f32 + 24.0).max(-48.0)
     } else {
         default_y.max(96.0)
@@ -243,7 +246,11 @@ pub fn show_minimap_window(
         {
             let (wx, wz) = to_world(pos);
             let wy = safe_teleport_y(snap.loaded_chunks, wx, wz, snap.default_y);
-            action = Some(MinimapAction::Teleport { x: wx, y: wy, z: wz });
+            action = Some(MinimapAction::Teleport {
+                x: wx,
+                y: wy,
+                z: wz,
+            });
         }
 
         // Painting
@@ -290,8 +297,14 @@ pub fn show_minimap_window(
         let origin = to_screen(0.0, 0.0);
         if rect.contains(origin) {
             let st = Stroke::new(1.0_f32, with_alpha(palette.ink_muted, 120));
-            p.line_segment([origin - Vec2::new(6.0, 0.0), origin + Vec2::new(6.0, 0.0)], st);
-            p.line_segment([origin - Vec2::new(0.0, 6.0), origin + Vec2::new(0.0, 6.0)], st);
+            p.line_segment(
+                [origin - Vec2::new(6.0, 0.0), origin + Vec2::new(6.0, 0.0)],
+                st,
+            );
+            p.line_segment(
+                [origin - Vec2::new(0.0, 6.0), origin + Vec2::new(0.0, 6.0)],
+                st,
+            );
         }
 
         // World spawn marker
@@ -328,7 +341,11 @@ pub fn show_minimap_window(
         // North indicator
         let n_pos = Pos2::new(rect.right() - 16.0, rect.top() + 8.0);
         let n_g = p.layout_no_wrap("N↑".into(), FontId::monospace(9.5), palette.ink_dim);
-        p.galley(Pos2::new(n_pos.x - n_g.size().x * 0.5, n_pos.y), n_g, palette.ink_dim);
+        p.galley(
+            Pos2::new(n_pos.x - n_g.size().x * 0.5, n_pos.y),
+            n_g,
+            palette.ink_dim,
+        );
 
         // Border
         p.rect_stroke(

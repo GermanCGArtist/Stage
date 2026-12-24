@@ -501,8 +501,8 @@ fn draw_solid_chunks(
             if need_bind {
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                bound_page = (mesh.page_id != crate::arena::STANDALONE_PAGE_ID)
-                    .then_some(mesh.page_id);
+                bound_page =
+                    (mesh.page_id != crate::arena::STANDALONE_PAGE_ID).then_some(mesh.page_id);
             }
             pass.draw_indexed(
                 mesh.first_index..mesh.first_index + mesh.index_count,
@@ -2071,7 +2071,8 @@ impl StageRenderer {
         self.arena.upload_ref(device, &upload, cam_pos);
         if matches!(upload.kind, MeshKind::Full) {
             let anchors = extract_chunk_particle_anchors(&upload);
-            self.particle_anchors.insert((upload.cx, upload.cz), anchors);
+            self.particle_anchors
+                .insert((upload.cx, upload.cz), anchors);
             if let Some(worker) = &self.pt_worker {
                 worker.upsert_chunk(upload);
             }
@@ -2268,13 +2269,13 @@ impl StageRenderer {
             ent_verts.extend_from_slice(&particles.vertices);
             ent_inds.extend(particles.indices.iter().map(|&idx| idx + base_v));
         }
-        let skin_atlas_rgba = if has_entities && self.skin_gpu.cpu_dirty && self.skin_gpu.next_layer > 0
-        {
-            self.skin_gpu.cpu_dirty = false;
-            Some(self.skin_gpu.cpu_layers.clone())
-        } else {
-            None
-        };
+        let skin_atlas_rgba =
+            if has_entities && self.skin_gpu.cpu_dirty && self.skin_gpu.next_layer > 0 {
+                self.skin_gpu.cpu_dirty = false;
+                Some(self.skin_gpu.cpu_layers.clone())
+            } else {
+                None
+            };
         let skin_count = if skin_atlas_rgba.is_some() {
             self.skin_gpu.next_layer
         } else {
@@ -2392,18 +2393,8 @@ impl StageRenderer {
         }
         self.pt_generation = self.pt_generation.wrapping_add(1);
         let req_gen = self.pt_generation;
-        let req = self.build_pt_render_request(
-            width,
-            height,
-            frame,
-            config,
-            req_gen,
-        );
-        let res = self
-            .pt_worker
-            .as_ref()
-            .unwrap()
-            .render_sync(req)?;
+        let req = self.build_pt_render_request(width, height, frame, config, req_gen);
+        let res = self.pt_worker.as_ref().unwrap().render_sync(req)?;
         if let Some(err) = res.err {
             anyhow::bail!("{err}");
         }
@@ -2879,8 +2870,11 @@ impl StageRenderer {
             let converged = !moved && self.pt_accum_samples >= max_samples;
             if !self.pt_in_flight && !converged {
                 let progressive = !moved && self.pt_accum_frames >= 1;
-                let can_upscale =
-                    pt_cfg.upscale_2x && w >= 640 && h >= 360 && w.is_multiple_of(2) && h.is_multiple_of(2);
+                let can_upscale = pt_cfg.upscale_2x
+                    && w >= 640
+                    && h >= 360
+                    && w.is_multiple_of(2)
+                    && h.is_multiple_of(2);
                 let use_denoise = if progressive {
                     pt_cfg.denoise_still && pt_cfg.denoiser
                 } else {
@@ -2896,14 +2890,12 @@ impl StageRenderer {
                     frame_index: self.pt_frame_index,
                     accumulate: progressive,
                 };
-                let req = self.build_pt_render_request(
-                    w,
-                    h,
-                    frame,
-                    &mut cfg,
-                    self.pt_generation,
-                );
-                if self.pt_worker.as_ref().is_some_and(|wk| wk.submit_render(req)) {
+                let req = self.build_pt_render_request(w, h, frame, &mut cfg, self.pt_generation);
+                if self
+                    .pt_worker
+                    .as_ref()
+                    .is_some_and(|wk| wk.submit_render(req))
+                {
                     self.pt_in_flight = true;
                 }
             }
@@ -3319,7 +3311,9 @@ impl StageRenderer {
                 frame.look.weather.puddle_coverage,
                 match frame.look.weather.kind {
                     stage_types::WeatherKind::Rain => frame.look.weather.intensity,
-                    stage_types::WeatherKind::Storm => (frame.look.weather.intensity * 1.35).min(1.0),
+                    stage_types::WeatherKind::Storm => {
+                        (frame.look.weather.intensity * 1.35).min(1.0)
+                    }
                     _ => frame.look.weather_rain * 0.65,
                 },
                 0.0,
@@ -3332,10 +3326,7 @@ impl StageRenderer {
                 .ray_renderer
                 .as_ref()
                 .is_some_and(|r| r.scene.is_some())
-            && self
-                .targets
-                .as_ref()
-                .is_some_and(|t| t.ray_mask.is_some());
+            && self.targets.as_ref().is_some_and(|t| t.ray_mask.is_some());
 
         if sample.first {
             self.prepare_frame_geometry(device, queue, frame, &cascades);
@@ -3507,12 +3498,10 @@ impl StageRenderer {
                         || bound_page != Some(tr.page_id);
                     if need_bind {
                         rpass.set_vertex_buffer(0, tr.vertex_buffer.slice(..));
-                        rpass.set_index_buffer(
-                            tr.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        bound_page = (tr.page_id != crate::arena::STANDALONE_PAGE_ID)
-                            .then_some(tr.page_id);
+                        rpass
+                            .set_index_buffer(tr.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        bound_page =
+                            (tr.page_id != crate::arena::STANDALONE_PAGE_ID).then_some(tr.page_id);
                     }
                     rpass.draw_indexed(
                         tr.first_index..tr.first_index + tr.index_count,
@@ -3711,12 +3700,10 @@ impl StageRenderer {
                         || bound_page != Some(op.page_id);
                     if need_bind {
                         rpass.set_vertex_buffer(0, op.vertex_buffer.slice(..));
-                        rpass.set_index_buffer(
-                            op.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        bound_page = (op.page_id != crate::arena::STANDALONE_PAGE_ID)
-                            .then_some(op.page_id);
+                        rpass
+                            .set_index_buffer(op.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        bound_page =
+                            (op.page_id != crate::arena::STANDALONE_PAGE_ID).then_some(op.page_id);
                     }
                     rpass.draw_indexed(
                         op.first_index..op.first_index + op.index_count,
@@ -3847,8 +3834,8 @@ impl StageRenderer {
     ) -> &wgpu::Texture {
         let w = width.max(16);
         let h = height.max(16);
-        let use_optix = frame.look.renderer == stage_types::RenderMode::PathTracing
-            && self.pt_worker.is_some();
+        let use_optix =
+            frame.look.renderer == stage_types::RenderMode::PathTracing && self.pt_worker.is_some();
         if use_optix {
             self.ensure_targets(device, w, h);
             let needed = (w as usize) * (h as usize) * 4;
@@ -3859,8 +3846,11 @@ impl StageRenderer {
             let max_samples = pt_cfg.max_samples.max(1);
             let spp_per_pass = pt_cfg.spp_per_pass.max(1);
             let max_bounces = pt_cfg.max_bounces.clamp(1, 8);
-            let can_upscale =
-                pt_cfg.upscale_2x && w >= 640 && h >= 360 && w.is_multiple_of(2) && h.is_multiple_of(2);
+            let can_upscale = pt_cfg.upscale_2x
+                && w >= 640
+                && h >= 360
+                && w.is_multiple_of(2)
+                && h.is_multiple_of(2);
 
             let mut accumulated = 0u32;
             let mut pass = 0u32;
@@ -3885,7 +3875,9 @@ impl StageRenderer {
                         pass += 1;
                     }
                     Err(err) => {
-                        tracing::warn!("Offscreen OptiX path trace failed: {err:#}; falling back to raster.");
+                        tracing::warn!(
+                            "Offscreen OptiX path trace failed: {err:#}; falling back to raster."
+                        );
                         ok = false;
                         break;
                     }

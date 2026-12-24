@@ -11,9 +11,7 @@ use stage_encode::{
     EncoderCapabilityReport, ExportJobConfig, ExportProgress, ExportStatus, ResolvedBackend,
     build_ffmpeg_command, select_encoder,
 };
-use stage_types::{
-    EncodeBackend, HdrMode, RenderMode, ResolutionPreset, StageProject, VideoCodec,
-};
+use stage_types::{EncodeBackend, HdrMode, RenderMode, ResolutionPreset, StageProject, VideoCodec};
 
 use stage_ui::{self as theme, ButtonTone, Palette, rgba};
 

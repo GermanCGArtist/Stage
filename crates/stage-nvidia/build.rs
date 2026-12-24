@@ -92,7 +92,10 @@ fn main() {
         pt_ptx_path.to_string_lossy().into_owned(),
     ]);
     run_nvcc(&nvcc, &pt_ptx_args);
-    println!("cargo:rustc-env=STAGE_OPTIX_PT_PTX={}", pt_ptx_path.display());
+    println!(
+        "cargo:rustc-env=STAGE_OPTIX_PT_PTX={}",
+        pt_ptx_path.display()
+    );
 
     // 2. Compile colorspace.cu -> object file linked into the bridge (sm_86 SASS + compute_75 PTX fallback).
     let cs_obj = out_dir.join(if cfg!(windows) {
@@ -148,7 +151,9 @@ fn main() {
         .include(&optix_include)
         .include("native");
     if cfg!(windows) {
-        build.define("NOMINMAX", None).define("WIN32_LEAN_AND_MEAN", None);
+        build
+            .define("NOMINMAX", None)
+            .define("WIN32_LEAN_AND_MEAN", None);
     }
     build.compile("stage_nvidia_bridge");
 

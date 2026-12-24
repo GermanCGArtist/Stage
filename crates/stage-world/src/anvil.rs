@@ -205,7 +205,13 @@ mod tests {
         fs::write(root.join("level.dat"), enc.finish().unwrap()).unwrap();
     }
 
-    fn write_single_chunk_region(region_dir: &Path, cx: i32, cz: i32, compression: u8, body: &[u8]) {
+    fn write_single_chunk_region(
+        region_dir: &Path,
+        cx: i32,
+        cz: i32,
+        compression: u8,
+        body: &[u8],
+    ) {
         fs::create_dir_all(region_dir).unwrap();
         let rx = cx.div_euclid(32);
         let rz = cz.div_euclid(32);
@@ -234,7 +240,10 @@ mod tests {
         assert_eq!(world.version, "26.1.1");
         assert_eq!(world.default_sky, 15);
         // Spawn (1000, 64, 1000) is in a missing region, so fallback snaps to populated chunk (2, 3).
-        assert_eq!(world.spawn, Vec3::new(2.0 * 16.0 + 8.0, 72.0, 3.0 * 16.0 + 8.0));
+        assert_eq!(
+            world.spawn,
+            Vec3::new(2.0 * 16.0 + 8.0, 72.0, 3.0 * 16.0 + 8.0)
+        );
 
         // Direct open of dimensions/minecraft/the_nether/region finds ancestor level.dat and disables sky.
         let nether_reg = dir.path().join("dimensions/minecraft/the_nether/region");
@@ -307,7 +316,10 @@ mod tests {
         write_single_chunk_region(&dir.path().join("region"), 5, 4, 3, &raw_nbt(5, 4));
 
         let world = SavedWorld::open(dir.path()).unwrap();
-        assert_eq!(world.spawn, Vec3::new(5.0 * 16.0 + 8.0, 72.0, 4.0 * 16.0 + 8.0));
+        assert_eq!(
+            world.spawn,
+            Vec3::new(5.0 * 16.0 + 8.0, 72.0, 4.0 * 16.0 + 8.0)
+        );
     }
 
     #[test]
@@ -452,7 +464,11 @@ impl SavedWorld {
             .find_map(|&(rx, rz)| {
                 let path = &regions[&(rx, rz)];
                 let (cx, cz) = find_populated_chunk_in_region(path, (rx, rz), None)?;
-                Some(Vec3::new(cx as f32 * 16.0 + 8.0, 72.0, cz as f32 * 16.0 + 8.0))
+                Some(Vec3::new(
+                    cx as f32 * 16.0 + 8.0,
+                    72.0,
+                    cz as f32 * 16.0 + 8.0,
+                ))
             })
             .unwrap_or_else(|| {
                 let &(x, z) = &region_keys[0];
@@ -472,8 +488,11 @@ impl SavedWorld {
                 let spawn_cz = (p.z / 16.0).floor() as i32;
                 let region_key = (spawn_cx.div_euclid(32), spawn_cz.div_euclid(32));
                 let region_path = regions.get(&region_key)?;
-                let (nearest_cx, nearest_cz) =
-                    find_populated_chunk_in_region(region_path, region_key, Some((spawn_cx, spawn_cz)))?;
+                let (nearest_cx, nearest_cz) = find_populated_chunk_in_region(
+                    region_path,
+                    region_key,
+                    Some((spawn_cx, spawn_cz)),
+                )?;
                 if (nearest_cx, nearest_cz) == (spawn_cx, spawn_cz) {
                     let y = if p.y <= -64.0 || p.y >= 320.0 || p.y == 0.0 {
                         72.0
@@ -487,7 +506,11 @@ impl SavedWorld {
                     } else {
                         p.y
                     };
-                    Some(Vec3::new(nearest_cx as f32 * 16.0 + 8.0, y, nearest_cz as f32 * 16.0 + 8.0))
+                    Some(Vec3::new(
+                        nearest_cx as f32 * 16.0 + 8.0,
+                        y,
+                        nearest_cz as f32 * 16.0 + 8.0,
+                    ))
                 } else {
                     None
                 }

@@ -53,7 +53,8 @@ pub(crate) fn ui_world_section(
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-            if theme::term_button_compact(ui, palette, "OPEN WORLD", ButtonTone::Secondary).clicked()
+            if theme::term_button_compact(ui, palette, "OPEN WORLD", ButtonTone::Secondary)
+                .clicked()
             {
                 actions.push(InspectorAction::OpenWorld);
                 changed = true;

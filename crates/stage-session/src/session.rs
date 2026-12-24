@@ -437,9 +437,7 @@ impl SessionEngine {
         if !self.pending_gpu_uploads.is_empty() {
             return true;
         }
-        self.world
-            .as_ref()
-            .is_some_and(LiveWorld::active)
+        self.world.as_ref().is_some_and(LiveWorld::active)
     }
 
     pub fn is_exporting(&self) -> bool {
@@ -478,16 +476,12 @@ impl SessionEngine {
 
     /// Returns `(loaded_chunks, target_chunks)` for world streaming progress UI.
     pub fn world_loading_progress(&self) -> (usize, usize) {
-        self.world
-            .as_ref()
-            .map_or((0, 0), LiveWorld::progress)
+        self.world.as_ref().map_or((0, 0), LiveWorld::progress)
     }
 
     /// Number of background chunk meshing jobs still in flight.
     pub fn world_pending_mesh_jobs(&self) -> usize {
-        self.world
-            .as_ref()
-            .map_or(0, LiveWorld::pending)
+        self.world.as_ref().map_or(0, LiveWorld::pending)
     }
 
     /// Saved `.mca` region coordinates `(rx, rz)` discovered in the open world.
@@ -902,9 +896,8 @@ impl SessionEngine {
         let loaded = world.store().chunk_count();
         self.start_live_world(world, anchor)?;
         let clip_count = player.clip_count();
-        let mut summary = format!(
-            "Loaded {clip_count} clip(s) · {loaded} chunks · MC {detected_ver}",
-        );
+        let mut summary =
+            format!("Loaded {clip_count} clip(s) · {loaded} chunks · MC {detected_ver}",);
         if skipped > 0 {
             use std::fmt::Write as _;
             let _ = write!(summary, " | {skipped} unreadable clip(s) disabled");
@@ -916,10 +909,13 @@ impl SessionEngine {
 
         // Move the initialized player onto the dedicated non-blocking background streamer,
         // running `PreparedChunk::prepare_all` inside the worker thread!
-        self.stream = Some(AsyncReplayStream::spawn_with_prepare(player, |mut delta| {
-            let prepared = PreparedChunk::prepare_all(std::mem::take(&mut delta.loaded_chunks));
-            PreparedReplayDelta { delta, prepared }
-        }));
+        self.stream = Some(AsyncReplayStream::spawn_with_prepare(
+            player,
+            |mut delta| {
+                let prepared = PreparedChunk::prepare_all(std::mem::take(&mut delta.loaded_chunks));
+                PreparedReplayDelta { delta, prepared }
+            },
+        ));
         Ok(summary)
     }
 
@@ -1077,7 +1073,10 @@ impl SessionEngine {
         // 2. Time-budgeted GPU chunk upload drain.
         self.drain_budgeted_gpu_uploads(camera.position);
         if let Some(world) = &self.world {
-            world.feedback(self.pending_gpu_uploads.len(), self.pending_gpu_uploads.bytes);
+            world.feedback(
+                self.pending_gpu_uploads.len(),
+                self.pending_gpu_uploads.bytes,
+            );
         }
 
         if let Some(stats) = polled_world_stats {
@@ -1305,14 +1304,8 @@ fn recenter_cameras_around(project: &mut StageProject, anchor: Vec3) {
             Vec3::new(6.0, 48.0, 62.0),
             Vec3::new(54.0, 42.0, 38.0),
         ],
-        &[
-            Vec3::new(-28.0, 18.0, 34.0),
-            Vec3::new(24.0, 22.0, 30.0),
-        ],
-        &[
-            Vec3::new(18.0, 14.0, -22.0),
-            Vec3::new(-14.0, 16.0, -18.0),
-        ],
+        &[Vec3::new(-28.0, 18.0, 34.0), Vec3::new(24.0, 22.0, 30.0)],
+        &[Vec3::new(18.0, 14.0, -22.0), Vec3::new(-14.0, 16.0, -18.0)],
     ];
     for (track_idx, track) in project.camera_tracks.iter_mut().enumerate() {
         let offsets = track_offsets[track_idx.min(track_offsets.len() - 1)];

@@ -276,9 +276,7 @@ pub fn build_particle_mesh_with_context(
         );
         let vel_dir = Vec3::new(w.x * 11.0, -speed, w.z * 11.0).normalize_or_zero();
         let streak_len = (0.65 + rand01(seed, 6) * 0.65) * if is_storm { 1.35 } else { 1.0 };
-        let side = vel_dir
-            .cross(view_normal)
-            .normalize_or_zero();
+        let side = vel_dir.cross(view_normal).normalize_or_zero();
         let side = if side.length_squared() < 1e-5 {
             right
         } else {
