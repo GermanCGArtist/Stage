@@ -25,7 +25,6 @@ pub use path_tracing::{
 pub use renderer::{
     HeadlessGpuContext, MAX_FRAME_SAMPLES, StageRenderer, StageViewportCallback, block_on,
     compute_world_snapped_cascade_vp, generate_per_tile_atlas_mips, paint_callback,
-    paint_frozen_callback,
 };
 pub use types::{
     AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, Frustum, GizmoVertex,

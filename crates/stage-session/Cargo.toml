@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
-bundled-ffmpeg = ["dep:sha2", "dep:tempfile"]
+bundled-ffmpeg = ["dep:sha2"]
 optix-cuda = ["dep:stage-nvidia"]
 
 [dependencies]
@@ -23,6 +23,8 @@ crossbeam-channel.workspace = true
 glam.workspace = true
 parking_lot.workspace = true
 sha2 = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 wgpu.workspace = true

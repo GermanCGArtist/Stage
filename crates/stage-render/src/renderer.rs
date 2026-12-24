@@ -4058,7 +4058,7 @@ impl StageRenderer {
 pub struct StageViewportCallback {
     pub renderer: Arc<Mutex<StageRenderer>>,
     pub rect: egui::Rect,
-    frame: Option<RenderFrameParams>,
+    frame: RenderFrameParams,
 }
 
 impl egui_wgpu::CallbackTrait for StageViewportCallback {
@@ -4070,9 +4070,6 @@ impl egui_wgpu::CallbackTrait for StageViewportCallback {
         egui_encoder: &mut wgpu::CommandEncoder,
         _callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        let Some(frame) = &self.frame else {
-            return Vec::new();
-        };
         let ppp = screen_descriptor.pixels_per_point.max(0.5);
         let max_w = screen_descriptor.size_in_pixels[0].max(16);
         let max_h = screen_descriptor.size_in_pixels[1].max(16);
@@ -4083,7 +4080,15 @@ impl egui_wgpu::CallbackTrait for StageViewportCallback {
         // When writing into a hardware sRGB surface, FXAA converts its sRGB output to linear
         // so the swapchain hardware encodes exact sRGB without double-gamma!
         let fxaa_to_linear = renderer.sdr_surface_format.is_srgb();
-        renderer.prepare_viewport(device, queue, egui_encoder, w, h, frame, fxaa_to_linear);
+        renderer.prepare_viewport(
+            device,
+            queue,
+            egui_encoder,
+            w,
+            h,
+            &self.frame,
+            fxaa_to_linear,
+        );
         Vec::new()
     }
 
@@ -4103,21 +4108,6 @@ pub fn paint_callback(
     rect: egui::Rect,
     renderer: Arc<Mutex<StageRenderer>>,
     frame: RenderFrameParams,
-) -> egui::PaintCallback {
-    viewport_callback(rect, renderer, Some(frame))
-}
-
-pub fn paint_frozen_callback(
-    rect: egui::Rect,
-    renderer: Arc<Mutex<StageRenderer>>,
-) -> egui::PaintCallback {
-    viewport_callback(rect, renderer, None)
-}
-
-fn viewport_callback(
-    rect: egui::Rect,
-    renderer: Arc<Mutex<StageRenderer>>,
-    frame: Option<RenderFrameParams>,
 ) -> egui::PaintCallback {
     egui_wgpu::Callback::new_paint_callback(
         rect,

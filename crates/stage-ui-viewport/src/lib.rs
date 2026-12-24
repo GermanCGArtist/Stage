@@ -492,8 +492,6 @@ pub fn show_viewport(
 
     let is_real_replay = session.as_ref().is_some_and(|s| s.is_real_replay_loaded());
     let is_saved_world = session.as_ref().is_some_and(|s| s.has_loaded_world()) && !is_real_replay;
-    let frozen = session.as_ref().is_some_and(|s| s.is_exporting());
-    let navigation_enabled = navigation_enabled && !frozen;
 
     state.pointer_over_viewport = ui.rect_contains_pointer(rect);
     if state.walk_active() {
@@ -611,25 +609,18 @@ pub fn show_viewport(
 
     // 2. Render live 3D wgpu HDR scene via `egui_wgpu::CallbackTrait`!
     if let Some(eng) = session {
-        if frozen {
-            painter.add(stage_render::paint_frozen_callback(
-                rect,
-                Arc::clone(&eng.renderer),
-            ));
-        } else {
-            let frame_params = eng.prepare_viewport_frame(
-                project,
-                camera,
-                state.orthographic_height(),
-                state.show_splines,
-                state.show_frustum,
-                elapsed_secs,
-            );
-            tod = frame_params.look.time_of_day;
-            renderer = frame_params.look.renderer;
-            let cb = stage_render::paint_callback(rect, Arc::clone(&eng.renderer), frame_params);
-            painter.add(cb);
-        }
+        let frame_params = eng.prepare_viewport_frame(
+            project,
+            camera,
+            state.orthographic_height(),
+            state.show_splines,
+            state.show_frustum,
+            elapsed_secs,
+        );
+        tod = frame_params.look.time_of_day;
+        renderer = frame_params.look.renderer;
+        let cb = stage_render::paint_callback(rect, Arc::clone(&eng.renderer), frame_params);
+        painter.add(cb);
     } else {
         painter.rect_filled(rect, CornerRadius::ZERO, palette.bg);
     }
@@ -767,11 +758,7 @@ pub fn show_viewport(
         "Director"
     };
     let focal = active_track.map_or(35.0, |(_, e)| e.focal_length_mm);
-    let source = if !has_scene {
-        ""
-    } else if frozen {
-        " · Paused"
-    } else if is_real_replay {
+    let source = if !has_scene || is_real_replay {
         ""
     } else if is_saved_world {
         " · Saved world"

@@ -55,14 +55,6 @@ impl FinalPreview {
     }
 }
 
-fn renderer_name(renderer: RenderMode) -> &'static str {
-    match renderer {
-        RenderMode::Raster => "Raster",
-        RenderMode::RayTracing => "Ray tracing",
-        RenderMode::PathTracing => "Path tracing",
-    }
-}
-
 impl StageApp {
     pub(crate) fn start_final_preview(&mut self) {
         if self.scene_pending() {
@@ -215,7 +207,7 @@ impl StageApp {
                     "Final preview · {:.0} × {:.0} · {} · {:.1} s",
                     size.x,
                     size.y,
-                    renderer_name(*renderer),
+                    renderer.label(),
                     took.as_secs_f32()
                 );
                 let wanted = self.project.look.renderer;
@@ -223,7 +215,7 @@ impl StageApp {
                     text = format!("Out of date · {text}");
                     palette.warn
                 } else if wanted != *renderer {
-                    text = format!("{} is not available here · {text}", renderer_name(wanted));
+                    text = format!("{} is not available here · {text}", wanted.label());
                     palette.warn
                 } else {
                     palette.ink

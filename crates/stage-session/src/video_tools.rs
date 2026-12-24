@@ -1,6 +1,6 @@
 use stage_encode::{EncoderCapabilityReport, probe_capabilities};
 
-pub(crate) fn probe(custom_path: Option<&str>) -> EncoderCapabilityReport {
+pub fn probe(custom_path: Option<&str>) -> EncoderCapabilityReport {
     if let Some(path) = custom_path.filter(|path| !path.trim().is_empty()) {
         return probe_capabilities(Some(path));
     }

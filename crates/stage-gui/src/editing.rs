@@ -429,7 +429,7 @@ mod tests {
         }
         show("Export", &mut |ui, project| {
             let state = &mut ExportModalState::default();
-            show_export_modal(ui.ctx(), &palette, project, &mut true, state, None, None);
+            show_export_modal(ui.ctx(), &palette, project, &mut true, state, None);
         });
     }
 }

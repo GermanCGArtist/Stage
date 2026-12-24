@@ -3,7 +3,6 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
-use stage_encode::ExportStatus;
 use stage_ui::{
     self as theme, ButtonTone, Icon, Palette, ThemePreset, icon_button, icon_menu_button,
     icon_text_button,
@@ -19,16 +18,18 @@ enum Switch {
     Rail,
     Timeline,
     Inspector,
+    Queue,
     Visibility,
     Map,
     Performance,
 }
 
 impl Switch {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Rail,
         Self::Timeline,
         Self::Inspector,
+        Self::Queue,
         Self::Visibility,
         Self::Map,
         Self::Performance,
@@ -39,6 +40,7 @@ impl Switch {
             Self::Rail => (Icon::PanelLeft, "Project panel", "Ctrl+1"),
             Self::Timeline => (Icon::PanelBottom, "Timeline", "Ctrl+2"),
             Self::Inspector => (Icon::PanelRight, "Inspector", "Ctrl+3"),
+            Self::Queue => (Icon::Queue, "Render queue", "Ctrl+R"),
             Self::Visibility => (Icon::Eye, "Visible entities", ""),
             Self::Map => (Icon::Map, "Map", "M"),
             Self::Performance => (Icon::Gauge, "Performance", ""),
@@ -182,23 +184,10 @@ impl StageApp {
             });
         };
         let ratio = |done: usize, total: usize| done as f32 / total.max(1) as f32;
+        if let Some((done, label)) = self.render.progress() {
+            push(Some(done), label, palette.warn);
+        }
         if let Some(engine) = &self.session {
-            if let Some(job) = &engine.active_export
-                && matches!(
-                    job.last_progress.status,
-                    ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
-                )
-            {
-                let done = ratio(
-                    job.last_progress.frame as usize,
-                    job.last_progress.total_frames as usize,
-                );
-                push(
-                    Some(done),
-                    format!("Export {:.0}%", done * 100.0),
-                    palette.warn,
-                );
-            }
             let (loaded, target) = engine.world_loading_progress();
             let uploads = engine.pending_upload_count();
             if !self.scene_pending() && engine.is_streaming() {
@@ -245,6 +234,7 @@ impl StageApp {
 
     fn switch_on(&self, switch: Switch) -> bool {
         match switch {
+            Switch::Queue => self.render.open,
             Switch::Map => self.show_minimap,
             Switch::Performance => self.show_perf_monitor,
             Switch::Visibility => {
@@ -259,6 +249,7 @@ impl StageApp {
 
     fn flip(&mut self, switch: Switch) {
         match switch {
+            Switch::Queue => self.render.open = !self.render.open,
             Switch::Map => self.toggle_map(),
             Switch::Performance => self.show_perf_monitor = !self.show_perf_monitor,
             Switch::Visibility => {}
@@ -526,13 +517,14 @@ mod tests {
 
     #[test]
     fn switches_move_to_the_overflow_menu_before_the_title_is_squeezed() {
-        assert_eq!(visible_switches(1260.0, 100.0), 6);
+        let all = Switch::ALL.len();
+        assert_eq!(visible_switches(1260.0, 100.0), all);
         let narrow = visible_switches(540.0, 100.0);
-        assert!((1..6).contains(&narrow));
+        assert!((1..all).contains(&narrow));
         assert_eq!(visible_switches(300.0, 100.0), 0);
         for width in 0..2000 {
             let shown = visible_switches(width as f32, 100.0);
-            let more = usize::from(shown < 6);
+            let more = usize::from(shown < all);
             let used = 100.0 + (shown + more) as f32 * (BUTTON + SPACING);
             assert!(shown == 0 || used + TITLE_ROOM <= width as f32);
         }

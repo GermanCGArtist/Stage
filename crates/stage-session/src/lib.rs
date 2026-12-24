@@ -6,9 +6,11 @@ mod live_preview;
 mod live_world;
 mod loader;
 pub mod offscreen_scene;
+pub mod render_queue;
 mod replay_feed;
 pub mod session;
-mod still;
+pub mod still;
+pub mod video_export;
 pub mod video_tools;
 
 pub use loader::{LoadEvent, LoadPhase, LoadedScene, SceneAssets, SceneLoad};

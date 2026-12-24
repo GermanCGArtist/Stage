@@ -1437,6 +1437,16 @@ pub enum RenderMode {
     PathTracing,
 }
 
+impl RenderMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Raster => "Raster",
+            Self::RayTracing => "Ray tracing",
+            Self::PathTracing => "Path tracing",
+        }
+    }
+}
+
 /// Cycles-style controls for the OptiX/CUDA path tracer viewport & export.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

@@ -23,6 +23,7 @@ pub(crate) struct CliArgs {
     /// Overrides the saved theme for this run.
     pub theme: Option<ThemePreset>,
     pub open_export_modal: bool,
+    pub open_render_queue: bool,
     pub open_mub_modal: bool,
     pub open_preferences: bool,
     /// Overrides how the viewport renders, for this run.
@@ -47,6 +48,7 @@ pub(crate) struct CliArgs {
 pub(crate) fn parse_cli_args() -> CliArgs {
     let mut theme = None;
     let mut open_export_modal = false;
+    let mut open_render_queue = false;
     let mut open_mub_modal = false;
     let mut open_preferences = false;
     let mut preview = None;
@@ -77,6 +79,8 @@ pub(crate) fn parse_cli_args() -> CliArgs {
                 if let Some(val) = args.next() {
                     if val.eq_ignore_ascii_case("export") {
                         open_export_modal = true;
+                    } else if val.eq_ignore_ascii_case("queue") {
+                        open_render_queue = true;
                     } else if val.eq_ignore_ascii_case("mub") || val.eq_ignore_ascii_case("import")
                     {
                         open_mub_modal = true;
@@ -168,6 +172,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
     CliArgs {
         theme,
         open_export_modal,
+        open_render_queue,
         open_mub_modal,
         open_preferences,
         preview,

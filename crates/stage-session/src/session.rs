@@ -5,18 +5,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crossbeam_channel::{Receiver, unbounded};
 use glam::Vec3;
 use parking_lot::Mutex;
 use stage_assets::{PlayerSkinBank, TextureAtlas};
-use stage_encode::{
-    EncoderCapabilityReport, ExportJobConfig, ExportProgress, ExportStatus, ResolvedBackend,
-    VideoExporter,
-};
+use stage_encode::EncoderCapabilityReport;
 use stage_render::{
     AtlasUpload, ChunkMeshUpload, EntityRenderInstance, EntityVisualKind, MeshBufferData, MeshKind,
     PlayerSkinUpload, RenderFrameParams, StageRenderer, build_camera_gizmos,
@@ -32,8 +28,8 @@ use tracing::{info, warn};
 use crate::live_preview::LivePreview;
 use crate::live_world::LiveWorld;
 use crate::loader::{LoadedScene, SceneAssets, SceneLoad};
-use crate::offscreen_scene::{FrameAdjustments, FrameSampling, OffscreenScene};
 use crate::still::{CachedAssets, StillJob};
+use crate::video_export::ExportInput;
 use stage_types::RenderMode;
 
 /// Converts `stage_assets::TextureAtlas` into `stage_render::AtlasUpload`.
@@ -337,12 +333,6 @@ fn spawn_encoder_probe(custom_ffmpeg_path: Option<String>) -> Receiver<EncoderCa
     rx
 }
 
-pub struct ActiveExportJob {
-    pub rx: Receiver<ExportProgress>,
-    pub cancel: Arc<AtomicBool>,
-    pub last_progress: ExportProgress,
-}
-
 pub struct SessionEngine {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -369,9 +359,6 @@ pub struct SessionEngine {
     last_frame_instant: Instant,
     smoothed_fps: f32,
     last_upload_ms: f32,
-
-    // Background export job handle
-    pub active_export: Option<ActiveExportJob>,
 }
 
 impl SessionEngine {
@@ -417,7 +404,6 @@ impl SessionEngine {
             last_frame_instant: Instant::now(),
             smoothed_fps: 120.0,
             last_upload_ms: 0.0,
-            active_export: None,
         }
     }
 
@@ -457,15 +443,6 @@ impl SessionEngine {
             return true;
         }
         self.world.as_ref().is_some_and(LiveWorld::active)
-    }
-
-    pub fn is_exporting(&self) -> bool {
-        self.active_export.as_ref().is_some_and(|job| {
-            matches!(
-                job.last_progress.status,
-                ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
-            )
-        })
     }
 
     /// Time spent draining GPU chunk uploads on the most recent frame (milliseconds).
@@ -557,31 +534,6 @@ impl SessionEngine {
     /// Starts a non-blocking background re-probe of FFmpeg and hardware encoders.
     pub fn reprobe_encoders_async(&mut self, custom_ffmpeg_path: Option<String>) {
         self.encoder_probe_rx = Some(spawn_encoder_probe(custom_ffmpeg_path));
-    }
-
-    fn ensure_capabilities_ready(&mut self) {
-        if let Some(rx) = self.encoder_probe_rx.take()
-            && let Ok(report) = rx.recv()
-        {
-            self.capabilities = report;
-            info!(
-                "Stage encoder probe: gpu={:?}, ffmpeg={} ({:?})",
-                self.capabilities.gpu_name,
-                self.capabilities.ffmpeg_path,
-                self.capabilities.ffmpeg_version
-            );
-        }
-    }
-
-    pub fn reprobe_encoders(&mut self, custom_ffmpeg_path: Option<&str>) {
-        self.encoder_probe_rx = None;
-        self.capabilities = crate::video_tools::probe(custom_ffmpeg_path);
-        info!(
-            "Re-probed encoders: gpu={:?}, ffmpeg={} ({:?})",
-            self.capabilities.gpu_name,
-            self.capabilities.ffmpeg_path,
-            self.capabilities.ffmpeg_version
-        );
     }
 
     /// Cycles through known player entities (local player + remote players) in the active replay,
@@ -1046,18 +998,6 @@ impl SessionEngine {
         }
     }
 
-    /// Polls any in-flight real video export thread for live progress + preview frames.
-    pub fn poll_export(&mut self) -> Option<ExportProgress> {
-        let mut latest = None;
-        if let Some(job) = &mut self.active_export {
-            while let Ok(p) = job.rx.try_recv() {
-                job.last_progress = p.clone();
-                latest = Some(p);
-            }
-        }
-        latest
-    }
-
     /// The loaded block textures, when they are the ones that `project` uses.
     pub fn cached_assets(&self, project: &StageProject) -> CachedAssets {
         self.assets
@@ -1082,119 +1022,13 @@ impl SessionEngine {
         )
     }
 
-    /// Launches a real offscreen headless `wgpu` + `stage-encode` FFmpeg video export job!
-    pub fn start_real_export(
-        &mut self,
-        project: &StageProject,
-        custom_ffmpeg_path: Option<String>,
-    ) -> Result<()> {
-        self.ensure_capabilities_ready();
-        let project_clone = project.clone();
-        let caps_clone = self.capabilities.clone();
-        let cached_assets = self.cached_assets(project);
-        let skins = self.skin_bank.clone();
-
-        let total_frames = (project.timeline.target_duration_secs
-            * project.export.fps.max(1) as f64)
-            .round()
-            .max(1.0) as u64;
-
-        let job_cfg = ExportJobConfig {
-            settings: project.export.clone(),
-            total_frames,
-            peak_nits: project.look.peak_nits,
-            tonemapper: project.look.tonemapper,
-            contrast: project.look.contrast,
-            vanilla: project.look.style == stage_types::VisualStyle::Vanilla,
-            custom_ffmpeg_path,
-        };
-
-        let (tx, rx) = unbounded();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_worker = Arc::clone(&cancel);
-
-        let initial_progress = ExportProgress {
-            frame: 0,
-            total_frames,
-            fps: 0.0,
-            eta_secs: 0.0,
-            encoder_name: String::new(),
-            backend: ResolvedBackend::Software,
-            status: ExportStatus::Preparing,
-            preview_rgba: None,
-        };
-
-        std::thread::Builder::new()
-            .name("stage-video-export".into())
-            .spawn(move || {
-                let run = || -> Result<()> {
-                    let mut scene = OffscreenScene::new(&project_clone, cached_assets, skins)?;
-                    let mut exporter = VideoExporter::begin(
-                        &scene.gpu.device,
-                        &job_cfg,
-                        &caps_clone,
-                        Some(tx.clone()),
-                        Arc::clone(&cancel_worker),
-                    )?;
-                    let (w, h) = exporter.dimensions();
-                    let fps = project_clone.export.fps.max(1) as f64;
-                    let sampling = FrameSampling::for_export(&project_clone.export);
-                    let cancelled = || cancel_worker.load(Ordering::Relaxed);
-
-                    for f in 0..total_frames {
-                        if cancelled() {
-                            break;
-                        }
-                        let Some(frame) = scene.prepare_frame(
-                            &project_clone,
-                            f as f64 / fps,
-                            FrameAdjustments::default(),
-                            sampling,
-                            cancelled,
-                        )?
-                        else {
-                            break;
-                        };
-                        let hdr_tex = scene.renderer.render_offscreen_hdr(
-                            &scene.gpu.device,
-                            &scene.gpu.queue,
-                            w,
-                            h,
-                            &frame,
-                        );
-                        exporter.submit_hdr_frame(&scene.gpu.device, &scene.gpu.queue, hdr_tex)?;
-                    }
-
-                    exporter.finish(&scene.gpu.device)?;
-                    Ok(())
-                };
-
-                if let Err(err) = run() {
-                    let _ = tx.send(ExportProgress {
-                        frame: 0,
-                        total_frames,
-                        fps: 0.0,
-                        eta_secs: 0.0,
-                        encoder_name: String::new(),
-                        backend: ResolvedBackend::Unavailable,
-                        status: ExportStatus::Failed(format!("{err:#}")),
-                        preview_rgba: None,
-                    });
-                }
-            })
-            .context("Failed to spawn export worker thread")?;
-
-        self.active_export = Some(ActiveExportJob {
-            rx,
-            cancel,
-            last_progress: initial_progress,
-        });
-        Ok(())
-    }
-
-    pub fn cancel_export(&mut self) {
-        if let Some(job) = &self.active_export {
-            job.cancel.store(true, Ordering::Relaxed);
+    /// What the render queue can reuse for an export of `project`.
+    pub fn export_input(&self, project: &StageProject, ffmpeg: Option<String>) -> ExportInput {
+        ExportInput {
+            assets: self.cached_assets(project),
+            skins: self.skin_bank.clone(),
+            encoders: (!self.is_probing_encoders()).then(|| self.capabilities.clone()),
+            ffmpeg,
         }
     }
 }

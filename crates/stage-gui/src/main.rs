@@ -8,6 +8,7 @@ mod final_preview;
 mod layout;
 mod loading;
 mod preferences;
+mod queue;
 mod startup;
 mod toolbar;
 mod updates;
@@ -21,10 +22,10 @@ use final_preview::FinalPreview;
 use layout::{PanelId, Workspace};
 use loading::{Loading, SceneInputs};
 use preferences::PreferenceStore;
+use queue::QueueView;
 use toolbar::side_strip;
 
 use eframe::egui::{self, Margin, Stroke, Vec2};
-use stage_encode::ExportStatus;
 use stage_session::{SceneAssets, SessionEngine};
 use stage_types::{
     ClipSourceKind, FlashbackClipRef, MubSessionSummary, PreviewMode, RenderMode,
@@ -77,6 +78,7 @@ struct StageApp {
     updater: updates::Updater,
     show_export_modal: bool,
     export_state: ExportModalState,
+    render: QueueView,
     show_mub_modal: bool,
     mub_modal_state: MubImportModalState,
     show_minimap: bool,
@@ -174,6 +176,7 @@ impl StageApp {
             updater: updates::Updater::default(),
             show_export_modal: cli.open_export_modal,
             export_state: ExportModalState::default(),
+            render: QueueView::new(cli.open_render_queue),
             show_mub_modal: cli.open_mub_modal,
             mub_modal_state: MubImportModalState::default(),
             show_minimap: false,
@@ -766,6 +769,9 @@ impl StageApp {
                 if i.key_pressed(egui::Key::E) {
                     self.show_export_modal = true;
                 }
+                if i.key_pressed(egui::Key::R) {
+                    self.render.open = !self.render.open;
+                }
                 if i.key_pressed(egui::Key::Comma) {
                     self.show_preferences = true;
                 }
@@ -917,6 +923,7 @@ impl StageApp {
     }
 
     fn shutdown(&mut self) {
+        self.render.queue.shut_down();
         if let Some(eng) = &mut self.session {
             eng.renderer.lock().detach_path_tracer();
         }
@@ -956,30 +963,7 @@ impl eframe::App for StageApp {
         // Poll non-blocking background UI tasks (MUB scan, encoder probe, pack reload)
         self.poll_background_tasks(ctx);
 
-        // Poll background video export progress + live preview frames
-        if let Some(eng) = &mut self.session {
-            if let Some(prog) = eng.poll_export() {
-                if let Some((pw, ph, ref rgba)) = prog.preview_rgba {
-                    self.export_state
-                        .update_preview_frame(ctx, pw, ph, rgba, prog.frame);
-                }
-                if matches!(
-                    prog.status,
-                    ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
-                ) {
-                    ctx.request_repaint();
-                } else if prog.status == ExportStatus::Completed {
-                    self.status_notice = Some("Video export completed!".into());
-                }
-            } else if eng.active_export.as_ref().is_some_and(|j| {
-                matches!(
-                    j.last_progress.status,
-                    ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
-                )
-            }) {
-                ctx.request_repaint();
-            }
-        }
+        self.poll_render_queue(ctx);
 
         let palette = Palette::for_preset(self.theme);
         theme::paint_dot_grid_backdrop(ctx, &palette);
@@ -989,11 +973,7 @@ impl eframe::App for StageApp {
         }
         self.handle_shortcuts(ctx);
 
-        let exporting = self
-            .session
-            .as_ref()
-            .is_some_and(SessionEngine::is_exporting);
-        if self.playing && !exporting {
+        if self.playing {
             let dt = f64::from(ctx.input(|i| i.stable_dt).clamp(0.0, 0.25));
             let next = self.project.timeline.playhead_secs + dt;
             let dur = self.project.timeline.target_duration_secs.max(1.0);
@@ -1286,10 +1266,6 @@ impl eframe::App for StageApp {
             .as_ref()
             .filter(|session| !session.is_probing_encoders())
             .map(|session| &session.capabilities);
-        let live_prog = self
-            .session
-            .as_ref()
-            .and_then(|s| s.active_export.as_ref().map(|j| &j.last_progress));
         if let Some(exp_act) = show_export_modal(
             ctx,
             &palette,
@@ -1297,28 +1273,9 @@ impl eframe::App for StageApp {
             &mut self.show_export_modal,
             &mut self.export_state,
             caps,
-            live_prog,
         ) {
             match exp_act {
-                ExportModalAction::StartRender => {
-                    if let Some(eng) = &mut self.session {
-                        let custom_ff = self.export_state.custom_ffmpeg_path.clone();
-                        match eng.start_real_export(&self.project, custom_ff) {
-                            Ok(()) => {
-                                self.status_notice = Some("Video export started".into());
-                                ctx.request_repaint();
-                            }
-                            Err(e) => {
-                                self.status_notice = Some(format!("Export failed: {e}"));
-                            }
-                        }
-                    }
-                }
-                ExportModalAction::CancelRender => {
-                    if let Some(eng) = &mut self.session {
-                        eng.cancel_export();
-                    }
-                }
+                ExportModalAction::Add => self.queue_export(),
                 ExportModalAction::ReprobeEncoders(custom_path) => {
                     self.reprobe_encoders_async(custom_path);
                 }
@@ -1371,17 +1328,17 @@ impl eframe::App for StageApp {
                 .session
                 .as_ref()
                 .is_some_and(SessionEngine::is_probing_encoders);
-        let preview_pending = !exporting
-            && self
-                .session
-                .as_ref()
-                .is_some_and(SessionEngine::preview_pending);
+        let preview_pending = self
+            .session
+            .as_ref()
+            .is_some_and(SessionEngine::preview_pending);
         if bg_active || preview_pending {
             ctx.request_repaint();
         }
 
         self.observe_edits(ctx);
         self.updater.show(ctx);
+        self.show_render_queue(ctx, &palette);
         self.show_preferences_window(ctx, &palette);
         self.sync_preferences(ctx);
 

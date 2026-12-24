@@ -1,12 +1,8 @@
-//! Export dialog: output settings, encoder choice and render progress.
+//! Export dialog: output settings and encoder choice.
 
-use eframe::egui::{
-    self, Color32, ColorImage, Pos2, Rect, RichText, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Vec2,
-};
+use eframe::egui::{self, Color32, RichText, Vec2};
 use stage_encode::{
-    EncoderCapabilityReport, ExportJobConfig, ExportProgress, ExportStatus, ResolvedBackend,
-    build_ffmpeg_command, select_encoder,
+    EncoderCapabilityReport, ExportJobConfig, ResolvedBackend, build_ffmpeg_command, select_encoder,
 };
 use stage_types::{
     EncodeBackend, HdrMode, RenderMode, ResolutionPreset, StageProject, VideoCodec,
@@ -36,9 +32,6 @@ pub struct ExportModalState {
     cache_key: Option<EncoderCacheKey>,
     cached_badge: (String, Color32, Color32),
     cached_cmd_preview: String,
-    pub preview_texture: Option<TextureHandle>,
-    pub preview_dims: (u32, u32),
-    pub preview_frame_idx: u64,
 }
 
 impl ExportModalState {
@@ -46,36 +39,11 @@ impl ExportModalState {
         self.probe_generation = self.probe_generation.wrapping_add(1);
         self.cache_key = None;
     }
-
-    pub fn update_preview_frame(
-        &mut self,
-        ctx: &egui::Context,
-        w: u32,
-        h: u32,
-        rgba: &[u8],
-        frame_idx: u64,
-    ) {
-        if w == 0 || h == 0 || rgba.len() < (w as usize * h as usize * 4) {
-            return;
-        }
-        let img = ColorImage::from_rgba_unmultiplied(
-            [w as usize, h as usize],
-            &rgba[..(w as usize * h as usize * 4)],
-        );
-        if let Some(tex) = &mut self.preview_texture {
-            tex.set(img, TextureOptions::LINEAR);
-        } else {
-            self.preview_texture =
-                Some(ctx.load_texture("stage_export_live_preview", img, TextureOptions::LINEAR));
-        }
-        self.preview_dims = (w, h);
-        self.preview_frame_idx = frame_idx;
-    }
 }
 
 pub enum ExportModalAction {
-    StartRender,
-    CancelRender,
+    /// Add the project to the render queue.
+    Add,
     ReprobeEncoders(Option<String>),
 }
 
@@ -150,39 +118,22 @@ pub fn show_export_modal(
     open: &mut bool,
     state: &mut ExportModalState,
     caps: Option<&EncoderCapabilityReport>,
-    live_progress: Option<&ExportProgress>,
 ) -> Option<ExportModalAction> {
     if !*open {
         return None;
     }
     let mut action = None;
-    let mut start = None;
-    let running = live_progress.is_some_and(|progress| is_running(&progress.status));
-    let keep_open = theme::dialog(
+    let mut add = false;
+    let summary = summary(project);
+    *open = theme::dialog(
         ctx,
         palette,
         "stage_export",
         "Export video",
-        860.0,
+        660.0,
         |ui| {
             update_encoder_cache(project, state, caps, palette);
-            let width = ui.available_width();
-            if width >= 700.0 {
-                let monitor = 290.0;
-                ui.horizontal_top(|ui| {
-                    column(ui, width - monitor - 18.0, |ui| {
-                        export_settings(ui, palette, project, state, caps, &mut action);
-                    });
-                    ui.add_space(8.0);
-                    column(ui, monitor, |ui| {
-                        export_monitor(ui, palette, project, state, live_progress);
-                    });
-                });
-            } else {
-                export_settings(ui, palette, project, state, caps, &mut action);
-                ui.add_space(8.0);
-                export_monitor(ui, palette, project, state, live_progress);
-            }
+            export_settings(ui, palette, project, state, caps, &mut action);
             ui.add_space(6.0);
             output_row(ui, palette, project);
             egui::CollapsingHeader::new("FFmpeg command")
@@ -193,34 +144,32 @@ pub fn show_export_modal(
         },
         |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                start = Some(if running {
-                    theme::term_button(ui, palette, "Cancel render", ButtonTone::Danger).clicked()
-                } else {
-                    theme::term_button(ui, palette, "Start render", ButtonTone::Cta).clicked()
+                add = theme::term_button(ui, palette, "Add to render queue", ButtonTone::Cta)
+                    .on_hover_text("Renders the project as it is now while you keep editing")
+                    .clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let text = RichText::new(summary).size(11.0).color(palette.ink_dim);
+                    ui.add(egui::Label::new(text).truncate());
                 });
             });
         },
     );
-    if start == Some(true) {
-        action = Some(if running {
-            ExportModalAction::CancelRender
-        } else {
-            ExportModalAction::StartRender
-        });
+    if add {
+        action = Some(ExportModalAction::Add);
     }
-    *open = keep_open;
     action
 }
 
-fn column(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, 0.0),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.set_width(width);
-            add(ui);
-        },
-    );
+fn summary(project: &StageProject) -> String {
+    let (width, height) = project.export.dimensions();
+    let size = project
+        .export
+        .estimated_file_size_mb(project.timeline.target_duration_secs);
+    format!(
+        "{width} × {height}, {} fps · {} frames · about {size:.0} MB",
+        project.export.fps,
+        total_frames(project)
+    )
 }
 
 fn total_frames(project: &StageProject) -> u64 {
@@ -520,99 +469,6 @@ fn terrain_settings(ui: &mut egui::Ui, palette: &Palette, world: &mut WorldRende
     ui.checkbox(&mut world.distant_horizons_lods, "Simplify distant terrain");
 }
 
-fn is_running(status: &ExportStatus) -> bool {
-    matches!(
-        status,
-        ExportStatus::Preparing | ExportStatus::Encoding | ExportStatus::Finalizing
-    )
-}
-
-fn export_monitor(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    project: &StageProject,
-    state: &ExportModalState,
-    progress: Option<&ExportProgress>,
-) {
-    let width = ui.available_width().min(420.0);
-    let height = (width * 9.0 / 16.0).round();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-    let radius = theme::radius(ui);
-    let painter = ui.painter();
-    painter.rect_filled(rect, radius, palette.bg);
-    if let Some(texture) = &state.preview_texture {
-        let (w, h) = state.preview_dims;
-        painter.image(
-            texture.id(),
-            fit_aspect_rect(rect.shrink(1.0), w.max(1) as f32 / h.max(1) as f32),
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    } else {
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "Frames appear here while rendering",
-            egui::FontId::proportional(11.0),
-            palette.ink_muted,
-        );
-    }
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0_f32, palette.border_hi),
-        StrokeKind::Inside,
-    );
-    ui.add_space(4.0);
-    let (w, h) = project.export.dimensions();
-    let frames = total_frames(project);
-    note(
-        ui,
-        format!("{w} × {h}, {} fps, {frames} frames", project.export.fps),
-        palette.ink,
-    );
-    note(
-        ui,
-        format!(
-            "About {:.0} MB · {} · peak {:.0} nits",
-            project
-                .export
-                .estimated_file_size_mb(project.timeline.target_duration_secs),
-            project.export.hdr_mode.short_badge(),
-            project.look.peak_nits
-        ),
-        palette.ink_dim,
-    );
-    let Some(progress) = progress else {
-        return;
-    };
-    ui.add_space(6.0);
-    let (text, color) = match &progress.status {
-        ExportStatus::Preparing => ("Preparing the scene".to_owned(), palette.focus),
-        ExportStatus::Encoding => (
-            format!("Rendering with {}", progress.encoder_name),
-            palette.focus,
-        ),
-        ExportStatus::Finalizing => ("Finishing the file".to_owned(), palette.focus),
-        ExportStatus::Completed => ("Export finished".to_owned(), palette.mr),
-        ExportStatus::Cancelled => ("Export cancelled".to_owned(), palette.ink_dim),
-        ExportStatus::Failed(error) => (format!("Export failed: {error}"), palette.danger),
-    };
-    ui.label(RichText::new(text).size(11.0).color(color));
-    if is_running(&progress.status) {
-        let fraction = progress.frame as f32 / progress.total_frames.max(1) as f32;
-        let label = format!("{}/{}", progress.frame, progress.total_frames);
-        theme::progress_bar(ui, palette, Some(fraction), &label, color, width, 18.0);
-        if progress.fps > 0.0 {
-            note(
-                ui,
-                format!("{:.1} fps, {:.0} s left", progress.fps, progress.eta_secs),
-                palette.ink_dim,
-            );
-        }
-    }
-}
-
 fn output_row(ui: &mut egui::Ui, palette: &Palette, project: &mut StageProject) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -634,18 +490,6 @@ fn output_row(ui: &mut egui::Ui, palette: &Palette, project: &mut StageProject) 
             });
         });
     });
-}
-
-fn fit_aspect_rect(bounds: Rect, target_aspect: f32) -> Rect {
-    let bw = bounds.width().max(1.0);
-    let bh = bounds.height().max(1.0);
-    let cur = bw / bh;
-    let (w, h) = if cur > target_aspect {
-        (bh * target_aspect, bh)
-    } else {
-        (bw, bw / target_aspect)
-    };
-    Rect::from_center_size(bounds.center(), Vec2::new(w, h))
 }
 
 fn live_capability_badge(

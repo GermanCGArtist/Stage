@@ -3615,6 +3615,8 @@ dependencies = [
  "crossbeam-channel",
  "glam",
  "parking_lot",
+ "serde",
+ "serde_json",
  "sha2",
  "stage-assets",
  "stage-encode",
