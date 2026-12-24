@@ -21,6 +21,9 @@ jobs:
     name: Build & Test (macos-15)
     runs-on: macos-15
     timeout-minutes: 45
+    env:
+      # Same as release.yml, so newer system classes stay optional at launch.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
