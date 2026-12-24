@@ -1,7 +1,7 @@
 //! Renders the skies Stage can show into one picture, with the rasterizer on the left and, when
 //! built with `optix-cuda`, the path tracer on the right.
 //!
-//! `cargo run -p stage-nvidia --features optix-cuda --example sky_gallery -- sky.png [name]`
+//! `cargo run -p stage-nvidia --features optix-cuda --example sky_gallery -- sky.png [name [width]]`
 
 use std::time::Instant;
 
@@ -14,9 +14,6 @@ use stage_render::{
 use stage_types::{
     CameraPose, LookPresetKind, LookSettings, RenderMode, SkyPreset, SkySettings, VisualStyle,
 };
-
-const WIDTH: u32 = 640;
-const HEIGHT: u32 = 360;
 
 struct Scene {
     name: &'static str,
@@ -159,24 +156,26 @@ fn frame(scene: &Scene, mode: RenderMode) -> RenderFrameParams {
     }
 }
 
-fn place(sheet: &mut image::RgbImage, pixels: &[u8], x: u32, y: u32) -> f32 {
+fn place(sheet: &mut image::RgbImage, pixels: &[u8], (x, y): (u32, u32), width: u32) -> f32 {
     let mut sum = 0.0;
     for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
         let index = index as u32;
         sum += pixel[..3].iter().map(|v| f32::from(*v)).sum::<f32>() / 3.0;
         sheet.put_pixel(
-            x + index % WIDTH,
-            y + index / WIDTH,
+            x + index % width,
+            y + index / width,
             image::Rgb([pixel[0], pixel[1], pixel[2]]),
         );
     }
-    sum / (WIDTH * HEIGHT) as f32
+    sum / (pixels.len() / 4) as f32
 }
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let path = args.next().unwrap_or_else(|| "sky.png".into());
     let only = args.next();
+    let width: u32 = args.next().map_or(Ok(640), |text| text.parse())?;
+    let height = width * 9 / 16;
     let scenes: Vec<_> = scenes()
         .into_iter()
         .filter(|scene| only.as_ref().is_none_or(|name| name == scene.name))
@@ -185,7 +184,7 @@ fn main() -> Result<()> {
     // Pairs of scenes share a row, so the sheet stays readable.
     let across = if scenes.len() > 1 { 2 } else { 1 };
     let rows = (scenes.len() as u32).div_ceil(across);
-    let mut sheet = image::RgbImage::new(WIDTH * columns * across, HEIGHT * rows);
+    let mut sheet = image::RgbImage::new(width * columns * across, height * rows);
 
     let ctx = HeadlessGpuContext::for_mode(RenderMode::Raster)?;
     let mut renderer = StageRenderer::new(&ctx.device, &ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
@@ -204,25 +203,32 @@ fn main() -> Result<()> {
         renderer.set_path_tracer(Some(Box::new(tracer)));
     }
 
-    let mut ring = GpuReadbackRing::new(&ctx.device, WIDTH, HEIGHT, PixelOutputFormat::Rgba8Sdr)?;
+    let mut ring = GpuReadbackRing::new(&ctx.device, width, height, PixelOutputFormat::Rgba8Sdr)?;
     for (index, scene) in scenes.iter().enumerate() {
         let index = index as u32;
         let (x, y) = (
-            (index % across) * WIDTH * columns,
-            (index / across) * HEIGHT,
+            (index % across) * width * columns,
+            (index / across) * height,
         );
         print!("{:14}", scene.name);
         let modes = [RenderMode::Raster, RenderMode::PathTracing];
         for (column, mode) in modes.into_iter().take(columns as usize).enumerate() {
             let params = frame(scene, mode);
-            // The first picture pays for the buffers and is not timed.
-            renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, WIDTH, HEIGHT, &params);
-            ctx.device.poll(wgpu::Maintain::Wait);
-            let start = Instant::now();
+            // The first pictures pay for the buffers and wake the GPU up.
+            let count = if mode == RenderMode::Raster { 60 } else { 2 };
+            let mut millis: Vec<f32> = (0..count)
+                .map(|_| {
+                    let start = Instant::now();
+                    renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, width, height, &params);
+                    ctx.device.poll(wgpu::Maintain::Wait);
+                    start.elapsed().as_secs_f32() * 1000.0
+                })
+                .skip(count / 3)
+                .collect();
+            millis.sort_by(f32::total_cmp);
+            let millis = millis[millis.len() / 2];
             let texture =
-                renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, WIDTH, HEIGHT, &params);
-            ctx.device.poll(wgpu::Maintain::Wait);
-            let millis = start.elapsed().as_secs_f32() * 1000.0;
+                renderer.render_offscreen_hdr(&ctx.device, &ctx.queue, width, height, &params);
             // The same conversion as for exported stills.
             let look = &params.look;
             let conversion = ConversionParams {
@@ -233,7 +239,7 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             let pixels = ring.convert_and_read(&ctx.device, &ctx.queue, texture, conversion)?;
-            let mean = place(&mut sheet, &pixels, x + WIDTH * column as u32, y);
+            let mean = place(&mut sheet, &pixels, (x + width * column as u32, y), width);
             print!("  {mode:?} {millis:6.1} ms, mean {mean:5.1}");
         }
         println!();
