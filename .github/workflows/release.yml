@@ -179,6 +179,14 @@ jobs:
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash scripts/build_ffmpeg.sh target/bundled-ffmpeg
+      # MetalFX denoising needs the macOS 26 SDK, as in metal.yml.
+      - name: Select Xcode 26
+        run: |
+          xcode="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+      - name: Install the Metal compiler if Xcode came without it
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
