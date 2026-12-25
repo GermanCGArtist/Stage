@@ -3,6 +3,7 @@
 
 mod anvil;
 pub mod dh_lod;
+mod horizon;
 mod lighting;
 pub mod lod;
 pub mod manager;
@@ -38,7 +39,7 @@ mod tests {
 
     use super::*;
 
-    fn synthetic_registry() -> Arc<BlockRegistryVisuals> {
+    pub(crate) fn synthetic_registry() -> Arc<BlockRegistryVisuals> {
         // State 0: Air
         // State 1: Stone (opaque full cube, tile 2)
         // State 2: Water (translucent full cube, tile 3)

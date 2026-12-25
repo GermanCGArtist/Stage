@@ -20,6 +20,4 @@ crossbeam-channel.workspace = true
 stage-types = { path = "../stage-types" }
 stage-assets = { path = "../stage-assets" }
 stage-replay = { path = "../stage-replay" }
-
-[dev-dependencies]
 tempfile = "3"

@@ -152,5 +152,10 @@ fn a_program_without_the_token_is_turned_away() {
     assert_eq!(server.clients(), 0);
     drop(server);
     assert!(!file.exists());
-    assert!(TcpStream::connect(("127.0.0.1", descriptor.port)).is_err());
+    // The listening thread closes the port when it wakes up, which can be a moment later.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while TcpStream::connect(("127.0.0.1", descriptor.port)).is_ok() {
+        assert!(std::time::Instant::now() < deadline, "the port stays open");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }

@@ -276,6 +276,7 @@ fn lens_shift([right, up]: [f32; 2], focus: f32) -> Mat4 {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod lens_tests {
     use super::*;
 

@@ -250,7 +250,9 @@ impl StageApp {
         }
         if let Some(world_path) = cli.open_world {
             let attach = app.project_file_path.is_some() || !app.project.is_demo_project();
-            app.benchmark = cli.benchmark.map(benchmark::ViewportBench::new);
+            app.benchmark = cli
+                .benchmark
+                .map(|path| benchmark::ViewportBench::new(path, cli.benchmark_radius));
             app.open_world_folder(world_path, attach);
         }
 
@@ -303,8 +305,9 @@ impl StageApp {
             )
         };
         project.saved_world = Some(folder);
-        if self.benchmark.is_some() {
-            project.preview.world.render_distance_chunks = 64;
+        if let Some(bench) = &self.benchmark {
+            project.preview.world.render_distance_chunks = bench.radius;
+            project.preview.world.near_detail_chunks = 16.min(bench.radius);
             project.preview.mode = stage_types::PreviewMode::PathTracing;
         }
         self.open_project(project, save_path, !attach);

@@ -19,6 +19,7 @@ const MAX_NBT: usize = 16 * 1024 * 1024;
 const SECTOR: u64 = 4096;
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use std::io::Write;
 
@@ -205,6 +206,41 @@ mod tests {
         fs::write(root.join("level.dat"), enc.finish().unwrap()).unwrap();
     }
 
+    #[test]
+    fn distant_region_streams_without_decoded_columns_and_retires() {
+        let d = tempfile::tempdir().unwrap();
+        let mut decoder = ZlibDecoder::new(std::io::Cursor::new(payload(-320)));
+        let mut body = Vec::new();
+        decoder.read_to_end(&mut body).unwrap();
+        // Place stone under the first 2x2 probe (local x=1,z=1).
+        let start = body
+            .windows(8)
+            .position(|v| v == 16_u64.to_be_bytes())
+            .unwrap();
+        body[start + 8..start + 16].copy_from_slice(&16_u64.to_be_bytes());
+        write_single_chunk_region(&d.path().join("region"), -320, 0, 3, &body);
+        fs::write(d.path().join("region/r.10.0.mca"), []).unwrap();
+        let world = SavedWorld::open(d.path()).unwrap();
+        let version = world.version.clone();
+        let mut settings = stage_types::StageProject::demo_citadel().world;
+        settings.render_distance_chunks = 4000000;
+        settings.near_detail_chunks = 16;
+        settings.distant_horizons_lods = true;
+        let mut manager = crate::manager::WorldMeshManager::new(
+            crate::tests::synthetic_registry(),
+            settings.clone(),
+        );
+        manager.attach_saved_world(world, &version);
+        let batch = manager.flush_sync(Vec3::ZERO);
+        assert_eq!(manager.store().chunk_count(), 0);
+        assert_eq!(manager.loading_progress(), (1, 1));
+        assert_eq!(batch.uploads.len(), 1);
+        assert_eq!(batch.uploads[0].aabb_min[0], -5120.);
+        settings.render_distance_chunks = 256;
+        manager.update_settings(settings);
+        assert_eq!(manager.flush_sync(Vec3::ZERO).removals.len(), 1);
+        assert_eq!(manager.loading_progress(), (0, 0));
+    }
     fn write_single_chunk_region(
         region_dir: &Path,
         cx: i32,
@@ -443,7 +479,7 @@ mod tests {
 }
 
 pub struct SavedWorld {
-    regions: HashMap<ChunkKey, PathBuf>,
+    pub(crate) regions: HashMap<ChunkKey, PathBuf>,
     pub version: String,
     pub spawn: Vec3,
     default_sky: u8,
@@ -565,14 +601,23 @@ impl SavedWorld {
         states: &StateIds,
         files: &mut RegionFiles,
     ) -> Result<SavedChunk> {
+        let (cx, cz) = location.key;
+        let region = (cx.div_euclid(32), cz.div_euclid(32));
+        let path = &self.regions[&region];
+        self.read_from(location, states, path, files.open(region, path)?)
+    }
+    pub(crate) fn read_from(
+        &self,
+        location: ChunkLocation,
+        states: &StateIds,
+        path: &Path,
+        file: &mut (impl Read + Seek),
+    ) -> Result<SavedChunk> {
         let ChunkLocation {
             key: (cx, cz),
             sector,
             sectors,
         } = location;
-        let region = (cx.div_euclid(32), cz.div_euclid(32));
-        let path = &self.regions[&region];
-        let file = files.open(region, path)?;
         file.seek(SeekFrom::Start(u64::from(sector) * SECTOR))?;
         let mut header = [0; 5];
         file.read_exact(&mut header)?;
@@ -614,8 +659,8 @@ enum Candidate {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ChunkLocation {
     pub key: ChunkKey,
-    sector: u32,
-    sectors: u8,
+    pub(crate) sector: u32,
+    pub(crate) sectors: u8,
 }
 
 pub(crate) fn distance(a: ChunkKey, b: ChunkKey) -> u32 {
@@ -928,17 +973,15 @@ impl SavedChunk {
 
     pub fn get_light(&self, x: usize, y: i32, z: usize) -> (u8, u8) {
         let idx = voxel(x, y, z);
-        self.section(y).map_or_else(
-            || {
-                (
-                    0,
-                    if y >= self.non_air_bounds.1 {
-                        self.default_sky
-                    } else {
-                        0
-                    },
-                )
-            },
+        self.section(y).map_or(
+            (
+                0,
+                if y >= self.non_air_bounds.1 {
+                    self.default_sky
+                } else {
+                    0
+                },
+            ),
             |sec| (sec.block.at(idx), sec.sky.at(idx)),
         )
     }

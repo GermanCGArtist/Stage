@@ -586,6 +586,10 @@ static __device__ __forceinline__ void pack_ptr(void* ptr, uint32_t& i0, uint32_
     i1 = uint32_t(uptr & 0xffffffffu);
 }
 
+// The diagonal across the Java world border is about 85 million blocks.
+// OptiX bounds traversal to the resident scene, including region LOD meshes.
+static constexpr float WORLD_RAY_MAX = 1.0e8f;
+
 __device__ __forceinline__ float3 trace_shadow_transmittance(float3 origin, float3 dir, float tmax) {
     uint32_t tr_r = __float_as_uint(1.0f);
     uint32_t tr_g = __float_as_uint(1.0f);
@@ -730,7 +734,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                 ray_orig,
                 ray_dir,
                 (step == 0u) ? 1e-3f : 1e-4f,
-                1000.0f,
+                WORLD_RAY_MAX,
                 0.0f,
                 OptixVisibilityMask(0xff),
                 OPTIX_RAY_FLAG_NONE,
@@ -839,7 +843,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                     float3 hvec = normalize3(s_jitter - ray_dir);
                     float spec = powf(fmaxf(dot3(n, hvec), 0.0f), 128.0f);
                     if (spec > 1e-4f) {
-                        float3 sun_tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, 400.0f);
+                        float3 sun_tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, WORLD_RAY_MAX);
                         float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
                         float3 glint = sun_col * sun_tr * (spec * pt_params.sun_intensity * 1.1f);
                         float glint_max = (pt_params.dof_enabled != 0u) ? 16.0f : 4.0f;
@@ -898,7 +902,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                     float3 hvec = normalize3(s_jitter - ray_dir);
                     float spec = powf(fmaxf(dot3(n, hvec), 0.0f), 96.0f);
                     if (spec > 1e-4f) {
-                        float3 sun_tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, 400.0f);
+                        float3 sun_tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, WORLD_RAY_MAX);
                         float3 sun_col = f3(pt_params.sun_color[0], pt_params.sun_color[1], pt_params.sun_color[2]);
                         sample_rad = sample_rad + throughput * sun_col * sun_tr * (spec * pt_params.sun_intensity * 1.6f);
                     }
@@ -951,7 +955,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                 float3 s_jitter = sample_sun_cone(sun_dir, rng);
                 float ndl = dot3(n, s_jitter);
                 if (ndl > 0.0f) {
-                    float3 tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, 450.0f);
+                    float3 tr = trace_shadow_transmittance(offset_ray(pay.pos, geo_n), s_jitter, WORLD_RAY_MAX);
                     float cloud_tr = eval_cloud_transmittance(pay.pos, s_jitter);
                     float caustic_boost = 1.0f;
                     if (in_water && pt_params.caustics_strength > 0.001f) {
@@ -1089,7 +1093,7 @@ extern "C" __global__ void __raygen__pathtrace() {
                     float height_atten = expf(-fmaxf(p_s.y - 62.0f, 0.0f) * 0.032f);
                     float sigma = base_fog * height_atten;
                     if (sigma > 1e-6f) {
-                        float3 tr_sun = trace_shadow_transmittance(p_s, sun_dir, 300.0f);
+                        float3 tr_sun = trace_shadow_transmittance(p_s, sun_dir, WORLD_RAY_MAX);
                         float tr_cloud = eval_cloud_transmittance(p_s, sun_dir);
                         scatter = scatter + sun_col * tr_sun * (trans * sigma * dt * phase * tr_cloud * pt_params.sun_intensity * rain_att * sun_mix);
                         trans *= expf(-sigma * dt);

@@ -104,6 +104,12 @@ pub(crate) fn ui_world_section(
         theme::term_divider(ui, palette);
 
         group_label(ui, palette, "Terrain in the viewport");
+        if project.saved_world.is_some() && theme::term_button_compact(ui,palette,"Whole saved world",ButtonTone::Secondary).on_hover_text("Stream all generated regions with terrain LODs and 16 chunks of full detail. Large saves can exceed GPU memory.").clicked(){
+project.preview.world.render_distance_chunks=4_000_000;
+project.preview.world.near_detail_chunks=16;
+project.preview.world.distant_horizons_lods=true;
+changed=true;
+}
         egui::Grid::new("world_distance_grid")
             .num_columns(2)
             .spacing([8.0, 4.0])

@@ -3521,7 +3521,7 @@ dependencies = [
 
 [[package]]
 name = "stage-gui"
-version = "0.3.1"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -3613,7 +3613,7 @@ dependencies = [
 
 [[package]]
 name = "stage-resolve-worker"
-version = "0.3.1"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "glam",

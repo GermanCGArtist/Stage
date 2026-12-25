@@ -152,6 +152,7 @@ impl Drop for FaceJob {
 pub struct WorldMeshManager {
     face_queue: Option<crossbeam_channel::Sender<FaceJob>>,
     store: WorldStore,
+    horizon: crate::horizon::Horizon,
     saved_terrain: Option<SavedTerrain>,
     registry: Arc<BlockRegistryVisuals>,
     settings: WorldRenderSettings,
@@ -178,6 +179,7 @@ impl WorldMeshManager {
             face_queue: None,
             store,
             saved_terrain: None,
+            horizon: Default::default(),
             registry,
             settings,
             mesh_pool: build_mesh_pool(),
@@ -244,7 +246,7 @@ impl WorldMeshManager {
         // results while retaining tier records for correct GPU removal.
         self.in_flight.clear();
         self.completed = Arc::default();
-        self.store.mark_all_dirty();
+        self.invalidate_renderer();
         self.needs_full_scan = true;
     }
 
@@ -253,6 +255,7 @@ impl WorldMeshManager {
     pub fn insert_chunk(&mut self, chunk: DecodedChunk) -> bool {
         let changed = self.store.insert_chunk(chunk);
         if changed {
+            self.horizon.invalidate();
             self.needs_full_scan = true;
         }
         changed
@@ -285,6 +288,10 @@ impl WorldMeshManager {
     }
 
     fn after_frame_delta(&mut self, delta: &ReplayFrameDelta, had_dirty: usize) {
+        if delta.full_reset || !delta.unloaded_chunks.is_empty() || !delta.loaded_chunks.is_empty()
+        {
+            self.horizon.invalidate();
+        }
         if (delta.full_reset
             || !self.settings.keep_unloaded_chunks && !delta.unloaded_chunks.is_empty())
             && let Some(saved) = &mut self.saved_terrain
@@ -301,6 +308,7 @@ impl WorldMeshManager {
 
     /// Clears all chunks and queues GPU removals for every currently uploaded mesh.
     pub fn clear(&mut self) {
+        self.horizon.invalidate();
         if let Some(saved) = &mut self.saved_terrain {
             saved.invalidate();
         }
@@ -319,7 +327,53 @@ impl WorldMeshManager {
         self.needs_full_scan = true;
     }
 
+    pub fn invalidate_renderer(&mut self) {
+        self.store.mark_all_dirty();
+        self.horizon.invalidate();
+        self.needs_full_scan = true;
+    }
+    pub fn cached_regions(&self) -> usize {
+        self.horizon.hits()
+    }
+    fn decoded_radius(&self) -> u32 {
+        let radius = self.settings.render_distance_chunks.max(1);
+        if self.settings.distant_horizons_lods {
+            radius.min(self.settings.near_detail_chunks.max(1).saturating_add(1))
+        } else {
+            radius
+        }
+    }
+    fn stream_far(
+        &mut self,
+        center: (i32, i32),
+        out: &mut WorldMeshUpdates,
+        sync: bool,
+        drain: bool,
+    ) {
+        if let Some(saved) = &self.saved_terrain {
+            let view = (
+                center,
+                self.decoded_radius(),
+                self.settings.render_distance_chunks.max(1),
+            );
+            // If a small movement was deferred, start its scan before the live worker parks.
+            if drain {
+                self.horizon.drain(out, sync);
+            }
+            self.horizon.start(
+                view,
+                saved,
+                &self.store,
+                self.registry.clone(),
+                self.mesh_pool.clone(),
+            );
+            if sync {
+                self.horizon.drain(out, true);
+            }
+        }
+    }
     pub fn attach_saved_world(&mut self, world: SavedWorld, version: &str) {
+        self.horizon.invalidate();
         self.saved_terrain = Some(SavedTerrain::new(
             world,
             version,
@@ -335,7 +389,10 @@ impl WorldMeshManager {
             .as_ref()
             .map_or(loaded, SavedTerrain::target_chunks)
             .max(loaded);
-        (loaded, target)
+        (
+            loaded + self.horizon.count,
+            target + self.horizon.count + self.horizon.failed,
+        )
     }
 
     /// Returns total queued + in-flight background meshing jobs.
@@ -389,6 +446,7 @@ impl WorldMeshManager {
         self.saved_terrain
             .as_ref()
             .map_or(0, SavedTerrain::failed_chunks)
+            + self.horizon.failed
     }
 
     pub fn load_saved_world_sync(
@@ -397,18 +455,14 @@ impl WorldMeshManager {
         limit: usize,
         cancelled: impl Fn() -> bool,
     ) {
+        let radius = self.decoded_radius();
         if let Some(saved) = &mut self.saved_terrain {
             let center = (
                 (camera.x / 16.0).floor() as i32,
                 (camera.z / 16.0).floor() as i32,
             );
-            self.needs_full_scan |= saved.load_sync(
-                &mut self.store,
-                center,
-                self.settings.render_distance_chunks.max(1),
-                limit,
-                cancelled,
-            );
+            self.needs_full_scan |=
+                saved.load_sync(&mut self.store, center, radius, limit, cancelled);
         }
     }
 
@@ -426,13 +480,11 @@ impl WorldMeshManager {
         // 2. Enforce RAM budget + drain evictions
         let cam_cx = (camera_pos.x / 16.0).floor() as i32;
         let cam_cz = (camera_pos.z / 16.0).floor() as i32;
+        let radius = self.decoded_radius();
         if let Some(saved) = &mut self.saved_terrain {
-            self.needs_full_scan |= saved.poll(
-                &mut self.store,
-                (cam_cx, cam_cz),
-                self.settings.render_distance_chunks.max(1),
-            );
+            self.needs_full_scan |= saved.poll(&mut self.store, (cam_cx, cam_cz), radius);
         }
+        self.stream_far((cam_cx, cam_cz), &mut updates, false, max_dispatch > 0);
         let protected = i32::try_from(self.settings.near_detail_chunks)
             .unwrap_or(i32::MAX)
             .max(2);
@@ -501,6 +553,7 @@ impl WorldMeshManager {
 
         let cam_cx = (camera_pos.x / 16.0).floor() as i32;
         let cam_cz = (camera_pos.z / 16.0).floor() as i32;
+        self.stream_far((cam_cx, cam_cz), &mut updates, true, true);
         let protected = i32::try_from(self.settings.near_detail_chunks)
             .unwrap_or(i32::MAX)
             .max(2);
@@ -534,7 +587,8 @@ impl WorldMeshManager {
 
     /// Computes live world streaming, mesh count, and RAM/VRAM estimates.
     pub fn has_pending_work(&self) -> bool {
-        self.last_pending_count > 0
+        self.horizon.active()
+            || self.last_pending_count > 0
             || self
                 .saved_terrain
                 .as_ref()
@@ -546,7 +600,11 @@ impl WorldMeshManager {
 
     pub fn stats(&self) -> WorldStats {
         WorldStats {
-            loaded_chunks: self.store.chunk_count(),
+            loaded_chunks: self.store.chunk_count() + self.horizon.count,
+            lod_meshes: self.mesh_totals.lod_meshes + self.horizon.count,
+            total_vertices: self.mesh_totals.total_vertices + self.horizon.vertices,
+            total_indices: self.mesh_totals.total_indices + self.horizon.indices,
+            vram_estimated_bytes: self.mesh_totals.vram_estimated_bytes + self.horizon.bytes,
             pending_jobs: self.last_pending_count,
             in_flight_jobs: self.in_flight.len(),
             ram_used_bytes: self.store.total_ram_bytes(),

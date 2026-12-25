@@ -19,8 +19,9 @@ const CHANNEL_CAP: usize = 1024;
 const POLL_DRAIN_CAP: usize = 256;
 
 pub(crate) struct SavedTerrain {
-    world: Arc<SavedWorld>,
-    states: Arc<StateIds>,
+    pub(crate) world: Arc<SavedWorld>,
+    pub(crate) states: Arc<StateIds>,
+    pub(crate) cache_id: u64,
     pool: Arc<rayon::ThreadPool>,
     search: Option<Search>,
     pending: Option<Receiver<SavedChunk>>,
@@ -33,6 +34,7 @@ pub(crate) struct SavedTerrain {
 impl SavedTerrain {
     pub fn new(world: SavedWorld, version: &str, pool: Arc<rayon::ThreadPool>) -> Self {
         Self {
+            cache_id: crate::horizon::cache_id(version),
             world: Arc::new(world),
             states: Arc::new(StateIds::new(version)),
             pool,
