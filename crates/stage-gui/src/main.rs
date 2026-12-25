@@ -193,6 +193,11 @@ impl StageApp {
                 }
             }
         }
+        #[cfg(feature = "embree-cpu")]
+        if let Some(session) = &session {
+            progress("Initializing CPU path tracer");
+            stage_session::attach_cpu_path_tracer(&mut session.renderer.lock(), true);
+        }
 
         let preferences = PreferenceStore::load();
         let theme = cli.theme.unwrap_or_else(|| preferences.saved().theme());

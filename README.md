@@ -176,6 +176,8 @@ cargo build --locked --release -p stage-gui
 
 For the NVIDIA path tracer on Windows, install the CUDA Toolkit and OptiX SDK, then run `cargo run --locked --release -p stage-gui --features optix-cuda`. Close any running copy of the target executable before rebuilding it.
 
+The CPU path tracer needs no particular graphics card. Unpack [Embree 4](https://github.com/RenderKit/embree/releases), set `EMBREE_ROOT` to its folder, and build with `--features embree-cpu`. It has no denoiser, so use more samples than with OptiX. Stage uses it when no other path tracer is available. In a build with both, set `STAGE_PATH_TRACER=cpu` to choose it. The light pattern under water differs from OptiX because its random numbers depend on the processor. Keep `embree4.dll` and `tbb12.dll` next to the executable.
+
 On Windows, run `target\release\stage.exe`. Windows release builds statically link the MSVC CRT (`.cargo/config.toml`). A regular Cargo build uses an FFmpeg already installed on your system. To reproduce the bundled build, run `bash scripts/build_ffmpeg.sh target/bundled-ffmpeg` with the native compiler, CMake, Ninja, GNU Make, NASM, and pkg-config, then set `STAGE_BUNDLED_FFMPEG` to the absolute path of the resulting executable and pass `--features stage-session/bundled-ffmpeg` to Cargo.
 
 CI checks (`fmt`, strict Clippy with `-D warnings`, and locked workspace tests) live in [ci.yml](.github/workflows/ci.yml). Tag releases reuse warmed dependency caches from [release-cache.yml](.github/workflows/release-cache.yml) and cached FFmpeg bundles in [release.yml](.github/workflows/release.yml).

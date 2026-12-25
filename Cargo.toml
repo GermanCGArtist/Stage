@@ -20,6 +20,7 @@ members = [
     "crates/stage-resolve-worker",
     "crates/stage-nvidia",
     "crates/stage-metal",
+    "crates/stage-embree",
 ]
 
 [workspace.package]

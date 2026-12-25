@@ -3502,6 +3502,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-embree"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "cc",
+ "glam",
+ "half",
+ "rayon",
+ "stage-render",
+]
+
+[[package]]
 name = "stage-encode"
 version = "0.0.0"
 dependencies = [
@@ -3661,6 +3674,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "stage-assets",
+ "stage-embree",
  "stage-encode",
  "stage-metal",
  "stage-nvidia",

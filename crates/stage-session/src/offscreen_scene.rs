@@ -453,12 +453,17 @@ impl OffscreenScene {
         }
         #[cfg(all(
             not(feature = "optix-cuda"),
+            not(feature = "embree-cpu"),
             not(all(target_os = "macos", feature = "metal-pt"))
         ))]
         if project.look.renderer == RenderMode::PathTracing {
             tracing::warn!(
-                "Offscreen export requested PathTracing, but binary was built without `optix-cuda` or `metal-pt`. Using raster."
+                "Offscreen export requested PathTracing, but binary was built without `optix-cuda`, `metal-pt` or `embree-cpu`. Using raster."
             );
+        }
+        #[cfg(feature = "embree-cpu")]
+        if project.look.renderer == RenderMode::PathTracing {
+            crate::cpu_tracer::attach_cpu_path_tracer(&mut renderer, false);
         }
         renderer.set_vram_budget_mb(project.world.vram_budget_mb);
         renderer.set_shadow_resolution(&gpu.device, project.world.shadow_resolution);
@@ -992,5 +997,31 @@ mod tests {
         assert!((mean(&one) - mean(&many)).abs() < 3.0);
         assert!(roughness(&many) < roughness(&one) * 0.97);
         assert!(roughness(&blur) < roughness(&many) * 0.97);
+    }
+
+    #[cfg(feature = "embree-cpu")]
+    #[test]
+    fn exports_path_trace_without_a_supported_graphics_card() {
+        let mut project = StageProject::demo_citadel();
+        let mut shoot = |renderer| {
+            project.look.renderer = renderer;
+            if renderer == RenderMode::PathTracing {
+                let scene = OffscreenScene::new(&project, None, PlayerSkinBank::default()).ok()?;
+                assert!(scene.renderer.supports_path_tracing());
+            }
+            let skins = PlayerSkinBank::default();
+            let size = Some((320, 180));
+            crate::render_still(&project, None, skins, 5.0, size, || false, |_| {}).ok()?
+        };
+        let (Some(raster), Some(traced)) =
+            (shoot(RenderMode::Raster), shoot(RenderMode::PathTracing))
+        else {
+            eprintln!("Skipping: no graphics device");
+            return;
+        };
+        let mean =
+            |pixels: &[u8]| pixels.iter().map(|v| f64::from(*v)).sum::<f64>() / pixels.len() as f64;
+        assert!(raster.rgba != traced.rgba, "the export fell back to raster");
+        assert!(mean(&traced.rgba) > 80.0, "the picture is nearly black");
     }
 }

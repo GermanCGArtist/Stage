@@ -11,6 +11,7 @@ path = "src/bin/stage-mcp/main.rs"
 [features]
 default = []
 optix-cuda = ["stage-session/optix-cuda", "dep:stage-nvidia", "stage-nvidia/optix-cuda"]
+embree-cpu = ["stage-session/embree-cpu"]
 
 [dependencies]
 stage-types = { path = "../stage-types" }

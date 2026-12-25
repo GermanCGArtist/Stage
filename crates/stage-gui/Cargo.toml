@@ -12,6 +12,7 @@ path = "src/main.rs"
 default = []
 optix-cuda = ["dep:stage-nvidia", "stage-nvidia/optix-cuda", "stage-session/optix-cuda"]
 metal-pt = ["dep:stage-metal", "stage-metal/metal-pt", "stage-session/metal-pt"]
+embree-cpu = ["stage-session/embree-cpu"]
 
 [dependencies]
 stage-nvidia = { path = "../stage-nvidia", optional = true }

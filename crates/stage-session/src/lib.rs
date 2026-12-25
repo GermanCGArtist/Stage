@@ -1,6 +1,8 @@
 //! Headless Stage session engine, offscreen scene renderer, replay feeder,
 //! and bundled FFmpeg helper shared by `stage-gui` and `stage-resolve-worker`.
 
+#[cfg(feature = "embree-cpu")]
+mod cpu_tracer;
 mod live_faces;
 mod live_preview;
 mod live_world;
@@ -16,6 +18,8 @@ pub mod still;
 pub mod video_export;
 pub mod video_tools;
 
+#[cfg(feature = "embree-cpu")]
+pub use cpu_tracer::attach_cpu_path_tracer;
 pub use loader::{LoadEvent, LoadPhase, LoadedScene, SceneAssets, SceneLoad};
 pub use overlay::{Canvas, OverlayPainter};
 pub use recordings::{Reading, Recordings};

@@ -9,10 +9,12 @@ publish = false
 bundled-ffmpeg = ["dep:sha2"]
 optix-cuda = ["dep:stage-nvidia"]
 metal-pt = ["dep:stage-metal", "stage-metal/metal-pt"]
+embree-cpu = ["dep:stage-embree", "stage-embree/embree-cpu"]
 
 [dependencies]
 stage-nvidia = { path = "../stage-nvidia", optional = true }
 stage-metal = { path = "../stage-metal", optional = true }
+stage-embree = { path = "../stage-embree", optional = true }
 stage-types = { path = "../stage-types" }
 stage-replay = { path = "../stage-replay" }
 stage-assets = { path = "../stage-assets" }
