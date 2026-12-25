@@ -28,7 +28,7 @@ use crate::particles::{ParticleContext, build_particle_mesh_with_context};
 use crate::path_tracing::{
     PathTracerBackend, PathTracerConfig, PathTracerFrameParams, PathTracerStats,
 };
-use crate::pt_worker::{PtRenderRequest, PtWorker};
+use crate::pt_worker::{PtRenderRequest, PtUsage, PtWorker};
 use crate::ray_tracing::{self, RayScene};
 use crate::shaders::{
     FrameUniforms, PostBlurUniforms, ShadowPassUniforms, entity_shadow_wgsl, entity_wgsl,
@@ -2696,6 +2696,41 @@ impl StageRenderer {
 
     pub fn set_vram_budget_mb(&mut self, mb: u32) {
         self.arena.set_vram_budget_mb(mb);
+    }
+
+    /// Terrain memory of the attached path tracer.
+    pub fn pt_usage(&self) -> Option<PtUsage> {
+        self.pt_worker.as_ref().map(PtWorker::usage)
+    }
+
+    /// Converts the VRAM setting into a size of uploaded meshes that fits every given renderer.
+    pub fn mesh_budget_bytes(&self, backends: LiveBackends) -> usize {
+        let budget = self.arena.vram_budget_bytes();
+        // The arena drops chunks at its budget. Stay below while old and new detail overlap.
+        let raster = (budget / 20 * 17) as usize;
+        match self.pt_usage().filter(|_| backends.path_tracer) {
+            Some(usage) if backends.raster => usage.mesh_budget(budget).min(raster),
+            Some(usage) => usage.mesh_budget(budget),
+            None => raster,
+        }
+    }
+
+    /// Chunks the given renderers could not keep since the last call.
+    pub fn take_lost_chunks(&mut self, backends: LiveBackends) -> Vec<(i32, i32, MeshKind)> {
+        let mut lost = self.arena.take_evicted();
+        if let Some(worker) = self.pt_worker.as_ref().filter(|_| backends.path_tracer) {
+            // Path traced exports fill the arena only as a fallback. Restoring what it drops
+            // would mesh and upload the same chunks again for every frame.
+            if !backends.raster {
+                lost.clear();
+            }
+            for chunk in worker.take_lost() {
+                if !lost.contains(&chunk) {
+                    lost.push(chunk);
+                }
+            }
+        }
+        lost
     }
 
     /// Sets the width of each shadow cascade in texels, clamped to what the GPU supports.

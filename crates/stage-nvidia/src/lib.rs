@@ -276,6 +276,8 @@ pub const fn optix_cuda_enabled() -> bool {
 #[cfg(feature = "optix-cuda")]
 pub struct OptixPathTracer {
     ptr: *mut ffi::StageNvPtContext,
+    /// Upload buffers for the opaque, cutout and translucent layers.
+    faces: [stage_render::pt_faces::PtFaceMesh; 3],
 }
 
 #[cfg(feature = "optix-cuda")]
@@ -290,7 +292,10 @@ impl OptixPathTracer {
         let ptr =
             unsafe { ffi::nv_pt_create(ptx.as_ptr(), ptx.len(), err.as_mut_ptr(), err.len()) };
         anyhow::ensure!(!ptr.is_null(), "nv_pt_create failed: {}", err_str(&err));
-        Ok(Self { ptr })
+        Ok(Self {
+            ptr,
+            faces: Default::default(),
+        })
     }
 
     pub fn build_ias(&mut self) -> Result<()> {
@@ -395,24 +400,18 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
     }
 
     fn upsert_chunk(&mut self, upload: &stage_render::ChunkMeshUpload) -> Result<()> {
+        let layers = [&upload.opaque, &upload.cutout, &upload.translucent];
+        for (faces, mesh) in self.faces.iter_mut().zip(layers) {
+            faces.fill(mesh)?;
+        }
+        let views = self.faces.each_ref().map(|m| m.view());
         let mut err = [0u8; 512];
         let rc = unsafe {
             ffi::nv_pt_upsert_chunk(
                 self.ptr,
                 upload.cx,
                 upload.cz,
-                upload.opaque.vertices.as_ptr().cast(),
-                upload.opaque.vertices.len() as u32,
-                upload.opaque.indices.as_ptr(),
-                upload.opaque.indices.len() as u32,
-                upload.cutout.vertices.as_ptr().cast(),
-                upload.cutout.vertices.len() as u32,
-                upload.cutout.indices.as_ptr(),
-                upload.cutout.indices.len() as u32,
-                upload.translucent.vertices.as_ptr().cast(),
-                upload.translucent.vertices.len() as u32,
-                upload.translucent.indices.as_ptr(),
-                upload.translucent.indices.len() as u32,
+                views.as_ptr(),
                 err.as_mut_ptr(),
                 err.len(),
             )
@@ -427,6 +426,12 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
 
     fn clear_chunks(&mut self) {
         unsafe { ffi::nv_pt_clear_chunks(self.ptr) };
+    }
+
+    fn memory(&mut self) -> Option<stage_render::path_tracing::PtMemory> {
+        let mut m = stage_render::path_tracing::PtMemory::default();
+        let rc = unsafe { ffi::nv_pt_memory(self.ptr, &mut m.geometry_bytes, &mut m.free_bytes) };
+        (rc == 0).then_some(m)
     }
 
     fn render_frame(
@@ -530,6 +535,32 @@ mod pt_tests {
         AtlasUpload, ChunkMeshUpload, MeshKind, PathTracerBackend, PathTracerConfig, TerrainVertex,
     };
     use std::time::Instant;
+
+    #[test]
+    fn memory_follows_chunk_uploads_and_removals() {
+        let mut pt = OptixPathTracer::new().expect("OptixPathTracer::new");
+        assert_eq!(pt.memory().unwrap().geometry_bytes, 0);
+        let chunks = stage_render::build_demo_citadel_chunks();
+        let mut faces = 0;
+        for chunk in &chunks {
+            pt.upsert_chunk(chunk).unwrap();
+            faces += [&chunk.opaque, &chunk.cutout, &chunk.translucent]
+                .map(|m| m.indices.len() / 6)
+                .iter()
+                .sum::<usize>();
+        }
+        let built = pt.memory().unwrap();
+        assert!(built.geometry_bytes >= (faces * 44) as u64);
+        assert!(built.free_bytes > 0);
+        // Finishing the builds compacts them.
+        pt.build_ias().unwrap();
+        let compacted = pt.memory().unwrap().geometry_bytes;
+        assert!(compacted < built.geometry_bytes && compacted >= (faces * 44) as u64);
+        pt.remove_chunk(chunks[0].cx, chunks[0].cz);
+        assert!(pt.memory().unwrap().geometry_bytes < compacted);
+        pt.clear_chunks();
+        assert_eq!(pt.memory().unwrap().geometry_bytes, 0);
+    }
 
     #[test]
     fn pt_renders_1255_chunks_with_emissives_and_progressive_transition() {
@@ -781,33 +812,6 @@ mod pt_tests {
             nonzero > out.len() / 2,
             "expected mostly non-zero pixels, got {nonzero}/{}",
             out.len()
-        );
-    }
-}
-
-#[cfg(test)]
-#[path = "wgsl_to_cuda.rs"]
-mod wgsl_to_cuda;
-
-#[cfg(test)]
-mod sky_translation_tests {
-    use super::wgsl_to_cuda::wgsl_to_cuda;
-
-    #[test]
-    fn nothing_of_the_sky_shader_is_left_untranslated() {
-        let cuda = wgsl_to_cuda(include_str!("../../stage-render/src/sky.wgsl"));
-        for left in ["fn ", "let ", "var ", "vec", "f32", "i32", "frame.", "->"] {
-            let found = cuda.lines().find(|line| {
-                line.match_indices(left).any(|(at, _)| {
-                    !line[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                })
-            });
-            assert_eq!(found, None, "{left}");
-        }
-        assert!(cuda.contains("SKY_FN v3 full_sky(v3 ray, float pixel,"));
-        assert_eq!(
-            wgsl_to_cuda("    let a = frame.sky[12 + i * 2].xyz * 1e-6;").trim(),
-            "const auto a = frame_sky(12 + i * 2).xyz() * 1e-6f;"
         );
     }
 }

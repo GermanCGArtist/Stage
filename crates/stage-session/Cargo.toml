@@ -8,9 +8,11 @@ publish = false
 [features]
 bundled-ffmpeg = ["dep:sha2"]
 optix-cuda = ["dep:stage-nvidia"]
+metal-pt = ["dep:stage-metal", "stage-metal/metal-pt"]
 
 [dependencies]
 stage-nvidia = { path = "../stage-nvidia", optional = true }
+stage-metal = { path = "../stage-metal", optional = true }
 stage-types = { path = "../stage-types" }
 stage-replay = { path = "../stage-replay" }
 stage-assets = { path = "../stage-assets" }

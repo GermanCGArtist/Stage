@@ -1,25 +1,8 @@
 #pragma once
 
-#include <stdint.h>
+#include "pt/pt_types.h"
 
 // Shared ABI between path_tracer.cu (PTX) and path_tracer_bridge.cpp (host).
-
-struct PtTerrainVertex {
-    float pos[3];
-    uint32_t normal_ao_light;
-    float uv_tile[3];
-    uint32_t tint_emissive;
-};
-
-// Matches stage_render::entities::EntityVertex (60 bytes).
-struct PtEntityVertex {
-    float pos[3];
-    float normal[3];
-    float uv[2];
-    float color[4];
-    uint32_t skin_layer;
-    float light[2]; // only for the raster renderer
-};
 
 struct PtEmissiveTri {
     float v0[3];
@@ -32,8 +15,8 @@ struct PtEmissiveTri {
 };
 
 struct PtHitGroupData {
-    const PtTerrainVertex* vertices;
-    const uint32_t* indices;
+    const PtFace* faces;     // terrain layers
+    const uint32_t* indices; // entities
     const PtEntityVertex* entity_verts;
     uint32_t layer; // 0 = opaque, 1 = cutout, 2 = translucent, 3 = entity
     uint32_t pad;
@@ -72,71 +55,5 @@ struct PtLaunchParams {
     float emissive_total_power;
 
     // Camera matrices (column-major, matching glam::Mat4)
-    float inv_view_proj[16];
-    float prev_view_proj[16];
-    float prev_inv_view_proj[16];
-    float camera_pos[3];
-    float time_secs;
-    float prev_camera_pos[3];
-    float sun_intensity;
-
-    // Sky / Sun / Weather
-    float sun_dir[3];
-    float weather_rain;
-    float sun_color[3];
-    float fog_density;
-    float sky_zenith[3];
-    float exposure_ev;
-    float sky_horizon[3];
-    float water_reflection;
-    float water_caustics;
-    uint32_t vanilla;
-
-    // Clouds / Volumetric Fog / Caustics
-    float cloud_coverage;
-    float cloud_density;
-    float caustics_strength;
-    uint32_t volumetric_fog_steps;
-
-    // DoF / Motion Blur / Adaptive Sampling
-    uint32_t dof_enabled;
-    float dof_f_stop;
-    float dof_focal_distance;
-    uint32_t dof_aperture_blades;
-    uint32_t adaptive_sampling;
-    float adaptive_threshold;
-    float motion_blur_shutter;
-    uint32_t accum_samples;
-
-    // Weather / Waves / Wind
-    uint32_t weather_kind;
-    float weather_intensity;
-    float wetness;
-    float puddle_coverage;
-    float wave_height;
-    float wave_choppiness;
-    float wave_speed;
-    float wind_strength;
-    float wind_direction_deg;
-    float wind_gustiness;
-
-    // Light mixer multipliers
-    float light_mix[12];
-
-    // Rows of stage_render::sky, four values each
-    float sky[80];
-
-    // Sampling & denoiser dimensions
-    uint32_t render_width;
-    uint32_t render_height;
-    uint32_t spp;
-    uint32_t max_bounces;
-    uint32_t frame_index;
-    uint32_t reset_history;
+    PT_FRAME_FIELDS
 };
-
-// Material flag bits matching stage_render::types
-static constexpr uint32_t PT_MAT_WATER   = 1u << 0;
-static constexpr uint32_t PT_MAT_FOLIAGE = 1u << 1;
-static constexpr uint32_t PT_MAT_LOD     = 1u << 2;
-static constexpr uint32_t PT_MAT_GLASS   = 1u << 3;

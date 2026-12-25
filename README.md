@@ -90,7 +90,7 @@ For an end-to-end OptiX measurement, use the native viewport benchmark on Window
 cargo run --locked --release -p stage-gui --features optix-cuda -- --world "$env:STAGE_BENCH_WORLD" --benchmark-radius 256 --benchmark-viewport target/viewport.json
 ```
 
-This opens a real window at radius 256 with a 16-chunk full-detail ring. Omitting `--benchmark-radius` selects 64 chunks. For a populated test radius, run `python scripts/viewport_stress.py` once and use `--world target/viewport-stress`. This creates about 1.3 GiB of synthetic Anvil data. Use a fresh cache folder for a cold run and reuse it for a warm run. Timing starts when the save opens, after graphics initialization. The report records the first path-traced preview, when streaming drains, and when the viewport displays the final scene revision. The window closes after a framebuffer readback. Only timings and counters are saved. Compare runs with `success=true`, matching chunk counts and matching viewport sizes. The final frame is the first sample of the loaded scene, before progressive refinement. Worker and UI timings overlap.
+This opens a real window at radius 256 with a 16-chunk full-detail ring. Omitting `--benchmark-radius` selects 64 chunks. For a populated test radius, run `python scripts/viewport_stress.py` once and use `--world target/viewport-stress`. This creates about 1.3 GiB of synthetic Anvil data. Use a fresh cache folder for a cold run and reuse it for a warm run. Timing starts when the save opens, after graphics initialization. The report records the first path-traced preview, when streaming drains, and when the viewport displays the final scene revision. The window closes after a framebuffer readback. Only timings and counters are saved. Compare runs with `success=true`, matching chunk counts and matching viewport sizes. The final frame is the first sample of the loaded scene, before progressive refinement. Worker and UI timings overlap. `--benchmark-vram <MB>` sets the VRAM limit of the run, and `terrain_mb` reports what the terrain used.
 
 The viewport keeps terrain geometry on the active rendering backend. Switching between path tracing and raster or hybrid ray tracing rebuilds meshes from resident columns in the background. The version badge and `stage --version --verbose` include a Git revision when built from a checkout.
 
@@ -148,6 +148,23 @@ Stage is organized as 18 Rust crates in one workspace.
 - **Core libraries** include `stage-types`, `stage-edit` (shared editing commands and undo), `stage-replay`, `stage-assets`, `stage-world`, `stage-render`, `stage-nvidia`, `stage-encode`, `stage-session`, and `stage-automation`.
 - **UI libraries (`version = "0.0.0"`):** `stage-ui` (theme & shared widgets), `stage-ui-timeline`, `stage-ui-viewport`, `stage-ui-inspector`, `stage-ui-left-rail`, `stage-ui-modals`.
 - **Binaries (`version.workspace = true`):** `stage-gui` (`stage`) and `stage-resolve-worker`. `stage-automation` also builds `stage-mcp`.
+
+### GPU memory limit
+
+The VRAM setting in the world inspector limits the terrain on the GPU. The path tracer also keeps 512 MB of the device free for render targets and the denoiser. When the loaded world does not fit, Stage lowers its detail: distant terrain becomes coarser first and the full-detail ring shrinks toward the camera. With LODs turned off it shortens the view instead. Detail returns in the viewport when the limit grows or the camera reaches lighter terrain. An export only ever lowers detail, so it cannot flicker between two levels.
+
+### Path tracing backends
+
+The path tracer has one shared core in `crates/stage-render/native/pt`. It holds the sampling, materials, sky, water, fog and bounce loop. `stage-nvidia` (OptiX) and `stage-metal` include it and add only ray tracing calls, memory and denoising. Change the look in the core, so every backend gets it.
+
+To check that a core change leaves the picture alone, save reference frames before it and compare afterwards on the same NVIDIA GPU.
+
+```powershell
+$env:STAGE_PT_DUMP = "$PWD/target/pt-reference"
+cargo test --locked -p stage-nvidia --features optix-cuda --test pt_reference -- --nocapture
+```
+
+Then make the change, unset `STAGE_PT_DUMP`, set `STAGE_PT_COMPARE` to the same folder and run the test again.
 
 ## Build from source
 

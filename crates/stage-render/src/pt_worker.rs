@@ -7,9 +7,10 @@
 //! 3. Stale queued renders are coalesced automatically when sliders/camera move.
 //! 4. `shutdown()` cleanly flushes and joins the thread before teardown.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -19,7 +20,12 @@ use crate::entities::EntityVertex;
 use crate::path_tracing::{
     EntityUpload, PathTracerBackend, PathTracerConfig, PathTracerFrameParams, PathTracerStats,
 };
-use crate::types::{AtlasUpload, ChunkMeshUpload};
+use crate::types::{AtlasUpload, ChunkMeshUpload, MeshKind};
+
+/// Kept free for render targets, the denoiser and acceleration structure builds.
+const RESERVE_BYTES: u64 = 512 << 20;
+/// Device bytes per uploaded mesh byte, until enough terrain is loaded to measure it.
+const DEFAULT_RATIO: f64 = 0.6;
 
 /// A single asynchronous path-trace render job sent to the background worker.
 pub struct PtRenderRequest {
@@ -69,10 +75,89 @@ struct Work {
     frames: AtomicUsize,
 }
 
+/// What the terrain occupies on the GPU, published by the worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PtUsage {
+    pub geometry_bytes: u64,
+    /// Size of the same terrain as uploaded meshes (`ChunkMeshUpload::mesh_bytes`).
+    pub mesh_bytes: u64,
+    /// Terrain may grow to this size before other GPU users run out of memory.
+    pub available_bytes: Option<u64>,
+}
+
+impl PtUsage {
+    /// Largest total mesh size that keeps the terrain within `budget` and within what the
+    /// device has left.
+    pub fn mesh_budget(&self, budget: u64) -> usize {
+        // Too little terrain gives no useful ratio. Real worlds measured close to this one.
+        let ratio = if self.mesh_bytes >= 64 << 20 && self.geometry_bytes > 0 {
+            self.geometry_bytes as f64 / self.mesh_bytes as f64
+        } else {
+            DEFAULT_RATIO
+        };
+        let budget = budget.min(self.available_bytes.unwrap_or(u64::MAX));
+        ((budget as f64 / ratio) as usize).max(64 << 20)
+    }
+}
+
+type LostChunks = Vec<(i32, i32, MeshKind)>;
+
+/// Tracks terrain sizes on the worker thread.
+#[derive(Default)]
+struct Ledger {
+    sizes: HashMap<(i32, i32), usize>,
+    mesh_bytes: usize,
+    /// Set by a failed allocation: the free memory reported by the driver was too optimistic.
+    cap: Option<u64>,
+}
+
+impl Ledger {
+    fn set(&mut self, key: (i32, i32), bytes: usize) {
+        let old = if bytes == 0 {
+            self.sizes.remove(&key)
+        } else {
+            self.sizes.insert(key, bytes)
+        };
+        self.mesh_bytes = self.mesh_bytes + bytes - old.unwrap_or(0);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Returns true if a failed upload was caused by full memory.
+    fn upload_failed(&mut self, backend: &mut dyn PathTracerBackend) -> bool {
+        let Some(m) = backend.memory().filter(|m| m.free_bytes < RESERVE_BYTES) else {
+            return false;
+        };
+        let cap = m.geometry_bytes / 10 * 9;
+        self.cap = Some(self.cap.map_or(cap, |old| old.min(cap)));
+        true
+    }
+
+    fn usage(&mut self, backend: &mut dyn PathTracerBackend) -> PtUsage {
+        let memory = backend.memory();
+        if memory.is_some_and(|m| m.free_bytes > 2 * RESERVE_BYTES) {
+            self.cap = None;
+        }
+        PtUsage {
+            geometry_bytes: memory.map_or(0, |m| m.geometry_bytes),
+            mesh_bytes: self.mesh_bytes as u64,
+            available_bytes: memory.map(|m| {
+                (m.geometry_bytes + m.free_bytes)
+                    .saturating_sub(RESERVE_BYTES)
+                    .min(self.cap.unwrap_or(u64::MAX))
+            }),
+        }
+    }
+}
+
 /// Handle to the dedicated background path-tracer worker thread.
 pub struct PtWorker {
     work: Arc<Work>,
     queued_bytes: Arc<AtomicUsize>,
+    usage: Arc<Mutex<PtUsage>>,
+    lost: Arc<Mutex<LostChunks>>,
     tx: Option<Sender<PtCommand>>,
     rx: Receiver<PtRenderResult>,
     handle: Option<JoinHandle<()>>,
@@ -88,9 +173,14 @@ impl PtWorker {
         let work = Arc::new(Work::default());
         let stats = Arc::clone(&work);
         let pending = Arc::clone(&queued_bytes);
+        let usage = Arc::new(Mutex::new(PtUsage::default()));
+        let lost = Arc::new(Mutex::new(LostChunks::new()));
+        let (shared_usage, shared_lost) = (Arc::clone(&usage), Arc::clone(&lost));
         let handle = std::thread::Builder::new()
             .name("stage-pt-worker".to_string())
             .spawn(move || {
+                let mut ledger = Ledger::default();
+                *shared_usage.lock().unwrap() = ledger.usage(&mut *backend);
                 let mut entities_cleared = true;
                 let mut reusable_buf: Vec<u16> = Vec::new();
 
@@ -108,9 +198,21 @@ impl PtWorker {
                             }
                             PtCommand::UpsertChunk(upload) => {
                                 let start = Instant::now();
-                                if let Err(err) = backend.upsert_chunk(&upload) {
-                                    stats.failures.fetch_add(1, Ordering::Relaxed);
-                                    tracing::warn!("Path tracer chunk upload failed: {err:#}");
+                                let key = (upload.cx, upload.cz);
+                                match backend.upsert_chunk(&upload) {
+                                    Ok(()) => ledger.set(key, upload.mesh_bytes()),
+                                    Err(err) => {
+                                        ledger.set(key, 0);
+                                        if ledger.upload_failed(&mut *backend) {
+                                            shared_lost.lock().unwrap().push((
+                                                upload.cx,
+                                                upload.cz,
+                                                upload.kind,
+                                            ));
+                                        }
+                                        stats.failures.fetch_add(1, Ordering::Relaxed);
+                                        tracing::warn!("Path tracer chunk upload failed: {err:#}");
+                                    }
                                 }
                                 stats.chunks.fetch_add(1, Ordering::Relaxed);
                                 stats.upload_us.fetch_add(
@@ -121,9 +223,12 @@ impl PtWorker {
                             }
                             PtCommand::RemoveChunk(cx, cz) => {
                                 backend.remove_chunk(cx, cz);
+                                ledger.set((cx, cz), 0);
                             }
                             PtCommand::ClearChunks => {
                                 backend.clear_chunks();
+                                ledger.clear();
+                                shared_lost.lock().unwrap().clear();
                                 backend.clear_entities();
                                 entities_cleared = true;
                             }
@@ -213,9 +318,13 @@ impl PtWorker {
                             },
                         };
 
+                        // Publish first: an export reads the usage right after its frame.
+                        *shared_usage.lock().unwrap() = ledger.usage(&mut *backend);
                         if res_tx.send(out).is_err() {
                             break;
                         }
+                    } else {
+                        *shared_usage.lock().unwrap() = ledger.usage(&mut *backend);
                     }
                 }
 
@@ -229,6 +338,8 @@ impl PtWorker {
         Self {
             work,
             queued_bytes,
+            usage,
+            lost,
             tx: Some(cmd_tx),
             rx: res_rx,
             handle: Some(handle),
@@ -249,6 +360,15 @@ impl PtWorker {
                 self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
             }
         }
+    }
+
+    pub fn usage(&self) -> PtUsage {
+        *self.usage.lock().unwrap()
+    }
+
+    /// Chunks dropped because GPU memory was full, since the last call.
+    pub fn take_lost(&self) -> LostChunks {
+        std::mem::take(&mut *self.lost.lock().unwrap())
     }
 
     pub fn profile(&self) -> [usize; 5] {
@@ -342,5 +462,103 @@ impl PtWorker {
 impl Drop for PtWorker {
     fn drop(&mut self) {
         self.shutdown_inner();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::path_tracing::PtMemory;
+
+    struct Fake {
+        used: u64,
+        capacity: u64,
+        chunks: HashMap<(i32, i32), u64>,
+    }
+
+    impl PathTracerBackend for Fake {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn upload_atlas(&mut self, _: &AtlasUpload) -> Result<()> {
+            Ok(())
+        }
+        fn upsert_chunk(&mut self, upload: &ChunkMeshUpload) -> Result<()> {
+            self.remove_chunk(upload.cx, upload.cz);
+            let bytes = 400 << 20;
+            anyhow::ensure!(self.used + bytes <= self.capacity, "out of memory");
+            self.used += bytes;
+            self.chunks.insert((upload.cx, upload.cz), bytes);
+            Ok(())
+        }
+        fn remove_chunk(&mut self, cx: i32, cz: i32) {
+            self.used -= self.chunks.remove(&(cx, cz)).unwrap_or(0);
+        }
+        fn clear_chunks(&mut self) {
+            self.chunks.clear();
+            self.used = 0;
+        }
+        fn memory(&mut self) -> Option<PtMemory> {
+            Some(PtMemory {
+                geometry_bytes: self.used,
+                free_bytes: self.capacity - self.used,
+            })
+        }
+        fn render_frame(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: &PathTracerFrameParams,
+            _: &PathTracerConfig,
+            _: &mut [u16],
+        ) -> Result<PathTracerStats> {
+            anyhow::bail!("not used")
+        }
+    }
+
+    #[test]
+    fn full_memory_reports_the_lost_chunk_and_lowers_the_budget() {
+        let worker = PtWorker::spawn(Box::new(Fake {
+            used: 0,
+            capacity: 1 << 30,
+            chunks: HashMap::new(),
+        }));
+        for cx in 0..3 {
+            worker.upsert_chunk(ChunkMeshUpload {
+                cx,
+                cz: 0,
+                kind: MeshKind::Full,
+                aabb_min: [0.0; 3],
+                aabb_max: [16.0; 3],
+                opaque: Default::default(),
+                cutout: Default::default(),
+                translucent: Default::default(),
+            });
+        }
+        let wait = |f: &dyn Fn(PtUsage) -> bool| {
+            let start = Instant::now();
+            while !f(worker.usage()) {
+                assert!(start.elapsed().as_secs() < 10, "{:?}", worker.usage());
+                std::thread::yield_now();
+            }
+        };
+        let two = 800 << 20;
+        wait(&|u| u.geometry_bytes == two && u.available_bytes.is_some_and(|a| a < two));
+        assert_eq!(worker.take_lost(), [(2, 0, MeshKind::Full)]);
+        assert!(worker.take_lost().is_empty());
+        worker.clear_chunks();
+        // The whole device minus the reserve is usable again.
+        wait(&|u| u.geometry_bytes == 0 && u.available_bytes == Some(512 << 20));
+    }
+
+    #[test]
+    fn budget_uses_the_measured_ratio_and_the_smaller_limit() {
+        let usage = PtUsage {
+            geometry_bytes: 1 << 30,
+            mesh_bytes: 2 << 30,
+            available_bytes: Some(3 << 30),
+        };
+        assert_eq!(usage.mesh_budget(2 << 30), 4 << 30);
+        assert_eq!(usage.mesh_budget(8 << 30), 6 << 30);
     }
 }

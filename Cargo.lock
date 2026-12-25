@@ -3540,6 +3540,7 @@ dependencies = [
  "stage-automation",
  "stage-edit",
  "stage-encode",
+ "stage-metal",
  "stage-nvidia",
  "stage-render",
  "stage-replay",
@@ -3556,6 +3557,21 @@ dependencies = [
  "tracing-subscriber",
  "wgpu",
  "zip",
+]
+
+[[package]]
+name = "stage-metal"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "cc",
+ "glam",
+ "hashbrown 0.15.5",
+ "image",
+ "stage-render",
+ "stage-types",
+ "tracing",
 ]
 
 [[package]]
@@ -3583,6 +3599,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "glam",
+ "half",
  "hashbrown 0.15.5",
  "image",
  "parking_lot",
@@ -3645,6 +3662,7 @@ dependencies = [
  "sha2",
  "stage-assets",
  "stage-encode",
+ "stage-metal",
  "stage-nvidia",
  "stage-render",
  "stage-replay",

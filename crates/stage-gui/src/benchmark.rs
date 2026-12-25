@@ -7,6 +7,7 @@ use stage_types::StageProject;
 
 pub struct ViewportBench {
     pub radius: u32,
+    pub vram_mb: Option<u32>,
     path: PathBuf,
     start: Instant,
     open_ms: u64,
@@ -20,10 +21,11 @@ pub struct ViewportBench {
 }
 
 impl ViewportBench {
-    pub fn new(path: PathBuf, radius: u32) -> Self {
+    pub fn new(path: PathBuf, radius: u32, vram_mb: Option<u32>) -> Self {
         Self {
             path,
             radius,
+            vram_mb,
             start: Instant::now(),
             open_ms: 0,
             drained: None,
@@ -102,6 +104,8 @@ impl ViewportBench {
                 "upload_ms":self.upload_ms, "peak_queue":self.peak_pending,
                 "peak_pt_mb":self.peak_pt >> 20, "pt_chunks":chunks, "pt_upload_errors":errors,
                 "pt_upload_ms":upload_us/1000, "pt_passes":rays, "pt_render_ms":render_us/1000,
+                "budget_mb":project.preview.world.vram_budget_mb, "terrain_mb":renderer.pt_usage().map(|u|u.geometry_bytes >> 20),
+                "mesh_mb":renderer.pt_usage().map(|u|u.mesh_bytes >> 20), "available_mb":renderer.pt_usage().and_then(|u|u.available_bytes).map(|b|b >> 20),
                 "size": stats.map(|s| [s.out_width,s.out_height]), "vram_mb":stats.map(|s|s.vram_used_bytes >> 20),
             });
             if let Err(e) = std::fs::write(&self.path, report.to_string()) {

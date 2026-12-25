@@ -1,7 +1,6 @@
-// The part of WGSL that the generated sky needs, see src/wgsl_to_cuda.rs. Include it after
-// `pt_params` and the vector helpers of the path tracer.
+// The part of WGSL that the generated sky needs, see src/wgsl_to_cpp.rs. pt_core.h includes it.
 #pragma once
-#define SKY_FN __device__ __forceinline__
+#define SKY_FN PT_FN
 
 namespace sky {
 
@@ -67,7 +66,7 @@ SKY_OPERATOR(*)
 SKY_OPERATOR(/)
 #undef SKY_OPERATOR
 SKY_FN v3 operator-(v3 a) { return v3(-a.x, -a.y, -a.z); }
-SKY_FN v3& operator+=(v3& a, v3 b) { a = a + b; return a; }
+SKY_FN void operator+=(PT_OUT(v3) a, v3 b) { a = a + b; }
 SKY_FN i3 operator+(i3 a, i3 b) { return i3(a.x + b.x, a.y + b.y, a.z + b.z); }
 SKY_FN u3 operator*(u3 a, uint32_t b) { return u3(a.x * b, a.y * b, a.z * b); }
 SKY_FN u3 operator+(u3 a, uint32_t b) { return u3(a.x + b, a.y + b, a.z + b); }
@@ -114,28 +113,28 @@ SKY_FN v3 cross(v3 a, v3 b) {
     return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
 }
 
-SKY_FN v4 frame_sky(int row) {
-    const float* r = pt_params.sky + row * 4;
+SKY_FN v4 frame_sky(PT_PARAMS launch, int row) {
+    const v4 r(launch.sky[row * 4], launch.sky[row * 4 + 1], launch.sky[row * 4 + 2], launch.sky[row * 4 + 3]);
     if (row == 1) {
         // The light mixer dims the sun apart from the sky.
-        const float gain = pt_params.light_mix[0] / fmaxf(pt_params.light_mix[1], 1e-3f);
-        return v4(r[0] * gain, r[1] * gain, r[2] * gain, r[3]);
+        const float gain = launch.light_mix[0] / fmaxf(launch.light_mix[1], 1e-3f);
+        return v4(r.x * gain, r.y * gain, r.z * gain, r.w);
     }
-    return v4(r[0], r[1], r[2], r[3]);
+    return r;
 }
-SKY_FN v4 frame_camera_pos_time() {
-    return v4(pt_params.camera_pos[0], pt_params.camera_pos[1], pt_params.camera_pos[2], pt_params.time_secs);
+SKY_FN v4 frame_camera_pos_time(PT_PARAMS launch) {
+    return v4(launch.camera_pos[0], launch.camera_pos[1], launch.camera_pos[2], launch.time_secs);
 }
-SKY_FN v4 frame_sky_zenith_rain() {
-    return v4(pt_params.sky_zenith[0], pt_params.sky_zenith[1], pt_params.sky_zenith[2],
-              clamp(pt_params.weather_rain, 0.0f, 1.0f));
+SKY_FN v4 frame_sky_zenith_rain(PT_PARAMS launch) {
+    return v4(launch.sky_zenith[0], launch.sky_zenith[1], launch.sky_zenith[2],
+              clamp(launch.weather_rain, 0.0f, 1.0f));
 }
-SKY_FN v4 frame_sky_horizon_fog() {
-    return v4(pt_params.sky_horizon[0], pt_params.sky_horizon[1], pt_params.sky_horizon[2], pt_params.fog_density);
+SKY_FN v4 frame_sky_horizon_fog(PT_PARAMS launch) {
+    return v4(launch.sky_horizon[0], launch.sky_horizon[1], launch.sky_horizon[2], launch.fog_density);
 }
-SKY_FN v4 frame_cloud_water() {
-    return v4(pt_params.cloud_coverage, pt_params.cloud_density, 0.0f, 0.0f);
+SKY_FN v4 frame_cloud_water(PT_PARAMS launch) {
+    return v4(launch.cloud_coverage, launch.cloud_density, 0.0f, 0.0f);
 }
-SKY_FN v4 frame_lens_style() { return v4(0.0f, 0.0f, float(pt_params.vanilla), 0.0f); }
+SKY_FN v4 frame_lens_style(PT_PARAMS launch) { return v4(0.0f, 0.0f, float(launch.vanilla), 0.0f); }
 
 }  // namespace sky

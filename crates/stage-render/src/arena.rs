@@ -386,6 +386,8 @@ pub struct ChunkGpuArena {
     trans_scratch: Vec<(f32, ChunkDrawRef)>,
     shadow_scratch: Vec<ChunkDrawRef>,
     evict_scratch: Vec<(bool, (i32, i32), f32)>,
+    /// Chunks dropped for the budget. Their owner has to upload them again.
+    evicted: Vec<(i32, i32, MeshKind)>,
 }
 
 impl ChunkGpuArena {
@@ -401,6 +403,7 @@ impl ChunkGpuArena {
             trans_scratch: Vec::with_capacity(512),
             shadow_scratch: Vec::with_capacity(256),
             evict_scratch: Vec::with_capacity(512),
+            evicted: Vec::new(),
         }
     }
 
@@ -411,6 +414,10 @@ impl ChunkGpuArena {
 
     pub fn set_vram_budget_mb(&mut self, mb: u32) {
         self.vram_budget_bytes = (mb.max(256) as u64) * 1024 * 1024;
+    }
+
+    pub fn take_evicted(&mut self) -> Vec<(i32, i32, MeshKind)> {
+        std::mem::take(&mut self.evicted)
     }
 
     pub fn vram_bytes(&self) -> u64 {
@@ -587,6 +594,7 @@ impl ChunkGpuArena {
         self.opaque_scratch.clear();
         self.trans_scratch.clear();
         self.shadow_scratch.clear();
+        self.evicted.clear();
         self.vram_bytes = 0;
     }
 
@@ -621,6 +629,7 @@ impl ChunkGpuArena {
             };
             if let Some(entry) = removed {
                 self.vram_bytes = self.vram_bytes.saturating_sub(entry.total_bytes);
+                self.evicted.push((entry.cx, entry.cz, entry.kind));
                 to_release.push(entry);
             }
         }

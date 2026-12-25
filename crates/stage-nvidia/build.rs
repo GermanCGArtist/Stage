@@ -2,21 +2,21 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[path = "src/wgsl_to_cuda.rs"]
-mod wgsl_to_cuda;
+#[path = "../stage-render/src/wgsl_to_cpp.rs"]
+mod wgsl_to_cpp;
 
 const SKY_WGSL: &str = "../stage-render/src/sky.wgsl";
 
 fn main() {
     println!("cargo:rerun-if-changed={SKY_WGSL}");
-    println!("cargo:rerun-if-changed=src/wgsl_to_cuda.rs");
-    println!("cargo:rerun-if-changed=native/sky_types.h");
+    println!("cargo:rerun-if-changed=../stage-render/src/wgsl_to_cpp.rs");
     println!("cargo:rerun-if-changed=native/nvidia_bridge.h");
     println!("cargo:rerun-if-changed=native/nvidia_bridge.cpp");
     println!("cargo:rerun-if-changed=native/ray_lighting.cu");
     println!("cargo:rerun-if-changed=native/colorspace.cu");
     println!("cargo:rerun-if-changed=native/path_tracer.h");
     println!("cargo:rerun-if-changed=native/path_tracer.cu");
+    println!("cargo:rerun-if-changed=../stage-render/native/pt");
     println!("cargo:rerun-if-changed=native/path_tracer_post.cu");
     println!("cargo:rerun-if-changed=native/path_tracer_bridge.cpp");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -87,7 +87,7 @@ fn main() {
     let sky = std::fs::read_to_string(SKY_WGSL).expect("the sky shader");
     std::fs::write(
         out_dir.join("sky_generated.h"),
-        wgsl_to_cuda::wgsl_to_cuda(&sky),
+        wgsl_to_cpp::wgsl_to_cpp(&sky),
     )
     .expect("write the translated sky");
 
@@ -100,6 +100,7 @@ fn main() {
         "--use_fast_math".into(),
         "-std=c++17".into(),
         "-Inative".into(),
+        "-I../stage-render/native".into(),
         format!("-I{}", out_dir.display()),
         format!("-I{}", cuda_include.display()),
         format!("-I{}", optix_include.display()),
@@ -165,7 +166,8 @@ fn main() {
         .object(&pt_post_obj)
         .include(&cuda_include)
         .include(&optix_include)
-        .include("native");
+        .include("native")
+        .include("../stage-render/native");
     if cfg!(windows) {
         build
             .define("NOMINMAX", None)

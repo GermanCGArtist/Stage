@@ -7,8 +7,8 @@ use stage_assets::{
     load_player_skins_from_packs,
 };
 use stage_render::{
-    EntityRenderInstance, HeadlessGpuContext, RenderFrameParams, ShutterMoment, StageRenderer,
-    build_demo_citadel_chunks,
+    EntityRenderInstance, HeadlessGpuContext, LiveBackends, RenderFrameParams, ShutterMoment,
+    StageRenderer, build_demo_citadel_chunks,
 };
 use stage_replay::{EntitySnapshot, VirtualTimelinePlayer};
 use stage_types::{
@@ -437,10 +437,27 @@ impl OffscreenScene {
                 }
             }
         }
-        #[cfg(not(feature = "optix-cuda"))]
+        #[cfg(all(not(feature = "optix-cuda"), target_os = "macos", feature = "metal-pt"))]
+        if project.look.renderer == RenderMode::PathTracing {
+            match stage_metal::MetalPathTracer::new() {
+                Ok(pt) => {
+                    tracing::info!("Attached Metal path tracer to offscreen renderer.");
+                    renderer.set_path_tracer(Some(Box::new(pt)));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Offscreen Metal path tracer unavailable ({err:#}). Falling back to raster."
+                    );
+                }
+            }
+        }
+        #[cfg(all(
+            not(feature = "optix-cuda"),
+            not(all(target_os = "macos", feature = "metal-pt"))
+        ))]
         if project.look.renderer == RenderMode::PathTracing {
             tracing::warn!(
-                "Offscreen export requested PathTracing, but binary was built without `optix-cuda`. Using raster."
+                "Offscreen export requested PathTracing, but binary was built without `optix-cuda` or `metal-pt`. Using raster."
             );
         }
         renderer.set_vram_budget_mb(project.world.vram_budget_mb);
@@ -625,6 +642,24 @@ impl OffscreenScene {
                 .load_saved_world_sync(camera.position, usize::MAX, &cancelled);
             if cancelled() {
                 return Ok(None);
+            }
+            let path_tracing = project.look.renderer == RenderMode::PathTracing
+                && self.renderer.supports_path_tracing();
+            let backends = LiveBackends {
+                raster: !path_tracing,
+                path_tracer: path_tracing,
+            };
+            replay
+                .world
+                .set_mesh_budget(self.renderer.mesh_budget_bytes(backends));
+            let lost: Vec<_> = self
+                .renderer
+                .take_lost_chunks(backends)
+                .into_iter()
+                .map(|(cx, cz, kind)| (cx, cz, crate::session::world_mesh_kind(kind)))
+                .collect();
+            if !lost.is_empty() {
+                replay.world.restore_meshes(&lost);
             }
             let updates = replay.world.flush_sync(camera.position);
             for (cx, cz, kind) in updates.removals {

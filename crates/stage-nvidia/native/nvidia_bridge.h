@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+struct PtFaceMeshView; // pt/pt_types.h
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -282,15 +284,16 @@ int32_t nv_pt_upsert_chunk(
     StageNvPtContext* ctx,
     int32_t cx,
     int32_t cz,
-    const void* opaque_verts, uint32_t opaque_vcount, const uint32_t* opaque_inds, uint32_t opaque_icount,
-    const void* cutout_verts, uint32_t cutout_vcount, const uint32_t* cutout_inds, uint32_t cutout_icount,
-    const void* trans_verts,  uint32_t trans_vcount,  const uint32_t* trans_inds,  uint32_t trans_icount,
+    const PtFaceMeshView* layers, // opaque, cutout, translucent
     char* err_buf,
     size_t err_cap);
 
 void nv_pt_remove_chunk(StageNvPtContext* ctx, int32_t cx, int32_t cz);
 
 void nv_pt_clear_chunks(StageNvPtContext* ctx);
+
+/// Device bytes held by chunk geometry, and device bytes still free. Returns 0 on success.
+int32_t nv_pt_memory(StageNvPtContext* ctx, uint64_t* out_geometry, uint64_t* out_free);
 
 int32_t nv_pt_build_ias(StageNvPtContext* ctx, char* err_buf, size_t err_cap);
 

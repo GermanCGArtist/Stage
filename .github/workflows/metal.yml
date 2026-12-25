@@ -1,0 +1,45 @@
+name: Metal path tracer
+
+# The normal checks build without metal-pt, so shader errors would only show up in a release.
+on:
+  push:
+    paths:
+      - 'crates/stage-metal/**'
+      - 'crates/stage-render/native/**'
+      - 'crates/stage-render/src/path_tracing.rs'
+      - '.github/workflows/metal.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  metal:
+    name: Build (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      # Same as release.yml, so newer system classes stay optional at launch.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # MetalFX denoising needs the macOS 26 SDK. The macos-26 runners are often all busy.
+      - name: Select Xcode 26
+        run: |
+          xcode="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+      - name: Install the Metal compiler if Xcode came without it
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Compile shaders and bridge
+        run: cargo clippy --locked -p stage-metal --features metal-pt --all-targets -- -D warnings
+      # GitHub's Macs have no ray tracing, so the render tests need a real one.
+      # Listing them still proves that the binary links and starts.
+      - name: Build tests and start the binary
+        run: cargo test --locked -p stage-metal --features metal-pt -- --list

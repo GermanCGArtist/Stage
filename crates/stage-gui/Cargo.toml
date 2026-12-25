@@ -11,9 +11,11 @@ path = "src/main.rs"
 [features]
 default = []
 optix-cuda = ["dep:stage-nvidia", "stage-nvidia/optix-cuda", "stage-session/optix-cuda"]
+metal-pt = ["dep:stage-metal", "stage-metal/metal-pt", "stage-session/metal-pt"]
 
 [dependencies]
 stage-nvidia = { path = "../stage-nvidia", optional = true }
+stage-metal = { path = "../stage-metal", optional = true }
 stage-types = { path = "../stage-types" }
 stage-edit = { path = "../stage-edit" }
 stage-automation = { path = "../stage-automation" }

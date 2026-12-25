@@ -42,6 +42,7 @@ pub(crate) struct CliArgs {
     pub open_project: Option<PathBuf>,
     pub benchmark: Option<PathBuf>,
     pub benchmark_radius: u32,
+    pub benchmark_vram_mb: Option<u32>,
     pub open_world: Option<PathBuf>,
     /// Fixed window size in points, for repeatable screenshots.
     pub window_size: Option<[f32; 2]>,
@@ -68,6 +69,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
     let mut open_project = None;
     let mut benchmark = None;
     let mut benchmark_radius = 64;
+    let mut benchmark_vram_mb = None;
     let mut open_world = None;
     let mut window_size = None;
     let mut ui_scale = None;
@@ -169,6 +171,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
                     .unwrap_or(64)
                     .max(1);
             }
+            "--benchmark-vram" => benchmark_vram_mb = args.next().and_then(|v| v.parse().ok()),
             "--benchmark-viewport" => benchmark = args.next().map(PathBuf::from),
             "--world" => {
                 open_world = args.next().map(PathBuf::from);
@@ -204,6 +207,7 @@ pub(crate) fn parse_cli_args() -> CliArgs {
         open_project,
         benchmark,
         benchmark_radius,
+        benchmark_vram_mb,
         open_world,
         window_size,
         ui_scale,

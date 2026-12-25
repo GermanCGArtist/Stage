@@ -8,6 +8,7 @@ struct Exchange {
     camera: Vec3,
     queued: usize,
     bytes: usize,
+    mesh_budget: Option<usize>,
     ready: Vec<WorldMeshUpdates>,
     stats: WorldStats,
     progress: (usize, usize),
@@ -29,6 +30,7 @@ impl LiveWorld {
             camera,
             queued: 0,
             bytes: 0,
+            mesh_budget: None,
             ready: Vec::new(),
             stats: world.stats(),
             progress: world.loading_progress(),
@@ -42,14 +44,17 @@ impl LiveWorld {
             .name("stage-world-scheduler".into())
             .spawn(move || {
                 loop {
-                    let (camera, queued, bytes) = {
+                    let (camera, queued, bytes, mesh_budget) = {
                         let state = shared.lock();
                         if state.shutdown {
                             break;
                         }
-                        (state.camera, state.queued, state.bytes)
+                        (state.camera, state.queued, state.bytes, state.mesh_budget)
                     };
                     let mut world = source.lock();
+                    if let Some(budget) = mesh_budget {
+                        world.set_mesh_budget(budget);
+                    }
                     let limit = (world.settings().ram_budget_mb as usize / 16).clamp(32, 256) << 20;
                     let slots = 1024usize.saturating_sub(queued + world.in_flight_jobs());
                     // Limit the overshoot from jobs whose mesh size is still unknown.
@@ -130,6 +135,18 @@ impl LiveWorld {
         }
         state.camera = camera;
         (state.stats, std::mem::take(&mut state.ready))
+    }
+
+    /// Sets the total mesh size the GPU can hold. Wakes the scheduler for real changes only.
+    pub fn set_mesh_budget(&self, bytes: usize) {
+        let mut state = self.exchange.lock();
+        if state
+            .mesh_budget
+            .is_none_or(|old| old.abs_diff(bytes) > old / 20)
+        {
+            state.mesh_budget = Some(bytes);
+            self.worker.thread().unpark();
+        }
     }
 
     // Account for batches produced concurrently while the viewport was uploading.

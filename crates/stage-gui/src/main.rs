@@ -164,6 +164,35 @@ impl StageApp {
                 }
             }
         }
+        #[cfg(all(not(feature = "optix-cuda"), target_os = "macos", feature = "metal-pt"))]
+        if let Some(session) = &session {
+            progress("Initializing Metal path tracer");
+            match stage_metal::MetalPathTracer::new() {
+                Ok(mut pt) => {
+                    let atlas = stage_render::AtlasUpload::default_procedural();
+                    if let Err(err) = stage_render::PathTracerBackend::upload_atlas(&mut pt, &atlas)
+                    {
+                        tracing::warn!("Metal path tracer atlas upload failed: {err:#}");
+                    }
+                    for chunk in stage_render::build_demo_citadel_chunks() {
+                        if let Err(err) =
+                            stage_render::PathTracerBackend::upsert_chunk(&mut pt, &chunk)
+                        {
+                            tracing::warn!("Metal path tracer demo chunk upload failed: {err:#}");
+                        }
+                    }
+                    if let Err(err) = pt.build_ias() {
+                        tracing::warn!("Metal path tracer IAS build failed: {err:#}");
+                    }
+                    let label = stage_render::PathTracerBackend::name(&pt).to_owned();
+                    session.renderer.lock().set_path_tracer(Some(Box::new(pt)));
+                    tracing::info!("{label} attached to live viewport");
+                }
+                Err(err) => {
+                    tracing::warn!("Metal path tracer unavailable: {err:#}");
+                }
+            }
+        }
 
         let preferences = PreferenceStore::load();
         let theme = cli.theme.unwrap_or_else(|| preferences.saved().theme());
@@ -250,9 +279,9 @@ impl StageApp {
         }
         if let Some(world_path) = cli.open_world {
             let attach = app.project_file_path.is_some() || !app.project.is_demo_project();
-            app.benchmark = cli
-                .benchmark
-                .map(|path| benchmark::ViewportBench::new(path, cli.benchmark_radius));
+            app.benchmark = cli.benchmark.map(|path| {
+                benchmark::ViewportBench::new(path, cli.benchmark_radius, cli.benchmark_vram_mb)
+            });
             app.open_world_folder(world_path, attach);
         }
 
@@ -308,6 +337,9 @@ impl StageApp {
         if let Some(bench) = &self.benchmark {
             project.preview.world.render_distance_chunks = bench.radius;
             project.preview.world.near_detail_chunks = 16.min(bench.radius);
+            if let Some(mb) = bench.vram_mb {
+                project.preview.world.vram_budget_mb = mb;
+            }
             project.preview.mode = stage_types::PreviewMode::PathTracing;
         }
         self.open_project(project, save_path, !attach);

@@ -60,6 +60,13 @@ pub fn convert_mesh_kind(kind: stage_world::MeshKind) -> MeshKind {
     }
 }
 
+pub(crate) fn world_mesh_kind(kind: MeshKind) -> stage_world::MeshKind {
+    match kind {
+        MeshKind::Full => stage_world::MeshKind::Full,
+        MeshKind::Lod(s) => stage_world::MeshKind::Lod(s),
+    }
+}
+
 /// Zero-overhead conversion from `stage_world::ChunkMeshUpload` to `stage_render::ChunkMeshUpload`
 /// (both use the exact locked 32-byte `TerrainVertex` layout).
 pub fn convert_chunk_upload(u: stage_world::ChunkMeshUpload) -> ChunkMeshUpload {
@@ -1019,14 +1026,26 @@ impl SessionEngine {
             }
             let backends = self.live.backends();
             let budget = project.preview.world.vram_budget_mb;
-            self.renderer.lock().set_vram_budget_mb(
-                // Both renderers keep a copy of the terrain on the graphics card.
-                if backends.raster && backends.path_tracer {
-                    budget / 2
-                } else {
-                    budget
-                },
-            );
+            let (budget, lost) = {
+                let mut r = self.renderer.lock();
+                r.set_vram_budget_mb(
+                    // Both renderers keep a copy of the terrain on the graphics card.
+                    if backends.raster && backends.path_tracer {
+                        budget / 2
+                    } else {
+                        budget
+                    },
+                );
+                (r.mesh_budget_bytes(backends), r.take_lost_chunks(backends))
+            };
+            world.set_mesh_budget(budget);
+            if !lost.is_empty() {
+                let lost: Vec<_> = lost
+                    .into_iter()
+                    .map(|(cx, cz, kind)| (cx, cz, world_mesh_kind(kind)))
+                    .collect();
+                world.edit(|w| w.restore_meshes(&lost));
+            }
             let (stats, batches) = world.poll(camera.position);
             polled_world_stats = Some(stats);
             for updates in batches {
@@ -1060,7 +1079,11 @@ impl SessionEngine {
                 1000.0 / self.smoothed_fps.max(1.0),
                 &project.preview.world,
             );
-            tel.vram_used_mb = ((r_stats.vram_bytes / (1024 * 1024)) as u32).max(tel.vram_used_mb);
+            let traced = self.renderer.lock().pt_usage();
+            tel.vram_used_mb = match traced.filter(|_| self.live.backends().path_tracer) {
+                Some(usage) => ((usage.geometry_bytes + r_stats.vram_bytes) >> 20) as u32,
+                None => ((r_stats.vram_bytes >> 20) as u32).max(tel.vram_used_mb),
+            };
             project.telemetry = tel;
         } else {
             let r_stats = self.renderer.lock().stats();

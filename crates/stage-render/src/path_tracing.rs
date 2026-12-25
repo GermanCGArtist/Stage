@@ -186,6 +186,15 @@ pub struct PathTracerStats {
     pub vram_used_bytes: u64,
 }
 
+/// GPU memory seen by a path tracer backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PtMemory {
+    /// Terrain faces and their acceleration structures.
+    pub geometry_bytes: u64,
+    /// What the device can still allocate.
+    pub free_bytes: u64,
+}
+
 /// Pluggable GPU path tracer attached to `StageRenderer` at runtime.
 pub trait PathTracerBackend: Send {
     fn name(&self) -> &str;
@@ -197,6 +206,11 @@ pub trait PathTracerBackend: Send {
     fn remove_chunk(&mut self, cx: i32, cz: i32);
 
     fn clear_chunks(&mut self);
+
+    /// Current GPU memory, or `None` if the backend cannot tell.
+    fn memory(&mut self) -> Option<PtMemory> {
+        None
+    }
 
     fn upload_entities(&mut self, _entities: &EntityUpload<'_>) -> Result<()> {
         Ok(())

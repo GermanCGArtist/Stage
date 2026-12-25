@@ -177,7 +177,7 @@ changed=true;
             palette,
             "GPU memory",
             &mut project.preview.world.vram_budget_mb,
-            2048..=24576,
+            256..=24576,
             " MB",
         );
         changed |= prop_slider_u32(
