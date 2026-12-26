@@ -193,7 +193,10 @@ extern "C" __global__ void __anyhit__shadow_translucent() {
     const PtHitGroupData* data = reinterpret_cast<const PtHitGroupData*>(optixGetSbtDataPointer());
     const uint32_t prim = optixGetPrimitiveIndex();
     const PtFace& face = data->faces[prim >> 1];
-    const float3 tint = pt_translucent_tint(pt_face_vertex(face, prim, 0u));
+    const float3 tint = pt_translucent_tint(
+        pt_params,
+        pt_face_vertex(face, prim, 0u), pt_face_vertex(face, prim, 1u), pt_face_vertex(face, prim, 2u),
+        optixGetTriangleBarycentrics());
     optixSetPayload_0(__float_as_uint(__uint_as_float(optixGetPayload_0()) * tint.x));
     optixSetPayload_1(__float_as_uint(__uint_as_float(optixGetPayload_1()) * tint.y));
     optixSetPayload_2(__float_as_uint(__uint_as_float(optixGetPayload_2()) * tint.z));

@@ -1339,6 +1339,8 @@ pub struct CueLook {
     pub cloud_coverage: f32,
     pub cloud_density: f32,
     pub fog_density: f32,
+    #[serde(default)]
+    pub god_rays: f32,
     pub bloom_intensity: f32,
     #[serde(default)]
     pub sky: SkySettings,
@@ -1354,6 +1356,7 @@ impl CueLook {
             cloud_coverage: look.cloud_coverage,
             cloud_density: look.cloud_density,
             fog_density: look.fog_density,
+            god_rays: look.god_rays,
             bloom_intensity: look.bloom_intensity,
             sky: look.sky,
         }
@@ -1367,6 +1370,7 @@ impl CueLook {
         look.cloud_coverage = self.cloud_coverage;
         look.cloud_density = self.cloud_density;
         look.fog_density = self.fog_density;
+        look.god_rays = self.god_rays;
         look.bloom_intensity = self.bloom_intensity;
         look.sky = self.sky;
     }
@@ -1381,6 +1385,7 @@ impl CueLook {
             cloud_coverage: mix(self.cloud_coverage, next.cloud_coverage),
             cloud_density: mix(self.cloud_density, next.cloud_density),
             fog_density: mix(self.fog_density, next.fog_density),
+            god_rays: mix(self.god_rays, next.god_rays),
             bloom_intensity: mix(self.bloom_intensity, next.bloom_intensity),
             sky: self.sky.blend(&next.sky, t),
         }
@@ -1517,6 +1522,8 @@ pub struct LookSettings {
     pub cloud_coverage: f32,
     pub cloud_density: f32,
     pub fog_density: f32,
+    #[serde(default)]
+    pub god_rays: f32,
     pub water_reflection: f32,
     pub water_caustics: f32,
     pub bloom_intensity: f32,
@@ -1783,6 +1790,7 @@ impl LookSettings {
                 cloud_coverage: 0.44,
                 cloud_density: 0.72,
                 fog_density: 0.24,
+                god_rays: 0.35,
                 water_reflection: 0.88,
                 water_caustics: 0.65,
                 bloom_intensity: 0.36,
@@ -1817,6 +1825,7 @@ impl LookSettings {
                 cloud_coverage: 0.52,
                 cloud_density: 0.80,
                 fog_density: 0.36,
+                god_rays: 0.65,
                 water_reflection: 0.94,
                 water_caustics: 0.55,
                 bloom_intensity: 0.54,
@@ -1851,6 +1860,7 @@ impl LookSettings {
                 cloud_coverage: 0.26,
                 cloud_density: 0.55,
                 fog_density: 0.14,
+                god_rays: 0.0,
                 water_reflection: 0.76,
                 water_caustics: 0.72,
                 bloom_intensity: 0.18,
@@ -1885,6 +1895,7 @@ impl LookSettings {
                 cloud_coverage: 0.86,
                 cloud_density: 0.92,
                 fog_density: 0.58,
+                god_rays: 0.20,
                 water_reflection: 0.82,
                 water_caustics: 0.25,
                 bloom_intensity: 0.28,
@@ -1919,6 +1930,7 @@ impl LookSettings {
                 cloud_coverage: 0.38,
                 cloud_density: 0.64,
                 fog_density: 0.42,
+                god_rays: 0.0,
                 water_reflection: 0.96,
                 water_caustics: 0.40,
                 bloom_intensity: 0.68,
@@ -2636,6 +2648,7 @@ mod tests {
         look.remove("waves");
         look.remove("wind");
         look.remove("particles");
+        look.remove("god_rays");
         let pt = look["path_tracer"]
             .as_object_mut()
             .expect("path_tracer object");
@@ -2672,5 +2685,6 @@ mod tests {
         assert!((loaded.look.wind.direction_deg - 35.0).abs() < 1e-5);
         assert!(!loaded.look.particles.enabled);
         assert_eq!(loaded.look.particles.max_particles, 25_000);
+        assert_eq!(loaded.look.god_rays, 0.0);
     }
 }

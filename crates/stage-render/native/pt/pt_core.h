@@ -23,7 +23,7 @@
 PT_CONST float PT_PI = 3.14159265359f;
 PT_CONST float PT_INV_PI = 0.31830988618f;
 PT_CONST float PT_EMISSIVE_SCALE = 8.0f;
-PT_CONST uint32_t MAX_GLASS_PASSES = 8u;
+PT_CONST uint32_t MAX_GLASS_PASSES = 16u;
 PT_CONST uint32_t NEE_SAMPLES = 4u;
 // The diagonal across the Java world border is about 85 million blocks.
 // Traversal is bounded by the resident scene, including region LOD meshes.
@@ -670,13 +670,13 @@ PT_FN void pt_shade_terrain(
         : geo_n;
 
     float3 albedo = f3(tex.x, tex.y, tex.z) * tint;
-    float roughness = 0.85f;
+    float roughness = ((flags & PT_MAT_GLASS) != 0u) ? 0.02f : 0.85f;
     float metallic = 0.0f;
     float3 f0 = f3(0.04f, 0.04f, 0.04f);
     float sss = 0.0f;
     float3 emission = (emissive > 0.01f) ? (albedo * (emissive * PT_EMISSIVE_SCALE)) : f3(0.0f, 0.0f, 0.0f);
 
-    if ((flags & PT_MAT_LOD) == 0u && (flags & PT_MAT_WATER) == 0u) {
+    if ((flags & PT_MAT_LOD) == 0u && (flags & PT_MAT_WATER) == 0u && (flags & PT_MAT_GLASS) == 0u) {
         // LabPBR 1.3 Normal Map: RG -> tangent-space normal perturbation (reconstruct Z)
         if (p.has_normal_atlas != 0u) {
             float4 n_raw = PT_FETCH_NORMAL(atlas_pixel_coords(u, v, tile_id, p));
@@ -871,15 +871,31 @@ PT_FN bool pt_entity_hole(
 }
 
 // Light that passes one translucent surface on its way to a shadow ray.
-PT_FN float3 pt_translucent_tint(PT_LOCAL_REF(PtTerrainVertex) v0) {
-    if (((v0.normal_ao_light >> 24) & PT_MAT_WATER) != 0u) {
-        return f3(0.65f, 0.80f, 0.90f);
+PT_FN float3 pt_translucent_tint(
+    PT_SCENE_PARAMS,
+    PT_LOCAL_REF(PtTerrainVertex) v0,
+    PT_LOCAL_REF(PtTerrainVertex) v1,
+    PT_LOCAL_REF(PtTerrainVertex) v2,
+    float2 bary)
+{
+    uint32_t flags = (v0.normal_ao_light >> 24) & 15u;
+    if ((flags & PT_MAT_WATER) != 0u) {
+        return f3(0.58f, 0.79f, 0.90f);
+    }
+    const float w0 = 1.0f - bary.x - bary.y;
+    float u = v0.uv_tile[0] * w0 + v1.uv_tile[0] * bary.x + v2.uv_tile[0] * bary.y;
+    float v = v0.uv_tile[1] * w0 + v1.uv_tile[1] * bary.x + v2.uv_tile[1] * bary.y;
+    float4 tex = sample_atlas(PT_SCENE_ARGS, u, v, v0.uv_tile[2]);
+    if (tex.w < 0.04f) {
+        return f3(1.0f, 1.0f, 1.0f);
     }
     uint32_t te = v0.tint_emissive;
-    return f3(
-        0.45f + 0.45f * srgb_to_linear_c(float(te & 255u) / 255.0f),
-        0.45f + 0.45f * srgb_to_linear_c(float((te >> 8) & 255u) / 255.0f),
-        0.45f + 0.45f * srgb_to_linear_c(float((te >> 16) & 255u) / 255.0f));
+    float3 rgb = f3(tex.x, tex.y, tex.z) * f3(
+        srgb_to_linear_c(float(te & 255u) / 255.0f),
+        srgb_to_linear_c(float((te >> 8) & 255u) / 255.0f),
+        srgb_to_linear_c(float((te >> 16) & 255u) / 255.0f));
+    float strength = clampf(tex.w * 0.85f, 0.05f, 0.90f);
+    return lerp3(f3(1.0f, 1.0f, 1.0f), rgb, strength);
 }
 
 // ---------------------------------------------------------------------------
@@ -990,6 +1006,7 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
         bool specular_bounce = true;
         float prev_bsdf_pdf = 0.0f;
         bool in_water = false;
+        bool wrote_guide = false;
         uint32_t glass_passes = 0u;
         uint32_t bounce = 0u;
         const uint32_t max_total_steps = max_bounces + MAX_GLASS_PASSES + 2u;
@@ -1025,7 +1042,8 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
                     sky_sum = sky_sum + sky;
                     ++sky_samples;
                 }
-                if (step == 0u && s == 0u) {
+                if (!wrote_guide && s == 0u) {
+                    wrote_guide = true;
                     out.normal = -ray_dir;
                     if (p.reset_history == 0u) {
                         float3 far_pt = cam_origin + ray_dir * 500.0f;
@@ -1050,24 +1068,29 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
                 n = geo_n;
             }
 
+            const bool is_water = (pay.flags & PT_MAT_WATER) != 0u;
+            const bool is_glass = (pay.flags & PT_MAT_GLASS) != 0u;
+
             if (step == 0u) {
                 primary_hit = true;
                 primary_hit_t = pay.t;
-                if (s == 0u) {
-                    out.hit = true;
-                    out.pos = pay.pos;
-                    out.f0 = pay.f0;
-                    out.roughness = pay.roughness;
-                    out.metallic = pay.metallic;
-                    out.albedo = clamp3(pay.albedo, 0.0f, 1.0f);
-                    out.normal = n;
-                    if (p.reset_history == 0u) {
-                        float4 prev_clip = mul_mat4_vec4(p.prev_view_proj, f4(pay.pos.x, pay.pos.y, pay.pos.z, 1.0f));
-                        if (prev_clip.w > 1e-4f) {
-                            float puv_x = (prev_clip.x / prev_clip.w) * 0.5f + 0.5f;
-                            float puv_y = 0.5f - (prev_clip.y / prev_clip.w) * 0.5f;
-                            out.flow = f2((uv_x - puv_x) * float(w), (uv_y - puv_y) * float(h));
-                        }
+            }
+            // Write denoiser guides on the first non-glass hit so geometry behind windows stays sharp.
+            if (!wrote_guide && !is_glass && s == 0u) {
+                wrote_guide = true;
+                out.hit = true;
+                out.pos = pay.pos;
+                out.f0 = pay.f0;
+                out.roughness = pay.roughness;
+                out.metallic = pay.metallic;
+                out.albedo = clamp3(pay.albedo, 0.0f, 1.0f);
+                out.normal = n;
+                if (p.reset_history == 0u) {
+                    float4 prev_clip = mul_mat4_vec4(p.prev_view_proj, f4(pay.pos.x, pay.pos.y, pay.pos.z, 1.0f));
+                    if (prev_clip.w > 1e-4f) {
+                        float puv_x = (prev_clip.x / prev_clip.w) * 0.5f + 0.5f;
+                        float puv_y = 0.5f - (prev_clip.y / prev_clip.w) * 0.5f;
+                        out.flow = f2((uv_x - puv_x) * float(w), (uv_y - puv_y) * float(h));
                     }
                 }
             }
@@ -1088,58 +1111,56 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
                 }
             }
 
-            const bool is_water = (pay.flags & PT_MAT_WATER) != 0u;
-            const bool is_glass = (pay.flags & PT_MAT_GLASS) != 0u;
-
             if (is_glass) {
-                // Architectural thin glass: Schlick Fresnel (IOR 1.5) reflection + straight-through
-                // transmission tinted by glass color, WITHOUT consuming diffuse bounce budget
-                // (up to MAX_GLASS_PASSES) and without Beer-Lambert distance absorption.
+                // Architectural thin glass: unbiased Schlick Fresnel (IOR 1.5) reflection +
+                // straight-through transmission tinted by glass texture alpha/color, WITHOUT
+                // consuming diffuse bounce budget (up to MAX_GLASS_PASSES) or Beer-Lambert absorption.
                 float cosi = clampf(-dot3(ray_dir, n), 0.0f, 1.0f);
                 constexpr float ior = 1.50f;
                 constexpr float r0 = ((1.0f - ior) / (1.0f + ior)) * ((1.0f - ior) / (1.0f + ior));
-                float fresnel = clampf(r0 + (1.0f - r0) * powf(1.0f - cosi, 5.0f), 0.04f, 0.88f);
-                float3 glass_tint = lerp3(f3(1.0f, 1.0f, 1.0f), pay.albedo, clampf(pay.alpha * 0.75f, 0.05f, 0.75f));
+                float fresnel = clampf(r0 + (1.0f - r0) * powf(1.0f - cosi, 5.0f), 0.04f, 0.92f);
+                float3 glass_tint = (pay.alpha < 0.04f)
+                    ? f3(1.0f, 1.0f, 1.0f)
+                    : lerp3(f3(1.0f, 1.0f, 1.0f), pay.albedo, clampf(pay.alpha * 0.80f, 0.04f, 0.85f));
 
-                // Sun specular glint on glass (soft sun disk cone)
-                float3 sun_dir = normalize3(pt_load3(p.sun_dir));
-                if (sun_dir.y > -0.04f && dot3(n, sun_dir) > 0.0f) {
-                    float3 s_jitter = sample_sun_cone(sun_dir, rng);
-                    float3 hvec = normalize3(s_jitter - ray_dir);
-                    float spec = powf(fmaxf(dot3(n, hvec), 0.0f), 128.0f);
-                    if (spec > 1e-4f) {
-                        float3 sun_tr = trace_shadow_transmittance(PT_SCENE_ARGS, offset_ray(pay.pos, geo_n), s_jitter, WORLD_RAY_MAX);
-                        float3 sun_col = pt_load3(p.sun_color);
-                        float3 glint = sun_col * sun_tr * (spec * p.sun_intensity * 1.1f);
-                        float glint_max = (p.dof_enabled != 0u) ? 16.0f : 4.0f;
-                        sample_rad = sample_rad + throughput * clamp3(glint, 0.0f, glint_max);
+                // Sun specular glint on glass (soft sun disk cone) on front-facing visible glass.
+                if (front_face && (glass_passes == 0u || pay.alpha >= 0.04f)) {
+                    float3 sun_dir = normalize3(pt_load3(p.sun_dir));
+                    if (sun_dir.y > -0.04f && dot3(n, sun_dir) > 0.0f) {
+                        float3 s_jitter = sample_sun_cone(sun_dir, rng);
+                        float3 hvec = normalize3(s_jitter - ray_dir);
+                        float spec = powf(fmaxf(dot3(n, hvec), 0.0f), 192.0f);
+                        if (spec > 1e-4f) {
+                            float3 sun_tr = trace_shadow_transmittance(PT_SCENE_ARGS, offset_ray(pay.pos, geo_n), s_jitter, WORLD_RAY_MAX);
+                            float3 sun_col = pt_load3(p.sun_color);
+                            float3 glint = sun_col * sun_tr * (spec * p.sun_intensity * fresnel * 2.4f);
+                            float glint_max = (p.dof_enabled != 0u) ? 16.0f : 6.0f;
+                            sample_rad = sample_rad + throughput * clamp3(glint, 0.0f, glint_max);
+                        }
                     }
                 }
 
                 if (glass_passes < MAX_GLASS_PASSES) {
                     ++glass_passes;
-                    // Smooth Fresnel reflection vs straight-through pass-through
-                    if (randf(rng) < fresnel * 0.65f) {
-                        // Subtle sky/env reflection without full stochastic firefly spikes
+                    // Energy-conserving Fresnel roulette: reflect with probability `fresnel`
+                    // (weight 1.0), otherwise transmit straight through with `glass_tint`.
+                    if (randf(rng) < fresnel) {
                         float3 refl_dir = normalize3(reflect3(ray_dir, n));
                         if (dot3(refl_dir, geo_n) <= 0.0f) {
                             refl_dir = normalize3(reflect3(ray_dir, geo_n));
                         }
                         ray_dir = refl_dir;
                         ray_orig = offset_ray(pay.pos, geo_n);
-                        throughput = throughput * 0.85f;
                         specular_bounce = true;
                         ++bounce;
                     } else {
-                        // Straight-through transmission: do NOT consume diffuse bounce budget
                         ray_orig = offset_ray(pay.pos, -geo_n);
                         throughput = throughput * glass_tint;
                         specular_bounce = true;
                     }
                     continue;
                 }
-                // Past pass-through limit: terminate cleanly instead of turning black
-                sample_rad = sample_rad + throughput * clamp3(eval_sky(ray_dir, false, p) * 0.35f, 0.0f, 2.0f);
+                // Past pass-through limit: terminate cleanly without inventing fake sky light.
                 break;
             }
 
@@ -1210,8 +1231,9 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
             if (bounce == 0u && pay.block_light > 0.5f && dot3(pay.emission, pay.emission) < 1e-4f) {
                 float bl_n = clampf(pay.block_light / 15.0f, 0.0f, 1.0f);
                 float bl_curve = powf(bl_n, 2.1f);
+                float lod_scale = ((pay.flags & PT_MAT_LOD) != 0u) ? 0.55f : 1.0f;
                 float3 bl_col = apply_emissive_light_mix(block_light_tint(pay.light_source) * bl_curve, pay.light_source, p);
-                sample_rad = sample_rad + throughput * albedo * (1.0f - metallic) * bl_col * 1.45f;
+                sample_rad = sample_rad + throughput * albedo * (1.0f - metallic) * bl_col * (1.45f * lod_scale);
             }
 
             // Direct Sun Next Event Estimation (soft ~0.8 deg disk cone) with GGX BRDF, cloud shadow & caustics
@@ -1342,15 +1364,21 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
 
         // Dual-layer atmospheric haze + low valley mist with volumetric sun god rays and
         // exact analytic far-field aerial perspective matching the sky horizon.
+        float god_rays = clampf(p.god_rays, 0.0f, 2.0f);
         uint32_t fog_steps = min(p.volumetric_fog_steps, 16u);
+        if (god_rays > 0.01f && fog_steps == 0u) {
+            fog_steps = 10u;
+        }
         float fd = clampf(p.fog_density, 0.0f, 2.0f);
         float weather_boost = 1.0f + clampf(p.weather_intensity, 0.0f, 1.5f) * 1.4f;
         float base_haze = (fd * 0.0032f + fd * fd * 0.0045f) * weather_boost;
         float base_mist = (fd * fd * 0.0090f) * weather_boost;
+        float base_shaft = god_rays * 0.0048f;
         constexpr float FOG_REF_Y = 62.0f;
         constexpr float HAZE_FALLOFF = 0.004f;
         constexpr float MIST_FALLOFF = 0.022f;
-        if ((base_haze + base_mist) > 1e-6f && primary_hit_t > 0.2f) {
+        constexpr float SHAFT_FALLOFF = 0.006f;
+        if ((base_haze + base_mist + base_shaft) > 1e-6f && primary_hit_t > 0.2f) {
             float3 sun_dir = normalize3(pt_load3(p.sun_dir));
             float3 sun_col = pt_load3(p.sun_color);
             float3 sky_zen = pt_load3(p.sky_zenith);
@@ -1369,23 +1397,32 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
 
             // Near/mid volumetric ray march for shadowed sun shafts & god rays.
             float march_max = 0.0f;
-            if (fog_steps > 0u && sun_vis > 1e-4f && (base_haze + base_mist) > 5e-5f) {
+            if (fog_steps > 0u && sun_vis > 1e-4f && (base_haze + base_mist + base_shaft) > 5e-5f) {
                 march_max = fminf(primary_hit_t, 280.0f);
                 float dt = march_max / float(fog_steps);
                 float phase = phase_hg(cos_sun, 0.62f);
+                float shaft_phase = phase_hg(cos_sun, 0.76f) * 2.2f + 0.08f;
                 for (uint32_t k = 0u; k < fog_steps; ++k) {
                     float t_s = (float(k) + randf(rng)) * dt;
                     float3 p_s = primary_orig + primary_dir * t_s;
                     float h_above = fmaxf(p_s.y - FOG_REF_Y, 0.0f);
                     float sigma = base_haze * expf(-h_above * HAZE_FALLOFF)
                                 + base_mist * expf(-h_above * MIST_FALLOFF);
-                    if (sigma > 1e-6f) {
+                    float sigma_shaft = base_shaft * expf(-h_above * SHAFT_FALLOFF);
+                    if ((sigma + sigma_shaft) > 1e-6f) {
                         float step_trans = expf(-sigma * dt);
                         float step_ext = 1.0f - step_trans;
+                        float shaft_ext = 1.0f - expf(-sigma_shaft * dt);
                         float3 tr_sun = trace_shadow_transmittance(PT_SCENE_ARGS, p_s, sun_dir, WORLD_RAY_MAX);
                         float tr_cloud = eval_cloud_transmittance(p_s, sun_dir, p);
-                        float3 sun_in = sun_col * tr_sun * (phase * tr_cloud * p.sun_intensity * rain_att * sun_vis);
-                        scatter = scatter + (ambient_fog + sun_in) * (trans * step_ext);
+                        float3 sun_light = sun_col * tr_sun * (tr_cloud * p.sun_intensity * rain_att * sun_vis);
+                        if (sigma > 1e-6f) {
+                            scatter = scatter + (ambient_fog + sun_light * phase) * (trans * step_ext);
+                        }
+                        if (sigma_shaft > 1e-6f) {
+                            // Dedicated crepuscular shafts add shadowed sunlight without heavy milky fog.
+                            scatter = scatter + sun_light * (shaft_phase * trans * shaft_ext);
+                        }
                         trans *= step_trans;
                     }
                 }

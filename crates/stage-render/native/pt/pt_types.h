@@ -86,6 +86,7 @@ static_assert(sizeof(PtEntityVertex) == 60, "PtEntityVertex must be 60 bytes");
     float cloud_density; \
     float caustics_strength; \
     uint32_t volumetric_fog_steps; \
+    float god_rays; \
     uint32_t dof_enabled; \
     float dof_f_stop; \
     float dof_focal_distance; \

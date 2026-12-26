@@ -808,7 +808,10 @@ extern "C" int32_t metal_pt_upsert_chunk(
 
         auto extract_layer_emissives = [&](const PtFaceMeshView& mesh) {
             for (uint32_t i = 0; i < mesh.face_count * 6; i += 3) {
-                const uint32_t tint = mesh.faces[i / 6].tint_emissive;
+                const PtFace& face = mesh.faces[i / 6];
+                // Distant coarse LOD faces must never hijack the global emissive CDF.
+                if (((face.material >> 24) & PT_MAT_LOD) != 0u) continue;
+                const uint32_t tint = face.tint_emissive;
                 uint32_t em_u = tint >> 24;
                 if (em_u < 16u) continue;
                 const float* a = mesh.positions[mesh.indices[i]];
@@ -1140,6 +1143,7 @@ extern "C" int32_t metal_pt_render(
         lp.cloud_density = frame->cloud_density;
         lp.caustics_strength = frame->caustics_strength;
         lp.volumetric_fog_steps = std::min<uint32_t>(frame->volumetric_fog_steps, 16u);
+        lp.god_rays = frame->god_rays;
         lp.dof_enabled = frame->dof_enabled;
         lp.dof_f_stop = frame->dof_f_stop;
         lp.dof_focal_distance = frame->dof_focal_distance;

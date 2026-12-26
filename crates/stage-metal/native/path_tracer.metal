@@ -116,8 +116,11 @@ inline float3 trace_shadow_transmittance(PT_SCENE_PARAMS, float3 origin, float3 
         const PtInstanceData data = instances[q.get_candidate_instance_id()];
         const uint32_t prim = q.get_candidate_primitive_id();
         if (data.layer == 2u) {
-            // Water and stained glass attenuate light instead of blocking it.
-            transmittance *= pt_translucent_tint(load_terrain_vertex(data, prim, 0u));
+            // Water and stained glass attenuate light with their texture color instead of blocking it.
+            const PtTerrainVertex v0 = load_terrain_vertex(data, prim, 0u);
+            const PtTerrainVertex v1 = load_terrain_vertex(data, prim, 1u);
+            const PtTerrainVertex v2 = load_terrain_vertex(data, prim, 2u);
+            transmittance *= pt_translucent_tint(PT_SCENE_ARGS, v0, v1, v2, q.get_candidate_triangle_barycentric_coord());
             if (max(transmittance.x, max(transmittance.y, transmittance.z)) < 1e-3f) {
                 q.abort();
                 return float3(0.0f);

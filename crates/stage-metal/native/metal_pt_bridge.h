@@ -53,7 +53,7 @@ typedef struct StageMetalPtFrameParams {
     float wind_strength;
     float wind_direction_deg;
     float wind_gustiness;
-    uint32_t pad0;
+    float god_rays;
     float light_mix[12];
     float sky[80];
 } StageMetalPtFrameParams;

@@ -205,9 +205,10 @@ pub fn mesh_chunk_lod(
                             cell.solid_light.sky,
                             BLOCK_FLAG_LOD,
                         ),
-                        cell.emitter,
+                        SceneLight::Other,
                         cell.solid_light.source,
                     );
+                    let side_tint = TerrainVertex::pack_tint_emissive(cell.solid_rgb, 0);
                     let positions: [[f32; 3]; 4] = match dir {
                         FaceDir::East => [
                             [wx1, top_y, wz1],
@@ -240,7 +241,7 @@ pub fn mesh_chunk_lod(
                         pos: positions[i],
                         normal_ao_light: nl_side,
                         uv_tile: [uvs[i][0], uvs[i][1], tile_white],
-                        tint_emissive: tint,
+                        tint_emissive: side_tint,
                     });
                     upload.opaque.push_quad(side_verts, false);
                 }
@@ -335,18 +336,12 @@ fn sample_coarse_cell(
         [(q1, q1), (q3, q1), (q1, q3), (q3, q3)]
     };
 
-    let center = hood.center();
-    let scan_max = center.max_non_air_y.min(center.max_y());
-    let scan_min = center.min_non_air_y.max(center.min_y());
-    if scan_min >= scan_max {
-        return SurfaceSample::default();
-    }
-
     let mut solid_count = 0u32;
     let mut best_solid_y = i32::MIN;
     let mut sr = 0u32;
     let mut sg = 0u32;
     let mut sb = 0u32;
+    let mut emissive_sum = 0u32;
     let mut max_emissive = 0u8;
     let mut emitter = SceneLight::Other;
     let mut solid_light = LightSample::default();
@@ -367,9 +362,14 @@ fn sample_coarse_cell(
         if !(-16..32).contains(&lx) || !(-16..32).contains(&lz) {
             continue;
         }
+        // Use the probed column's own Y bounds so neighbor heights are never
+        // clipped or missed when adjacent chunks are taller or shorter than center.
+        let Some((col_min, col_max)) = hood.column_y_bounds(lx, lz) else {
+            continue;
+        };
 
         let mut found_water_here = false;
-        for wy in (scan_min..scan_max).rev() {
+        for wy in (col_min..col_max).rev() {
             let sid = hood.get_block(lx, wy, lz);
             if sid == 0 {
                 continue;
@@ -403,9 +403,12 @@ fn sample_coarse_cell(
                 sb += vis.lod_color[2] as u32;
                 let pos = [lx, wy + 1, lz];
                 solid_light.add(pos, hood.get_light(pos[0], pos[1], pos[2]));
-                if vis.emissive > max_emissive {
-                    max_emissive = vis.emissive;
-                    emitter = registry.light_source(sid);
+                if vis.emissive > 0 {
+                    emissive_sum += vis.emissive as u32;
+                    if vis.emissive > max_emissive {
+                        max_emissive = vis.emissive;
+                        emitter = registry.light_source(sid);
+                    }
                 }
                 break;
             }
@@ -418,14 +421,19 @@ fn sample_coarse_cell(
         sg.checked_div(solid_count),
         sb.checked_div(solid_count),
     ) {
+        let avg_emissive = (emissive_sum / solid_count) as u8;
         out.has_solid = true;
         out.solid_y = best_solid_y;
         out.solid_rgb = [r as u8, g as u8, b as u8];
-        out.solid_emissive = max_emissive;
-        out.emitter = emitter;
+        out.solid_emissive = avg_emissive;
+        out.emitter = if avg_emissive > 0 {
+            emitter
+        } else {
+            SceneLight::Other
+        };
         out.solid_light = solid_light.finish(sources);
-        if max_emissive >> 4 > out.solid_light.block {
-            out.solid_light.block = max_emissive >> 4;
+        if avg_emissive >> 4 > out.solid_light.block {
+            out.solid_light.block = avg_emissive >> 4;
             out.solid_light.source = emitter;
         }
     }

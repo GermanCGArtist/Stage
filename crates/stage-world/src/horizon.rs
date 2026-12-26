@@ -28,7 +28,7 @@ fn hash(value: impl Hash) -> u64 {
 }
 pub(crate) fn cache_id(version: &str) -> u64 {
     hash((
-        "stage-columns-v1",
+        "stage-columns-v2",
         stage_assets::builtin_blockstates_tsv(version),
     ))
 }
@@ -52,6 +52,7 @@ struct Column {
     water: u32,
     top: i16,
     level: i16,
+    /// Bits `0..8` = solid `(block | sky << 4)`, bits `8..16` = water `(block | sky << 4)`.
     light: u32,
 }
 impl Column {
@@ -68,13 +69,15 @@ impl Column {
                 if s.water == 0 {
                     s.water = id;
                     s.level = (y + 1) as i16;
+                    let (b, l) = c.get_light(x, y + 1, z);
+                    s.light = (s.light & 0xff) | ((u32::from(b) | (u32::from(l) << 4)) << 8);
                 }
                 continue;
             }
             s.solid = id;
             s.top = (y + 1) as i16;
             let (b, l) = c.get_light(x, y + 1, z);
-            s.light = u32::from(b) | (u32::from(l) << 4);
+            s.light = (s.light & !0xff) | u32::from(b) | (u32::from(l) << 4);
             for yy in (low.max(-128)..=y.min(383)).rev().step_by(4) {
                 let v = r.get(c.get_block(x, yy, z));
                 if !v.is_air() && !v.is_water() {
@@ -90,11 +93,12 @@ impl Column {
         if s.solid != 0 && (self.solid == 0 || s.top > self.top) {
             self.solid = s.solid;
             self.top = s.top;
-            self.light = s.light
+            self.light = (self.light & !0xff) | (s.light & 0xff);
         }
         if s.water != 0 && (self.water == 0 || s.level > self.level) {
             self.water = s.water;
-            self.level = s.level
+            self.level = s.level;
+            self.light = (self.light & 0xff) | (s.light & !0xff);
         }
     }
 }
@@ -237,32 +241,38 @@ impl Surface<'_> {
         let state = if water { c.water } else { c.solid };
         let v = self.registry.get(state);
         let flags = BLOCK_FLAG_LOD | if water { BLOCK_FLAG_WATER } else { 0 };
-        let light = if water { 240 } else { c.light };
-        let emitter = if water {
-            stage_types::SceneLight::Other
+        let light = if water {
+            (c.light >> 8) & 0xff
         } else {
-            self.registry.light_source(state)
+            c.light & 0xff
         };
-        let baked = if !water && v.emissive > 0 {
-            emitter
+        let top_face = dir == FaceDir::Up;
+        let emissive = if !water && top_face { v.emissive } else { 0 };
+        let emitter = if emissive > 0 {
+            self.registry.light_source(state)
         } else {
             stage_types::SceneLight::Other
+        };
+        let ao = match dir {
+            FaceDir::Up => 255,
+            FaceDir::Down => 180,
+            _ => 220,
         };
         let tint = TerrainVertex::pack_tint_emissive(
             [v.lod_color[0], v.lod_color[1], v.lod_color[2]],
-            v.emissive,
+            emissive,
         );
-        let block_light = ((light & 15) as u8).max(if water { 0 } else { v.emissive >> 4 });
+        let block_light = ((light & 15) as u8).max(emissive >> 4);
         let nl = TerrainVertex::with_light_sources(
             TerrainVertex::pack_normal_ao_light(
                 dir as u8,
-                255,
+                ao,
                 block_light,
                 (light >> 4) as u8,
                 flags,
             ),
             emitter,
-            baked,
+            emitter,
         );
         let verts = points.map(|pos| TerrainVertex {
             pos,

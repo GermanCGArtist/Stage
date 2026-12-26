@@ -259,6 +259,14 @@ pub(crate) fn ui_look_hdr_section(
                 0.0..=1.0,
                 "",
             );
+            touched |= prop_slider(
+                ui,
+                palette,
+                "God rays",
+                &mut project.look.god_rays,
+                0.0..=2.0,
+                "",
+            );
             if !is_pt {
                 touched |= prop_slider(
                     ui,

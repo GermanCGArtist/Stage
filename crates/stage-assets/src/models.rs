@@ -1744,6 +1744,8 @@ impl<'a> ModelBaker<'a> {
             || short_name == "slime_block"
             || short_name == "honey_block"
             || short_name == "nether_portal"
+            || short_name == "glass"
+            || short_name == "glass_pane"
             || short_name == "tinted_glass"
             || short_name.ends_with("_stained_glass")
             || short_name.ends_with("_stained_glass_pane")
@@ -1751,9 +1753,7 @@ impl<'a> ModelBaker<'a> {
             return RenderLayer::Translucent;
         }
 
-        if short_name == "glass"
-            || short_name == "glass_pane"
-            || short_name.ends_with("_leaves")
+        if short_name.ends_with("_leaves")
             || short_name.ends_with("_sapling")
             || short_name.ends_with("_door")
             || short_name.ends_with("_trapdoor")

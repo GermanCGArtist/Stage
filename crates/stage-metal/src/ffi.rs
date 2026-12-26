@@ -49,7 +49,7 @@ pub struct StageMetalPtFrameParams {
     pub wind_strength: f32,
     pub wind_direction_deg: f32,
     pub wind_gustiness: f32,
-    pub pad0: u32,
+    pub god_rays: f32,
     pub light_mix: [f32; 12],
     pub sky: [[f32; 4]; stage_render::sky::SKY_ROWS],
 }

@@ -213,6 +213,15 @@ impl ChunkNeighborhood {
             .map(|(col, nlx, nlz)| col.get_light(nlx, world_y, nlz))
             .unwrap_or((0, 15))
     }
+
+    /// Returns the non-air vertical `[min_y, max_y)` bounds of the column containing `(lx, lz)`.
+    #[inline]
+    pub fn column_y_bounds(&self, lx: i32, lz: i32) -> Option<(i32, i32)> {
+        let (col, _, _) = self.column_for_offset(lx, lz)?;
+        let scan_max = col.max_non_air_y.min(col.max_y());
+        let scan_min = col.min_non_air_y.max(col.min_y());
+        (scan_min < scan_max).then_some((scan_min, scan_max))
+    }
 }
 
 /// Central voxel chunk store supporting `keep_unloaded_chunks`, dirty tracking,

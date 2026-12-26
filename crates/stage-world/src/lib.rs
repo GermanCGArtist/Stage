@@ -930,4 +930,69 @@ mod tests {
             assert_eq!(mgr.store().chunk_count(), 12);
         }
     }
+
+    #[test]
+    fn lod_uses_neighbor_y_bounds_and_keeps_skirts_non_emissive() {
+        let states = stage_assets::parse_blockstates_tsv(
+            "0\tminecraft:air\t\n1\tminecraft:stone\t\n2\tminecraft:glowstone\t\n",
+        );
+        let (_, reg) = stage_assets::build_assets(
+            &stage_assets::AssetPackStack::new(),
+            &states,
+            &stage_assets::AssetBuildConfig::default(),
+        );
+        let mut store = WorldStore::new(true, 1024);
+        // Center chunk is low (y=2) with one glowstone block on a coarse 2x2 cell.
+        let mut center = flat_chunk(0, 0, 2, 1);
+        center.set_block(14, 2, 0, 2);
+        store.insert_chunk(center);
+        // East neighbor is taller (y=12) — must be found using its own Y bounds.
+        store.insert_chunk(flat_chunk(1, 0, 12, 1));
+        let hood = store.neighborhood(0, 0).unwrap();
+        assert_eq!(hood.column_y_bounds(16, 0), Some((0, 13)));
+
+        let lod = mesh_chunk_lod(&hood, &reg, 2);
+        // East edge of center chunk faces a taller neighbor, so it must NOT drop a bogus skirt.
+        let has_east_skirt = lod
+            .opaque
+            .vertices
+            .iter()
+            .any(|v| v.normal_id() == FaceDir::East as u8 && (v.pos[0] - 16.0).abs() < 1e-3);
+        assert!(
+            !has_east_skirt,
+            "neighbor chunk height was clipped to center chunk bounds"
+        );
+        // All side cliff skirts must stay non-emissive even if a top sample glows.
+        assert!(
+            lod.opaque
+                .vertices
+                .iter()
+                .filter(|v| v.normal_id() != FaceDir::Up as u8)
+                .all(|v| (v.tint_emissive >> 24) == 0)
+        );
+    }
+
+    #[test]
+    fn lod_hysteresis_prevents_ring_boundary_thrashing() {
+        let reg = synthetic_registry();
+        let mut settings = WorldRenderSettings::default();
+        settings.render_distance_chunks = 20;
+        settings.near_detail_chunks = 4;
+        settings.distant_horizons_lods = true;
+        settings.lod_quality = 2;
+        let mut mgr = WorldMeshManager::new(reg, settings);
+        for cx in 0..=8 {
+            mgr.insert_chunk(flat_chunk(cx, 0, 3, 1));
+        }
+        let first = mgr.flush_sync(Vec3::new(0.0, 10.0, 0.0));
+        let kind_of =
+            |ups: &[ChunkMeshUpload], cx: i32| ups.iter().find(|u| u.cx == cx).map(|u| u.kind);
+        assert_eq!(kind_of(&first.uploads, 4), Some(MeshKind::Full));
+        assert_eq!(kind_of(&first.uploads, 5), Some(MeshKind::Lod(2)));
+
+        // Stepping 1 chunk west puts chunk 4 at distance 5 (inside hysteresis deadzone 4..=6):
+        // it must stay Full instead of thrashing immediately to Lod(2).
+        let step = mgr.flush_sync(Vec3::new(-16.0, 10.0, 0.0));
+        assert_eq!(kind_of(&step.uploads, 4), None);
+    }
 }

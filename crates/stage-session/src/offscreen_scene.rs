@@ -287,6 +287,7 @@ impl FrameAdjustments {
             look.cloud_coverage = graded.cloud_coverage;
             look.cloud_density = graded.cloud_density;
             look.fog_density = graded.fog_density;
+            look.god_rays = graded.god_rays;
             look.water_reflection = graded.water_reflection;
             look.water_caustics = graded.water_caustics;
             look.bloom_intensity = graded.bloom_intensity;

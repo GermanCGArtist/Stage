@@ -354,6 +354,7 @@ struct PreparedReplayDelta {
 struct PendingGpuUploads {
     bytes: usize,
     entries: HashMap<ChunkUploadKey, ChunkMeshUpload>,
+    coord_counts: HashMap<(i32, i32), u8>,
     order: Vec<ChunkUploadKey>,
     last_sort_cam_chunk: Option<(i32, i32)>,
     dirty: bool,
@@ -372,6 +373,7 @@ impl PendingGpuUploads {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.coord_counts.clear();
         self.bytes = 0;
         self.order.clear();
         self.last_sort_cam_chunk = None;
@@ -384,14 +386,31 @@ impl PendingGpuUploads {
         if let Some(old) = self.entries.insert(key, upload) {
             self.bytes -= old.mesh_bytes();
         } else {
+            *self.coord_counts.entry((key.0, key.1)).or_insert(0) += 1;
             self.order.push(key);
             self.dirty = true;
+        }
+    }
+
+    #[inline]
+    fn has_coord(&self, cx: i32, cz: i32) -> bool {
+        self.coord_counts.contains_key(&(cx, cz))
+    }
+
+    fn dec_coord(&mut self, cx: i32, cz: i32) {
+        if let Some(count) = self.coord_counts.get_mut(&(cx, cz)) {
+            if *count <= 1 {
+                self.coord_counts.remove(&(cx, cz));
+            } else {
+                *count -= 1;
+            }
         }
     }
 
     fn remove(&mut self, key: &ChunkUploadKey) {
         if let Some(old) = self.entries.remove(key) {
             self.bytes -= old.mesh_bytes();
+            self.dec_coord(key.0, key.1);
             // Stale keys in `order` are skipped lazily in `pop_nearest` and pruned on re-sort.
             self.dirty = true;
         }
@@ -429,6 +448,7 @@ impl PendingGpuUploads {
         while let Some(key) = self.order.pop() {
             if let Some(upload) = self.entries.remove(&key) {
                 self.bytes -= upload.mesh_bytes();
+                self.dec_coord(key.0, key.1);
                 return Some(upload);
             }
         }
@@ -481,6 +501,7 @@ pub struct SessionEngine {
     world: Option<LiveWorld>,
     live: LivePreview,
     pending_gpu_uploads: PendingGpuUploads,
+    deferred_tier_removals: HashMap<(i32, i32), Vec<MeshKind>>,
     assets: Option<SceneAssets>,
     skin_bank: PlayerSkinBank,
     uploaded_skin_revision: u64,
@@ -532,6 +553,7 @@ impl SessionEngine {
             world: None,
             live: LivePreview::default(),
             pending_gpu_uploads: PendingGpuUploads::default(),
+            deferred_tier_removals: HashMap::new(),
             assets: None,
             skin_bank,
             uploaded_skin_revision,
@@ -887,6 +909,7 @@ impl SessionEngine {
         self.world = Some(LiveWorld::spawn(world, anchor)?);
         self.live.forget_terrain();
         self.pending_gpu_uploads.clear();
+        self.deferred_tier_removals.clear();
         let mut renderer = self.renderer.lock();
         renderer.clear_chunks();
         renderer.set_vram_budget_mb(budget);
@@ -917,7 +940,15 @@ impl SessionEngine {
             let Some(up) = self.pending_gpu_uploads.pop_nearest(cam_pos) else {
                 break;
             };
+            let (cx, cz, kind) = (up.cx, up.cz, up.kind);
             r.upload_live_chunk(&self.device, up, cam_pos, self.live.backends());
+            if let Some(old_kinds) = self.deferred_tier_removals.remove(&(cx, cz)) {
+                for old_kind in old_kinds {
+                    if old_kind != kind {
+                        r.remove_chunk_kind(cx, cz, old_kind);
+                    }
+                }
+            }
             uploaded += 1;
             if uploaded >= max_uploads
                 || (uploaded.is_multiple_of(4) && start.elapsed().as_secs_f32() >= budget_secs)
@@ -1021,6 +1052,7 @@ impl SessionEngine {
                 if change.refill {
                     // Reuse the decoded columns and feed the new renderer nearest-first.
                     self.pending_gpu_uploads.clear();
+                    self.deferred_tier_removals.clear();
                     world.edit(|w| w.invalidate_renderer());
                 }
             }
@@ -1049,16 +1081,30 @@ impl SessionEngine {
             let (stats, batches) = world.poll(camera.position);
             polled_world_stats = Some(stats);
             for updates in batches {
+                // Enqueue replacements first so LOD tier swaps can defer removing the old tier
+                // until the new tier is actually uploaded (zero sky holes in PT and raster).
+                for up in updates.uploads {
+                    self.pending_gpu_uploads.insert(convert_chunk_upload(up));
+                }
                 if !updates.removals.is_empty() {
                     let mut r = self.renderer.lock();
                     for (cx, cz, kind) in updates.removals {
                         let kind = convert_mesh_kind(kind);
                         self.pending_gpu_uploads.remove(&(cx, cz, kind));
-                        r.remove_chunk_kind(cx, cz, kind);
+                        if self.pending_gpu_uploads.has_coord(cx, cz) {
+                            let list = self.deferred_tier_removals.entry((cx, cz)).or_default();
+                            if !list.contains(&kind) {
+                                list.push(kind);
+                            }
+                        } else {
+                            if let Some(old_kinds) = self.deferred_tier_removals.remove(&(cx, cz)) {
+                                for old_kind in old_kinds {
+                                    r.remove_chunk_kind(cx, cz, old_kind);
+                                }
+                            }
+                            r.remove_chunk_kind(cx, cz, kind);
+                        }
                     }
-                }
-                for up in updates.uploads {
-                    self.pending_gpu_uploads.insert(convert_chunk_upload(up));
                 }
             }
         }
@@ -1229,6 +1275,7 @@ impl SessionEngine {
     /// so a background export can use the available VRAM.
     pub fn unload_viewport(&mut self) {
         self.pending_gpu_uploads.clear();
+        self.deferred_tier_removals.clear();
         self.live.forget_terrain();
         self.renderer.lock().clear_chunks();
     }
@@ -1238,6 +1285,7 @@ impl SessionEngine {
     pub fn resume_viewport(&mut self, show_demo: bool) {
         if let Some(world) = &mut self.world {
             self.pending_gpu_uploads.clear();
+            self.deferred_tier_removals.clear();
             world.edit(|w| w.invalidate_renderer());
         } else if show_demo {
             let mut renderer = self.renderer.lock();

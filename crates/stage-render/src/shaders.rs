@@ -56,6 +56,8 @@ pub struct FrameUniforms {
     pub wind_params: [f32; 4],
     /// `x = wetness`, `y = puddle_coverage`, `z = rain_ripple_strength`, `w = noise offset of the sample`
     pub surface_weather: [f32; 4],
+    /// `x = god_rays intensity (raster only)`, `yz = sun screen UV`, `w = sun visibility factor`
+    pub god_rays_params: [f32; 4],
     /// See [`crate::sky::sky_frame`].
     pub sky: crate::sky::SkyRows,
 }
@@ -101,6 +103,7 @@ struct FrameUniforms {
     wave_weather: vec4<f32>,
     wind_params: vec4<f32>,
     surface_weather: vec4<f32>,
+    god_rays_params: vec4<f32>,
     sky: array<vec4<f32>, 20>,
 };
 "#;
@@ -548,9 +551,9 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
     let emissive = in.ao_sky_block_emissive.w;
 
     // Weather wetness darkening, rain puddles, and animated raindrop ripple rings on top faces
-    let wetness = clamp(max(frame.surface_weather.x, rain * 0.85), 0.0, 1.0);
-    let puddle_cov = clamp(frame.surface_weather.y, 0.0, 1.0);
-    let ripple_str = clamp(frame.surface_weather.z, 0.0, 1.0);
+    let wetness = select(clamp(max(frame.surface_weather.x, rain * 0.85), 0.0, 1.0), 0.0, is_lod);
+    let puddle_cov = select(clamp(frame.surface_weather.y, 0.0, 1.0), 0.0, is_lod);
+    let ripple_str = select(clamp(frame.surface_weather.z, 0.0, 1.0), 0.0, is_lod);
     let up_facing = smoothstep(0.65, 0.95, n.y);
     let sky_exposed = smoothstep(0.35, 0.85, sky_light);
     let wet_mask = wetness * up_facing * sky_exposed;
@@ -590,7 +593,7 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
 
     // Crisp PBR specular highlight (LabPBR smoothness + wet rain sheen + puddle gloss)
     let half_v = normalize(sun_dir + view_dir);
-    let smoothness = select(0.16, tex_spec.r, frame.atlas_grid.w > 0.5);
+    let smoothness = select(select(0.16, tex_spec.r, frame.atlas_grid.w > 0.5), 0.08, is_lod);
     let wet_smooth = mix(smoothness, max(smoothness, 0.92), clamp(wet_mask * 0.65 + puddle_mask * 0.85, 0.0, 1.0));
     let spec_pow = mix(14.0, 160.0, wet_smooth);
     let spec_strength = mix(0.035, 0.48, wet_smooth);
@@ -744,16 +747,29 @@ fn fs_translucent(in: TerrainVsOut) -> @location(0) vec4<f32> {{
         let tex_albedo = textureSampleGrad(atlas_albedo, atlas_sampler, uvg.uv, uvg.dx, uvg.dy);
         let n = normalize(in.normal);
         let ndv = max(abs(dot(n, view_dir)), 0.01);
-        let fresnel = 0.06 + 0.74 * pow(1.0 - ndv, 3.8);
-        let refl = mix(frame.sky_horizon_fog.rgb, frame.sky_zenith_rain.rgb, 0.5);
+        let fresnel = 0.04 + 0.82 * pow(1.0 - ndv, 4.2);
+        let refl_dir = reflect(-view_dir, n);
+        let refl = reflected_sky(refl_dir);
         let half_v = normalize(sun_dir + view_dir);
-        let spec = pow(max(dot(n, half_v), 0.0), 96.0) * 0.28 * sun_vis;
+        let spec = pow(max(dot(n, half_v), 0.0), 140.0) * 0.85 * sun_vis * light_level();
 
         let base = tex_albedo.rgb * in.tint_rgb;
-        var col = mix(base * mix(0.10, 0.45 + 0.75 * sun_vis, light_level()), refl, fresnel * 0.52) + frame.sun_color_intensity.rgb * spec;
+        let is_clear_pane = tex_albedo.a < 0.04;
+        let base_lit = base * mix(0.12, 0.55 + 0.70 * sun_vis, light_level());
+        let env_refl = refl * (0.45 + 0.55 * in.ao_sky_block_emissive.y);
+        var col = select(
+            mix(base_lit, env_refl, fresnel * 0.58) + frame.sun_color_intensity.rgb * spec,
+            env_refl + frame.sun_color_intensity.rgb * (spec * 1.4),
+            is_clear_pane,
+        );
         col = apply_atmospheric_fog(col, in.world_pos);
-        // Keep the vanilla texture coverage, including fully transparent pane pixels.
-        let alpha = mix(tex_albedo.a, 1.0, fresnel * 0.16 * tex_albedo.a);
+        // Clear glass centers get subtle dielectric Fresnel reflection + glint in Vibrant mode.
+        let clear_alpha = clamp(fresnel * 0.42 + spec * 0.35, 0.0, 0.65);
+        let alpha = select(
+            clamp(mix(tex_albedo.a, 1.0, fresnel * 0.28), 0.0, 0.96),
+            clear_alpha,
+            is_clear_pane,
+        );
         return vec4<f32>(max(col, vec3<f32>(0.0)), alpha);
     }}
 }}
@@ -1040,6 +1056,26 @@ fn composite_scene(uv: vec2<f32>) -> vec3<f32> {{
     }}
     if (frame.post_params.x > 0.0) {{
         scene += lens_highlights(uv) * frame.post_params.x * 0.85;
+    }}
+    if (frame.god_rays_params.x > 0.001 && frame.god_rays_params.w > 0.001) {{
+        let sun_uv = frame.god_rays_params.yz;
+        let to_sun = (sun_uv - uv) * (0.92 / 14.0);
+        var ray_uv = uv;
+        var rays = vec3<f32>(0.0);
+        var decay = 1.0;
+        for (var i = 0; i < 14; i += 1) {{
+            ray_uv += to_sun;
+            let inside = all(ray_uv >= vec2<f32>(0.0)) && all(ray_uv <= vec2<f32>(1.0));
+            if (inside) {{
+                let s = textureSampleLevel(tex_secondary, linear_sampler, ray_uv, 0.0).rgb;
+                rays += s * decay;
+            }}
+            decay *= 0.90;
+        }}
+        let sun_dist = length(uv - sun_uv);
+        let radial_falloff = exp(-sun_dist * 1.15);
+        scene += rays * frame.sun_color_intensity.rgb
+               * (frame.god_rays_params.x * frame.god_rays_params.w * radial_falloff * 0.068);
     }}
     if (frame.lens_effects.x > 0.0) {{
         var streak = vec3<f32>(0.0);

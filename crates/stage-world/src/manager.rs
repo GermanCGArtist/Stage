@@ -782,6 +782,19 @@ impl WorldMeshManager {
         camera_chunk: (i32, i32),
         level: u8,
     ) -> Option<MeshKind> {
+        self.mesh_kind_with_current(cx, cz, camera_chunk, level, None)
+    }
+
+    /// Picks the mesh tier with a small hysteresis band for already-uploaded chunks so
+    /// moving back and forth across a ring boundary never thrashes Full/LOD transitions.
+    fn mesh_kind_with_current(
+        &self,
+        cx: i32,
+        cz: i32,
+        camera_chunk: (i32, i32),
+        level: u8,
+        current: Option<MeshKind>,
+    ) -> Option<MeshKind> {
         let dx = cx.abs_diff(camera_chunk.0);
         let dz = cz.abs_diff(camera_chunk.1);
         let dist = dx.max(dz);
@@ -799,6 +812,21 @@ impl WorldMeshManager {
         let q = (self.settings.lod_quality.clamp(1, 4)) as u32;
         let ring2 = near.saturating_mul(1 + q.min(2));
         let ring4 = ring2.saturating_mul(2);
+
+        // Apply a 2-chunk hysteresis deadzone only when budget pressure is not active.
+        let h = if level == 0 { 2u32 } else { 0u32 };
+        if let Some(cur) = current {
+            match cur {
+                MeshKind::Full if dist <= near.saturating_add(h) => return Some(MeshKind::Full),
+                MeshKind::Lod(2) if dist > near && dist <= ring2.saturating_add(h) => {
+                    return Some(MeshKind::Lod(2));
+                }
+                MeshKind::Lod(4) if dist > ring2 && dist <= ring4.saturating_add(h) => {
+                    return Some(MeshKind::Lod(4));
+                }
+                _ => {}
+            }
+        }
 
         if dist <= ring2 {
             Some(MeshKind::Lod(2))
@@ -930,7 +958,9 @@ impl WorldMeshManager {
 
         for (cx, cz) in coords {
             let key = (cx, cz);
-            let desired = self.desired_mesh_kind(cx, cz, cam_chunk);
+            let current_kind = self.uploaded.get(&key).map(|r| r.kind);
+            let desired =
+                self.mesh_kind_with_current(cx, cz, cam_chunk, self.budget.level(), current_kind);
             let Some(kind) = desired else {
                 // Out of render distance: release GPU mesh if uploaded
                 out_of_range.push(key);

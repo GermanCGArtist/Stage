@@ -787,6 +787,9 @@ pub struct StageRenderer {
     /// Per-chunk particle anchor summary for context-aware leaves, embers, and fireflies.
     particle_anchors: HashMap<(i32, i32), ChunkParticleAnchors>,
     pt_worker: Option<PtWorker>,
+    /// Active mesh tier last sent to the path tracer at each coordinate so retiring an older
+    /// LOD/Full tier never deletes a newer replacement already uploaded there.
+    pt_chunk_kinds: HashMap<(i32, i32), MeshKind>,
     pt_prev_view_proj: Option<Mat4>,
     pt_prev_inv_view_proj: Option<Mat4>,
     pt_prev_camera_pos: Option<Vec3>,
@@ -1865,6 +1868,7 @@ impl StageRenderer {
             ray_build_pending: false,
             particle_anchors: HashMap::new(),
             pt_worker: None,
+            pt_chunk_kinds: HashMap::new(),
             pt_prev_view_proj: None,
             pt_prev_inv_view_proj: None,
             pt_prev_camera_pos: None,
@@ -2326,6 +2330,8 @@ impl StageRenderer {
     fn upload_traced_chunk(&mut self, upload: ChunkMeshUpload) {
         self.update_anchors(&upload);
         if let Some(worker) = &self.pt_worker {
+            self.pt_chunk_kinds
+                .insert((upload.cx, upload.cz), upload.kind);
             worker.upsert_chunk(upload);
             self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
@@ -2346,6 +2352,7 @@ impl StageRenderer {
 
     pub fn remove_chunk(&mut self, cx: i32, cz: i32) {
         self.particle_anchors.remove(&(cx, cz));
+        self.pt_chunk_kinds.remove(&(cx, cz));
         if let Some(worker) = &self.pt_worker {
             worker.remove_chunk(cx, cz);
             self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
@@ -2358,9 +2365,12 @@ impl StageRenderer {
         if matches!(kind, MeshKind::Full) {
             self.particle_anchors.remove(&(cx, cz));
         }
-        // OptiX stores a single active tier at each coordinate. World updates
-        // remove the previous tier before submitting its replacement.
-        if let Some(worker) = &self.pt_worker {
+        // Only remove from the path tracer when this tier is the one currently stored there;
+        // otherwise a newer replacement already atomically superseded it.
+        if let Some(worker) = &self.pt_worker
+            && self.pt_chunk_kinds.get(&(cx, cz)) == Some(&kind)
+        {
+            self.pt_chunk_kinds.remove(&(cx, cz));
             worker.remove_chunk(cx, cz);
             self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         }
@@ -2390,6 +2400,7 @@ impl StageRenderer {
         if let Some(worker) = &self.pt_worker {
             worker.clear_chunks();
         }
+        self.pt_chunk_kinds.clear();
         self.pt_scene_rev = self.pt_scene_rev.wrapping_add(1);
         self.pt_generation = self.pt_generation.wrapping_add(1);
         // A previous render may still be queued. Keep its slot until we
@@ -2418,6 +2429,7 @@ impl StageRenderer {
             old.shutdown();
         }
         self.pt_worker = backend.map(PtWorker::spawn);
+        self.pt_chunk_kinds.clear();
         self.pt_generation = self.pt_generation.wrapping_add(1);
         self.pt_in_flight = false;
         self.pt_prev_view_proj = None;
@@ -2620,6 +2632,7 @@ impl StageRenderer {
             bloom_threshold: pt_cfg.bloom_threshold,
             caustics_strength: pt_cfg.caustics_strength,
             volumetric_fog_steps: pt_cfg.volumetric_fog_steps,
+            god_rays: frame.look.god_rays,
             motion_blur_shutter: pt_cfg.motion_blur_shutter,
             weather_kind,
             weather_intensity: frame.look.weather.intensity,
@@ -3066,6 +3079,7 @@ impl StageRenderer {
                 frame.look.weather_rain,
                 frame.look.exposure_ev,
                 frame.look.fog_density,
+                frame.look.god_rays,
                 frame.look.cloud_coverage,
                 frame.look.cloud_density,
                 frame.look.water_reflection,
@@ -3781,6 +3795,33 @@ impl StageRenderer {
                 },
                 sample.jitter[0] + 0.5,
             ],
+            god_rays_params: {
+                let strength = if vanilla {
+                    0.0
+                } else {
+                    frame.look.god_rays.clamp(0.0, 2.0)
+                };
+                if strength > 0.001 {
+                    let far_sun = camera.position + sun_dir * 500.0;
+                    let sun_clip = view_proj * far_sun.extend(1.0);
+                    let sun_elev = ((sun_dir.y + 0.06) / 0.18).clamp(0.0, 1.0);
+                    let fwd_dot = camera.forward().dot(sun_dir);
+                    let facing = ((fwd_dot + 0.15) / 0.55).clamp(0.0, 1.0);
+                    let rain_att = 1.0 - 0.72 * frame.look.weather_rain.clamp(0.0, 1.0);
+                    let (su, sv, vis) = if sun_clip.w > 1e-4 {
+                        let ndc_x = sun_clip.x / sun_clip.w;
+                        let ndc_y = sun_clip.y / sun_clip.w;
+                        let u = (ndc_x * 0.5 + 0.5).clamp(-0.5, 1.5);
+                        let v = (0.5 - ndc_y * 0.5).clamp(-0.5, 1.5);
+                        (u, v, sun_elev * facing * rain_att)
+                    } else {
+                        (0.5, 0.5, 0.0)
+                    };
+                    [strength, su, sv, vis]
+                } else {
+                    [0.0; 4]
+                }
+            },
             sky: sky.rows,
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));

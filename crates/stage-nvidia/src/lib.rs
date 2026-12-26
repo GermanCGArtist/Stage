@@ -483,7 +483,7 @@ impl stage_render::PathTracerBackend for OptixPathTracer {
             wind_strength: params.wind_strength,
             wind_direction_deg: params.wind_direction_deg,
             wind_gustiness: params.wind_gustiness,
-            pad0: 0,
+            god_rays: params.god_rays,
             light_mix: params.light_mix,
             sky: params.sky,
         };

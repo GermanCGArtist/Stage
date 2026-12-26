@@ -195,7 +195,13 @@ void tint_shadow(const RTCFilterFunctionNArguments* args) {
     auto* query = reinterpret_cast<Query*>(args->context);
     const auto* hit = reinterpret_cast<const RTCHit*>(args->hit);
     const auto& mesh = *static_cast<const Mesh*>(args->geometryUserPtr);
-    query->light = query->light * pt_translucent_tint(pt_face_vertex(mesh.faces[hit->primID >> 1], hit->primID, 0u));
+    const PtFace& face = mesh.faces[hit->primID >> 1];
+    query->light = query->light * pt_translucent_tint(
+        *query->params,
+        pt_face_vertex(face, hit->primID, 0u),
+        pt_face_vertex(face, hit->primID, 1u),
+        pt_face_vertex(face, hit->primID, 2u),
+        {hit->u, hit->v});
     args->valid[0] = 0;
 }
 
@@ -221,7 +227,10 @@ float srgb_to_lin(float c) {
 // The same triangles and weights as in stage-nvidia/native/path_tracer_bridge.cpp.
 void collect_emissives(const PtFaceMeshView& mesh, std::vector<PtEmissiveTri>& out) {
     for (size_t i = 0; i < size_t(mesh.face_count) * 6; i += 3) {
-        const uint32_t tint = mesh.faces[i / 6].tint_emissive;
+        const PtFace& face = mesh.faces[i / 6];
+        // Distant coarse LOD faces must never hijack the global emissive CDF.
+        if (((face.material >> 24) & PT_MAT_LOD) != 0u) continue;
+        const uint32_t tint = face.tint_emissive;
         const uint32_t strength = tint >> 24;
         if (strength < 16u) continue;
         const float* a = mesh.positions[mesh.indices[i]];
