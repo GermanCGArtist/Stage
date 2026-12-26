@@ -114,13 +114,7 @@ SKY_FN v3 cross(v3 a, v3 b) {
 }
 
 SKY_FN v4 frame_sky(PT_PARAMS launch, int row) {
-    const v4 r(launch.sky[row * 4], launch.sky[row * 4 + 1], launch.sky[row * 4 + 2], launch.sky[row * 4 + 3]);
-    if (row == 1) {
-        // The light mixer dims the sun apart from the sky.
-        const float gain = launch.light_mix[0] / fmaxf(launch.light_mix[1], 1e-3f);
-        return v4(r.x * gain, r.y * gain, r.z * gain, r.w);
-    }
-    return r;
+    return v4(launch.sky[row * 4], launch.sky[row * 4 + 1], launch.sky[row * 4 + 2], launch.sky[row * 4 + 3]);
 }
 SKY_FN v4 frame_camera_pos_time(PT_PARAMS launch) {
     return v4(launch.camera_pos[0], launch.camera_pos[1], launch.camera_pos[2], launch.time_secs);

@@ -12,6 +12,7 @@ struct PtEmissiveTri {
     float area;
     float normal[3];
     float power;       // area * luminance(emission) for CDF importance sampling
+    uint32_t light_source;
 };
 
 struct PtHitGroupData {

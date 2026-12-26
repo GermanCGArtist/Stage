@@ -2616,7 +2616,7 @@ impl StageRenderer {
             dof_aperture_blades: pt_cfg.dof_aperture_blades,
             adaptive_sampling: pt_cfg.adaptive_sampling,
             adaptive_threshold: pt_cfg.adaptive_threshold,
-            bloom_intensity: pt_cfg.bloom_intensity,
+            bloom_intensity: 0.0, // Applied once by wgpu's encode_bloom (skipped in Vanilla).
             bloom_threshold: pt_cfg.bloom_threshold,
             caustics_strength: pt_cfg.caustics_strength,
             volumetric_fog_steps: pt_cfg.volumetric_fog_steps,
@@ -3782,16 +3782,9 @@ impl StageRenderer {
         };
         queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        let rt_covers_shadows = self.ray_active
-            && self
-                .ray_renderer
-                .as_ref()
-                .is_some_and(|r| r.scene.is_some())
-            && self.targets.as_ref().is_some_and(|t| t.ray_mask.is_some());
-
         if sample.first {
             self.prepare_frame_geometry(device, queue, frame, &cascades);
-            if !vanilla && sun_dir.y > -0.08 && !rt_covers_shadows {
+            if !vanilla && sun_dir.y > -0.08 {
                 self.encode_shadows(encoder, &cascades);
             }
         }

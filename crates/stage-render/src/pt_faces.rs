@@ -29,9 +29,11 @@ pub struct PtFace {
     /// Bits `0..16` tile, `16..20` normal, `20..24` block light, `24..28`
     /// material flags, `28..32` recorded light source.
     pub material: u32,
+    /// Emissive block's `SceneLight` discriminant (bits `4..8` of `TerrainVertex::normal_ao_light`).
+    pub emitter: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<PtFace>() == 44);
+const _: () = assert!(std::mem::size_of::<PtFace>() == 48);
 
 /// Faces to keep plus the triangles to build the acceleration structure from.
 #[derive(Debug, Default)]
@@ -110,6 +112,7 @@ impl PtFaceMesh {
             uv_b: std::array::from_fn(|i| part(UV_B + i)),
             tint_emissive: first.tint_emissive,
             material: tile | (nal & 0xf) << 16 | ((nal >> 16) & 0xf) << 20 | (nal & 0xff00_0000),
+            emitter: (nal >> 4) & 0xf,
         });
         Ok(())
     }
@@ -248,6 +251,7 @@ mod tests {
             }
             let f = faces.faces[0];
             assert_eq!(f.material, 0xA974_0000 | 1234);
+            assert_eq!(f.emitter, 0);
             assert_eq!(f.tint_emissive, 0x8012_3456);
             let half = |v: [u16; 2]| v.map(|b| f16::from_bits(b).to_f32());
             let uv = |i: usize| {
@@ -259,6 +263,17 @@ mod tests {
             assert_eq!(half(f.uv_a), sub(uv(1), uv(0)));
             assert_eq!(half(f.uv_b), sub(uv(5), uv(0)));
         }
+    }
+
+    #[test]
+    fn preserves_emitter_light_source() {
+        let mut m = mesh(WALL, &[0, 1, 2, 0, 2, 3]);
+        for v in &mut m.vertices {
+            v.normal_ao_light = 0x59C7_F054;
+        }
+        let faces = compact(&m);
+        assert_eq!(faces.faces[0].emitter, 5);
+        assert_eq!(faces.faces[0].material >> 28, 5);
     }
 
     #[test]

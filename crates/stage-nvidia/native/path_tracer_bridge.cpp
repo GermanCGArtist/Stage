@@ -273,6 +273,8 @@ struct StageNvPtContext {
     uint32_t den_render_h = 0;
     uint32_t den_out_w = 0;
     uint32_t den_out_h = 0;
+    uint32_t internal_guide_w = 0;
+    uint32_t internal_guide_h = 0;
     size_t internal_guide_bytes = 0;
     CUdeviceptr d_den_state = 0;
     size_t den_state_bytes = 0;
@@ -285,6 +287,7 @@ struct StageNvPtContext {
     cudaEvent_t ev_after_denoise = nullptr;
     cudaEvent_t ev_end = nullptr;
     bool has_prev_frame = false;
+    bool has_prev_denoised = false;
 
     void free_denoiser() {
         if (denoiser) { optixDenoiserDestroy(denoiser); denoiser = nullptr; }
@@ -292,8 +295,10 @@ struct StageNvPtContext {
         if (d_den_scratch) { cudaFree((void*)d_den_scratch); d_den_scratch = 0; den_scratch_bytes = 0; }
         if (d_internal_prev) { cudaFree((void*)d_internal_prev); d_internal_prev = 0; }
         if (d_internal_curr) { cudaFree((void*)d_internal_curr); d_internal_curr = 0; }
+        internal_guide_w = internal_guide_h = 0;
         internal_guide_bytes = 0;
         has_prev_frame = false;
+        has_prev_denoised = false;
     }
 
     void free_targets() {
@@ -312,6 +317,7 @@ struct StageNvPtContext {
         if (d_out_half) { cudaFree((void*)d_out_half); d_out_half = 0; }
         render_w = render_h = out_w = out_h = 0;
         has_prev_frame = false;
+        has_prev_denoised = false;
     }
 };
 
@@ -545,7 +551,11 @@ static int32_t ensure_targets_and_denoiser(
         ctx->den_scratch_bytes));
 
     if (cfg->temporal) {
-        ctx->internal_guide_bytes = (size_t)rw * rh * dsizes.internalGuideLayerPixelSizeInBytes;
+        const uint32_t iw = cfg->upscale_2x ? rw * 2u : rw;
+        const uint32_t ih = cfg->upscale_2x ? rh * 2u : rh;
+        ctx->internal_guide_w = iw;
+        ctx->internal_guide_h = ih;
+        ctx->internal_guide_bytes = (size_t)iw * ih * dsizes.internalGuideLayerPixelSizeInBytes;
         if (ctx->internal_guide_bytes > 0) {
             CHECK_CUDA(cudaMalloc((void**)&ctx->d_internal_prev, ctx->internal_guide_bytes));
             CHECK_CUDA(cudaMalloc((void**)&ctx->d_internal_curr, ctx->internal_guide_bytes));
@@ -563,6 +573,7 @@ static int32_t ensure_targets_and_denoiser(
     ctx->den_out_w = ow;
     ctx->den_out_h = oh;
     ctx->has_prev_frame = false;
+    ctx->has_prev_denoised = false;
     return 0;
 }
 
@@ -1074,6 +1085,7 @@ extern "C" int32_t nv_pt_upsert_chunk(
             tri.normal[2] = nz / area2;
             float lum = 0.2126f * tri.emission[0] + 0.7152f * tri.emission[1] + 0.0722f * tri.emission[2];
             tri.power = std::max(tri.area * lum, 1e-5f);
+            tri.light_source = mesh.faces[i / 6].emitter & 15u;
             entry.emissives.push_back(tri);
         }
     };
@@ -1132,7 +1144,7 @@ extern "C" void nv_pt_clear_chunks(StageNvPtContext* ctx) {
     if (ctx->d_ias) { cudaFree((void*)ctx->d_ias); ctx->d_ias = 0; ctx->ias_cap = 0; }
     ctx->ias_handle = 0;
     ctx->chunks_dirty = true;
-    ctx->ias_dirty = false;
+    ctx->ias_dirty = (ctx->ent_gas_handle != 0 && ctx->ent_icount >= 3);
     ctx->had_ent_in_ias = false;
     if (ctx->d_emissives) { cudaFree((void*)ctx->d_emissives); ctx->d_emissives = 0; }
     if (ctx->d_emissive_cdf) { cudaFree((void*)ctx->d_emissive_cdf); ctx->d_emissive_cdf = 0; }
@@ -1140,6 +1152,7 @@ extern "C" void nv_pt_clear_chunks(StageNvPtContext* ctx) {
     ctx->emissive_total_power = 0.0f;
     ctx->emissives_dirty = false;
     ctx->has_prev_frame = false;
+    ctx->has_prev_denoised = false;
     ctx->accum_samples = 0;
 }
 
@@ -1515,12 +1528,12 @@ extern "C" int32_t nv_pt_render(
         guide.normal = in_normal;
         if (cfg->temporal) {
             guide.flow = in_flow;
-            if (ctx->internal_guide_bytes > 0) {
+            if (ctx->internal_guide_bytes > 0 && ctx->internal_guide_w > 0 && ctx->internal_guide_h > 0) {
                 guide.previousOutputInternalGuideLayer.data = ctx->d_internal_prev;
-                guide.previousOutputInternalGuideLayer.width = ctx->render_w;
-                guide.previousOutputInternalGuideLayer.height = ctx->render_h;
-                guide.previousOutputInternalGuideLayer.pixelStrideInBytes = (unsigned int)(ctx->internal_guide_bytes / ((size_t)ctx->render_w * ctx->render_h));
-                guide.previousOutputInternalGuideLayer.rowStrideInBytes = guide.previousOutputInternalGuideLayer.pixelStrideInBytes * ctx->render_w;
+                guide.previousOutputInternalGuideLayer.width = ctx->internal_guide_w;
+                guide.previousOutputInternalGuideLayer.height = ctx->internal_guide_h;
+                guide.previousOutputInternalGuideLayer.pixelStrideInBytes = (unsigned int)(ctx->internal_guide_bytes / ((size_t)ctx->internal_guide_w * ctx->internal_guide_h));
+                guide.previousOutputInternalGuideLayer.rowStrideInBytes = guide.previousOutputInternalGuideLayer.pixelStrideInBytes * ctx->internal_guide_w;
                 guide.previousOutputInternalGuideLayer.format = OPTIX_PIXEL_FORMAT_INTERNAL_GUIDE_LAYER;
 
                 guide.outputInternalGuideLayer = guide.previousOutputInternalGuideLayer;
@@ -1547,7 +1560,7 @@ extern "C" int32_t nv_pt_render(
         OptixDenoiserParams dparams{};
         dparams.hdrIntensity = ctx->d_den_intensity;
         dparams.blendFactor = 0.0f;
-        dparams.temporalModeUsePreviousLayers = (cfg->temporal && ctx->has_prev_frame && !cfg->reset_history) ? 1u : 0u;
+        dparams.temporalModeUsePreviousLayers = (cfg->temporal && ctx->has_prev_denoised && !cfg->reset_history) ? 1u : 0u;
 
         CHECK_OPTIX(optixDenoiserInvoke(
             ctx->denoiser,
@@ -1567,10 +1580,13 @@ extern "C" int32_t nv_pt_render(
             std::swap(ctx->d_denoised, ctx->d_prev_denoised);
             std::swap(ctx->d_internal_prev, ctx->d_internal_curr);
             final_hdr = reinterpret_cast<const float4*>(ctx->d_prev_denoised);
+            ctx->has_prev_denoised = true;
         } else {
             final_hdr = reinterpret_cast<const float4*>(ctx->d_denoised);
+            ctx->has_prev_denoised = false;
         }
-        ctx->has_prev_frame = true;
+    } else {
+        ctx->has_prev_denoised = false;
     }
     CHECK_CUDA(cudaEventRecord(ctx->ev_after_denoise, ctx->stream));
 
@@ -1594,6 +1610,7 @@ extern "C" int32_t nv_pt_render(
     CHECK_CUDA(cudaMemcpyAsync(ctx->h_out_pinned, (void*)ctx->d_out_half, expected_u16 * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx->stream));
     CHECK_CUDA(cudaEventRecord(ctx->ev_end, ctx->stream));
     CHECK_CUDA(cudaStreamSynchronize(ctx->stream));
+    ctx->has_prev_frame = true;
 
     std::memcpy(out_rgba16f, ctx->h_out_pinned, expected_u16 * sizeof(uint16_t));
 

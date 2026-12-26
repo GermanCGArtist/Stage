@@ -213,6 +213,7 @@ struct StageMetalPtContext {
     id<MTLTexture> mfx_motion_tex = nil;
     id<MTLTexture> mfx_output_tex = nil;
     bool has_prev_frame = false;
+    bool has_prev_denoised = false;
 
     float last_ias_ms = 0.0f;
     float last_trace_ms = 0.0f;
@@ -296,6 +297,7 @@ struct StageMetalPtContext {
         mfx_motion_tex = nil;
         mfx_output_tex = nil;
         has_prev_frame = false;
+        has_prev_denoised = false;
     }
 
     void rebuild_residency() {
@@ -431,6 +433,7 @@ int32_t ensure_targets_and_mfx(
         ctx->bloom_h = bh;
         ctx->accum_samples = 0;
         ctx->has_prev_frame = false;
+        ctx->has_prev_denoised = false;
     }
 
     if (!ctx->params_buf) {
@@ -836,6 +839,7 @@ extern "C" int32_t metal_pt_upsert_chunk(
                 tri.normal[2] = nz / area2;
                 float lum = 0.2126f * tri.emission[0] + 0.7152f * tri.emission[1] + 0.0722f * tri.emission[2];
                 tri.power = std::max(tri.area * lum, 1e-5f);
+                tri.light_source = mesh.faces[i / 6].emitter & 15u;
                 entry.emissives.push_back(tri);
             }
         };
@@ -899,10 +903,11 @@ extern "C" void metal_pt_clear_chunks(StageMetalPtContext* ctx) {
     ctx->emissive_count = 0;
     ctx->emissive_total_power = 0.0f;
     ctx->chunks_dirty = true;
-    ctx->ias_dirty = false;
+    ctx->ias_dirty = (ctx->ent_blas != nil && ctx->ent_icount >= 3);
     ctx->emissives_dirty = false;
     ctx->had_ent_in_ias = false;
     ctx->has_prev_frame = false;
+    ctx->has_prev_denoised = false;
     ctx->residency_dirty = true;
     ctx->accum_samples = 0;
 }
@@ -1267,13 +1272,15 @@ extern "C" int32_t metal_pt_render(
                 scaler.motionVectorScaleY = 1.0f;
                 scaler.jitterOffsetX = 0.0f;
                 scaler.jitterOffsetY = 0.0f;
-                scaler.shouldResetHistory = (cfg->reset_history != 0u || !ctx->has_prev_frame) ? YES : NO;
+                scaler.shouldResetHistory = (cfg->reset_history != 0u || cfg->temporal == 0u || !ctx->has_prev_denoised) ? YES : NO;
                 scaler.worldToViewMatrix = load_mat4(frame->view_proj);
                 scaler.viewToClipMatrix = matrix_identity_float4x4;
                 [scaler encodeToCommandBuffer:cb];
                 denoised_to_tex = true;
-                ctx->has_prev_frame = true;
+                ctx->has_prev_denoised = (cfg->temporal != 0u);
             }
+        } else {
+            ctx->has_prev_denoised = false;
         }
 
         // 4. Optional Bloom + Pack into shared RGBA16F buffer
@@ -1363,6 +1370,7 @@ extern "C" int32_t metal_pt_render(
             write_err(err_buf, err_cap, msg);
             return -1;
         }
+        ctx->has_prev_frame = true;
 
         std::memcpy(out_rgba16f, ctx->out_half_buf.contents, expected_u16 * sizeof(uint16_t));
 

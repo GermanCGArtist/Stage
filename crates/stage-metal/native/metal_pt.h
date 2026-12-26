@@ -13,7 +13,7 @@ struct PtEmissiveTri {
     float v1[3];
     float power;
     float v2[3];
-    float pad0;
+    uint32_t light_source;
     float normal[3];
     float pad1;
     float emission[3];

@@ -398,12 +398,12 @@ fn vs_terrain(in: TerrainVsIn) -> TerrainVsOut {{
     let baked_source = (in.normal_ao_light >> 28u) & 15u;
     let block_light = f32((in.normal_ao_light >> 16u) & 15u) / 15.0 * sqrt(light_gain(baked_source));
     let sky_light = f32((in.normal_ao_light >> 20u) & 15u) / 15.0;
-    let flags = (in.normal_ao_light >> 24u) & 255u;
+    let emitter = (in.normal_ao_light >> 4u) & 15u;
+    let flags = ((in.normal_ao_light >> 24u) & 255u) | (emitter << 8u);
 
     let r = f32(in.tint_emissive & 255u) / 255.0;
     let g = f32((in.tint_emissive >> 8u) & 255u) / 255.0;
     let b = f32((in.tint_emissive >> 16u) & 255u) / 255.0;
-    let emitter = (in.normal_ao_light >> 4u) & 15u;
     let emissive = f32((in.tint_emissive >> 24u) & 255u) / 255.0 * light_gain(emitter);
 
     var wpos = in.pos;
@@ -617,12 +617,15 @@ fn shade_solid(in: TerrainVsOut, is_cutout: bool) -> vec4<f32> {{
 
     // Warm Torch/Lantern Block Light + HDR Emissive Glow (> 1.0 linear HDR for bloom)
     let bl_curve = block_light * block_light;
-    let source = in.flags >> 4u;
+    let source = (in.flags >> 4u) & 15u;
     let cool_light = source == 2u || source == 4u || source == 5u || source == 10u;
     let local_tint = select(vec3<f32>(1.28, 0.68, 0.26), vec3<f32>(0.62, 0.93, 1.24), cool_light);
     let warm_block_light = local_tint * bl_curve * 1.25 * mix(0.55, 1.0, ao);
+    let emitter = (in.flags >> 8u) & 15u;
+    let cool_emitter = emitter == 2u || emitter == 4u || emitter == 5u || emitter == 10u;
+    let emitter_tint = select(vec3<f32>(1.28, 0.68, 0.26), vec3<f32>(0.62, 0.93, 1.24), cool_emitter);
     let texel_glow = smoothstep(0.16, 0.7, max(base_albedo.r, max(base_albedo.g, base_albedo.b)));
-    let emissive_hdr = base_albedo * (emissive * 3.8) + local_tint * (texel_glow * emissive * 0.55);
+    let emissive_hdr = base_albedo * (emissive * 3.8) + emitter_tint * (texel_glow * emissive * 0.55);
 
     var lit = base_albedo * (direct_sun + hemi_ambient * contact + warm_block_light)
             + sss

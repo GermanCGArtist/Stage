@@ -76,6 +76,7 @@ struct PtEmissiveTri {
     float area;
     float normal[3];
     float power; // area * luminance(emission) for CDF importance sampling
+    uint32_t light_source;
 };
 
 // Matches FrameFields in src/lib.rs.
@@ -241,6 +242,7 @@ void collect_emissives(const PtFaceMeshView& mesh, std::vector<PtEmissiveTri>& o
         tri.normal[1] = n.y / area2;
         tri.normal[2] = n.z / area2;
         tri.power = std::max(tri.area * luminance3(f3(tri.emission[0], tri.emission[1], tri.emission[2])), 1e-5f);
+        tri.light_source = mesh.faces[i / 6].emitter & 15u;
         out.push_back(tri);
     }
 }

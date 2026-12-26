@@ -30,8 +30,9 @@ struct PtFace {
     uint16_t uv_b[2];
     uint32_t tint_emissive;
     uint32_t material;
+    uint32_t emitter;
 };
-static_assert(sizeof(PtFace) == 44, "PtFace must be 44 bytes");
+static_assert(sizeof(PtFace) == 48, "PtFace must be 48 bytes");
 
 #ifndef __METAL_VERSION__
 // One layer of a chunk upload. Matches stage_render::pt_faces::PtFaceMeshView.

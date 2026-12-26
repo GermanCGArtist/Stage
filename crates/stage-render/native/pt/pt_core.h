@@ -228,7 +228,7 @@ PT_FN float integrate_height_fog_layer(
     float ta = t_start;
     float tb = t_end;
 
-    if (ya < ref_y && yb < ref_y) {
+    if (ya <= ref_y && yb <= ref_y) {
         return base_sigma * (tb - ta);
     }
     if (ya < ref_y && yb > ref_y) {
@@ -279,27 +279,28 @@ PT_FN uint32_t sample_emissive_cdf(float u, const PT_GLOBAL float* cdf, uint32_t
     return lo;
 }
 
-// Applies light_mix[12] sliders matching SceneLight::ALL:
-// 0=Torch, 1=SoulTorch, 2=Lantern, 3=SoulLantern, 4=SeaLantern, 5=Glowstone,
-// 6=RedstoneLamp, 7=Froglight, 8=Shroomlight, 9=EndRod, 10=Fire/Lava, 11=Other.
+// Applies light_mix[12] sliders matching SceneLight enum discriminants:
+// 0=Other, 1=Torch, 2=SoulTorch, 3=Lantern, 4=SoulLantern, 5=SeaLantern,
+// 6=Glowstone, 7=RedstoneLamp, 8=Froglight, 9=Shroomlight, 10=EndRod, 11=Fire.
+// Pass a value >= 12 (e.g. 16u) when the source id is unavailable to fall back to color heuristics.
 PT_FN float3 apply_emissive_light_mix(float3 em, uint32_t light_source, PT_PARAMS p) {
     float max_c = fmaxf(em.x, fmaxf(em.y, em.z));
     if (max_c < 1e-5f) return em;
     float mix_val = 1.0f;
-    if (light_source >= 1u && light_source <= 12u) {
-        mix_val = p.light_mix[light_source - 1u];
+    if (light_source < 12u) {
+        mix_val = p.light_mix[light_source];
     } else if (em.z > em.x * 1.15f && em.z > em.y * 0.95f) {
         // Cool cyan/blue (sea lanterns, soul lanterns, soul torches)
-        mix_val = p.light_mix[4];
+        mix_val = p.light_mix[5];
     } else if (em.y > em.x * 1.15f && em.y > em.z * 1.15f) {
         // Greenish (froglight / glow lichen)
-        mix_val = p.light_mix[7];
+        mix_val = p.light_mix[8];
     } else if (fabsf(em.x - em.z) < max_c * 0.2f && fabsf(em.x - em.y) < max_c * 0.2f) {
         // Neutral white (end rods, pearlescent froglights, sea lanterns)
-        mix_val = p.light_mix[4];
+        mix_val = p.light_mix[5];
     } else {
         // Warm (torches, lanterns, glowstone, lava, redstone lamps)
-        mix_val = p.light_mix[0];
+        mix_val = p.light_mix[1];
     }
     return em * fmaxf(mix_val, 0.0f);
 }
@@ -539,8 +540,7 @@ PT_FN float3 eval_sky(float3 dir, bool detail, PT_PARAMS p) {
     const sky::v3 d(normalize3(dir));
     const float jitter = hash21_f(dir.x * 917.0f + dir.y * 331.0f, dir.z * 773.0f + float(p.frame_index & 1023u));
     const sky::v3 c = sky::full_sky(p, d, 0.0008f, detail ? 1.0f : 0.0f, detail, jitter);
-    const float gain = fmaxf(p.light_mix[1], 0.0f);
-    return f3(c.x, c.y, c.z) * gain;
+    return f3(c.x, c.y, c.z);
 }
 
 // ---------------------------------------------------------------------------
@@ -572,9 +572,10 @@ struct RadiancePayload {
     float sss;         // LabPBR porosity/subsurface hint [0,1]
     float emissive_area;
     float block_light; // baked Minecraft block light [0..15]
-    uint32_t light_source; // encoded SceneLight id (1..12, 0=none)
+    uint32_t light_source; // encoded SceneLight id (0..11)
     uint32_t flags;
     uint32_t is_entity;
+    uint32_t in_emissive_cdf;
 };
 
 // First-hit data that backends turn into denoiser guides.
@@ -614,6 +615,7 @@ PT_FN PtTerrainVertex pt_face_vertex(PT_LOCAL_REF(PtFace) face, uint32_t prim, u
     v.uv_tile[2] = float(face.material & 0xffffu);
     v.normal_ao_light = (face.material & 0xff000000u)
         | ((face.material >> 16) & 15u)
+        | ((face.emitter & 15u) << 4)
         | (((face.material >> 20) & 15u) << 16);
     v.tint_emissive = face.tint_emissive;
     return v;
@@ -653,7 +655,8 @@ PT_FN void pt_shade_terrain(
 
     float block_light = float((v0.normal_ao_light >> 16) & 15u);
     uint32_t flags = (v0.normal_ao_light >> 24) & 15u;
-    uint32_t light_source = (v0.normal_ao_light >> 28) & 15u;
+    uint32_t emitter_source = (v0.normal_ao_light >> 4) & 15u;
+    uint32_t baked_source = (v0.normal_ao_light >> 28) & 15u;
     float4 tex = ((flags & PT_MAT_LOD) != 0u)
         ? f4(1.0f, 1.0f, 1.0f, 1.0f)
         : sample_atlas(PT_SCENE_ARGS, u, v, tile_id);
@@ -758,9 +761,10 @@ PT_FN void pt_shade_terrain(
     pay.sss = sss;
     pay.emissive_area = raw_geo_len * 0.5f;
     pay.block_light = block_light;
-    pay.light_source = light_source;
+    pay.light_source = (dot3(emission, emission) > 1e-6f) ? emitter_source : baked_source;
     pay.flags = flags;
     pay.is_entity = 0u;
+    pay.in_emissive_cdf = (((te >> 24) & 255u) >= 16u) ? 1u : 0u;
     pay.emission = emission;
 }
 
@@ -810,6 +814,11 @@ PT_FN void pt_shade_entity(
     float3 ent_emission = (max_vc > 1.0f) ? vcol : f3(0.0f, 0.0f, 0.0f);
     if (max_vc > 1.0f) {
         albedo = clamp3(albedo, 0.0f, 1.0f);
+    } else if (v0.skin_layer == 0xFFFFFFFFu) {
+        albedo = f3(
+            srgb_to_linear_c(albedo.x),
+            srgb_to_linear_c(albedo.y),
+            srgb_to_linear_c(albedo.z));
     }
 
     pay.hit = 1u;
@@ -828,6 +837,7 @@ PT_FN void pt_shade_entity(
     pay.light_source = 0u;
     pay.flags = 0u;
     pay.is_entity = 1u;
+    pay.in_emissive_cdf = 0u;
     pay.emission = ent_emission;
 }
 
@@ -1065,7 +1075,7 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
             // Emissive contribution with balance-heuristic MIS matching power CDF PDF
             if (dot3(pay.emission, pay.emission) > 1e-6f) {
                 float3 mixed_em = apply_emissive_light_mix(pay.emission, pay.light_source, p);
-                if (specular_bounce || bounce == 0u || p.emissive_count == 0u || p.emissive_total_power <= 1e-6f) {
+                if (specular_bounce || bounce == 0u || pay.in_emissive_cdf == 0u || pay.is_entity != 0u || pay.t >= 96.0f || p.emissive_count == 0u || p.emissive_total_power <= 1e-6f) {
                     sample_rad = sample_rad + throughput * mixed_em;
                 } else {
                     float cos_l = fmaxf(fabsf(dot3(pay.geo_normal, ray_dir)), 0.01f);
@@ -1213,14 +1223,14 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
                     float3 tr = trace_shadow_transmittance(PT_SCENE_ARGS, offset_ray(pay.pos, geo_n), s_jitter, WORLD_RAY_MAX);
                     float cloud_tr = eval_cloud_transmittance(pay.pos, s_jitter, p);
                     float caustic_boost = 1.0f;
-                    if (in_water && p.caustics_strength > 0.001f) {
-                        caustic_boost = 1.0f + eval_water_caustics(pay.pos, p.time_secs, p) * p.caustics_strength;
+                    float caustic_mul = p.caustics_strength * fmaxf(p.water_caustics, 0.0f);
+                    if (in_water && caustic_mul > 0.001f) {
+                        caustic_boost = 1.0f + eval_water_caustics(pay.pos, p.time_secs, p) * caustic_mul;
                     }
                     float rain_att = 1.0f - 0.72f * clampf(p.weather_rain, 0.0f, 1.0f);
-                    float sun_mix = fmaxf(p.light_mix[0], 0.0f);
                     float3 sun_col = pt_load3(p.sun_color);
                     float3 brdf = eval_ggx_brdf(n, view_dir, s_jitter, albedo, metallic, f0, alpha);
-                    sample_rad = sample_rad + throughput * brdf * sun_col * tr * (ndl * p.sun_intensity * 3.1f * rain_att * cloud_tr * caustic_boost * sun_mix);
+                    sample_rad = sample_rad + throughput * brdf * sun_col * tr * (ndl * p.sun_intensity * 3.1f * rain_att * cloud_tr * caustic_boost);
                 }
             }
 
@@ -1261,7 +1271,7 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
                                 float w_nee = balance_heuristic(pdf_light, pdf_bsdf);
 
                                 float3 brdf = eval_ggx_brdf(n, view_dir, ldir, albedo, metallic, f0, alpha);
-                                float3 em = apply_emissive_light_mix(f3(tri.emission[0], tri.emission[1], tri.emission[2]), 0u, p);
+                                float3 em = apply_emissive_light_mix(f3(tri.emission[0], tri.emission[1], tri.emission[2]), tri.light_source, p);
                                 float3 contrib = throughput * brdf * em * tr * (ndl * w_nee / fmaxf(pdf_light, 1e-6f));
                                 nee_sum = nee_sum + clamp3(contrib, 0.0f, 32.0f);
                             }
@@ -1345,8 +1355,6 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
             float3 sun_col = pt_load3(p.sun_color);
             float3 sky_zen = pt_load3(p.sky_zenith);
             float3 sky_hor = pt_load3(p.sky_horizon);
-            float sun_mix = fmaxf(p.light_mix[0], 0.0f);
-            float sky_mix = fmaxf(p.light_mix[1], 0.0f);
             float rain = clampf(p.weather_rain, 0.0f, 1.0f);
             float rain_att = 1.0f - 0.55f * rain;
             float cos_sun = dot3(primary_dir, sun_dir);
@@ -1354,8 +1362,8 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
             float day_vis = smoothstepf(-0.12f, 0.12f, sun_dir.y);
             float mie = powf(clampf(cos_sun, 0.0f, 1.0f), 16.0f) * 0.45f * day_vis * (1.0f - 0.7f * rain);
             float fog_elev = powf(clampf(primary_dir.y, 0.0f, 1.0f), 0.52f);
-            float3 ambient_fog = lerp3(sky_hor, sky_zen, fog_elev) * sky_mix
-                               + sun_col * (mie * p.sun_intensity * 0.25f * sun_mix);
+            float3 ambient_fog = lerp3(sky_hor, sky_zen, fog_elev)
+                               + sun_col * (mie * p.sun_intensity * 0.25f);
             float trans = 1.0f;
             float3 scatter = f3(0.0f, 0.0f, 0.0f);
 
@@ -1376,7 +1384,7 @@ PT_FN bool pt_render_pixel(PT_SCENE_PARAMS, uint32_t px, uint32_t py, PT_OUT(PtP
                         float step_ext = 1.0f - step_trans;
                         float3 tr_sun = trace_shadow_transmittance(PT_SCENE_ARGS, p_s, sun_dir, WORLD_RAY_MAX);
                         float tr_cloud = eval_cloud_transmittance(p_s, sun_dir, p);
-                        float3 sun_in = sun_col * tr_sun * (phase * tr_cloud * p.sun_intensity * rain_att * sun_mix * sun_vis);
+                        float3 sun_in = sun_col * tr_sun * (phase * tr_cloud * p.sun_intensity * rain_att * sun_vis);
                         scatter = scatter + (ambient_fog + sun_in) * (trans * step_ext);
                         trans *= step_trans;
                     }

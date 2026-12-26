@@ -234,22 +234,39 @@ struct Surface<'a> {
 }
 impl Surface<'_> {
     fn face(&mut self, c: Column, dir: FaceDir, water: bool, points: [[f32; 3]; 4]) {
-        let v = self.registry.get(if water { c.water } else { c.solid });
+        let state = if water { c.water } else { c.solid };
+        let v = self.registry.get(state);
         let flags = BLOCK_FLAG_LOD | if water { BLOCK_FLAG_WATER } else { 0 };
         let light = if water { 240 } else { c.light };
+        let emitter = if water {
+            stage_types::SceneLight::Other
+        } else {
+            self.registry.light_source(state)
+        };
+        let baked = if !water && v.emissive > 0 {
+            emitter
+        } else {
+            stage_types::SceneLight::Other
+        };
         let tint = TerrainVertex::pack_tint_emissive(
             [v.lod_color[0], v.lod_color[1], v.lod_color[2]],
             v.emissive,
         );
-        let verts = points.map(|pos| TerrainVertex {
-            pos,
-            normal_ao_light: TerrainVertex::pack_normal_ao_light(
+        let block_light = ((light & 15) as u8).max(if water { 0 } else { v.emissive >> 4 });
+        let nl = TerrainVertex::with_light_sources(
+            TerrainVertex::pack_normal_ao_light(
                 dir as u8,
                 255,
-                (light & 15) as u8,
+                block_light,
                 (light >> 4) as u8,
                 flags,
             ),
+            emitter,
+            baked,
+        );
+        let verts = points.map(|pos| TerrainVertex {
+            pos,
+            normal_ao_light: nl,
             uv_tile: [0., 0., TILE_WHITE as f32],
             tint_emissive: tint,
         });
