@@ -91,14 +91,22 @@ fn file_name(path: &Path) -> String {
 
 impl StageApp {
     /// Adds the project as it is now to the render queue.
-    pub(crate) fn queue_export(&mut self) {
+    /// When `freeze_viewport` is true, unloads and freezes the viewport scene to free VRAM.
+    pub(crate) fn queue_export(&mut self, freeze_viewport: bool) {
         let ffmpeg = self.export_state.custom_ffmpeg_path.clone();
         let paused = self.render.queue.is_paused();
         match self.render.queue.add(&self.project, ffmpeg) {
             Ok(job) => {
                 let name = file_name(&job.output);
-                self.status_notice = Some(if paused {
+                if freeze_viewport {
+                    self.freeze_viewport();
+                }
+                self.status_notice = Some(if paused && freeze_viewport {
+                    format!("Added {name} (viewport unloaded). The render queue is paused")
+                } else if paused {
                     format!("Added {name}. The render queue is paused")
+                } else if freeze_viewport {
+                    format!("Added {name} to the render queue (viewport unloaded to free VRAM)")
                 } else {
                     format!("Added {name} to the render queue")
                 });
@@ -106,6 +114,26 @@ impl StageApp {
                 self.render.open = true;
             }
             Err(error) => self.status_notice = Some(format!("Not added: {error:#}")),
+        }
+    }
+
+    pub(crate) fn freeze_viewport(&mut self) {
+        self.playing = false;
+        self.viewport_frozen = true;
+        if let Some(session) = &mut self.session {
+            session.unload_viewport();
+        }
+    }
+
+    pub(crate) fn resume_viewport(&mut self) {
+        if !self.viewport_frozen {
+            return;
+        }
+        self.viewport_frozen = false;
+        let show_demo =
+            self.project.is_demo_project() && self.project.clips.iter().any(|clip| clip.enabled);
+        if let Some(session) = &mut self.session {
+            session.resume_viewport(show_demo);
         }
     }
 
@@ -117,10 +145,12 @@ impl StageApp {
             Some(session) => session.export_input(project, ffmpeg),
             None => ExportInput::new(ffmpeg),
         });
+        let mut finished_any = false;
         for event in events {
             let QueueEvent::Finished(id) = event else {
                 continue;
             };
+            finished_any = true;
             let Some(job) = self.render.queue.job(id) else {
                 continue;
             };
@@ -133,6 +163,9 @@ impl StageApp {
                     job.message.as_deref().unwrap_or("unknown error")
                 ),
             });
+        }
+        if finished_any && self.viewport_frozen && !self.render.queue.is_busy() {
+            self.resume_viewport();
         }
         if let Some(problem) = self.render.queue.take_problem() {
             self.status_notice = Some(problem);

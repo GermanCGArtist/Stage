@@ -86,6 +86,7 @@ struct StageApp {
 
     // Sub-view state
     viewport: ViewportState,
+    viewport_frozen: bool,
     timeline: TimelineUiState,
     updater: updates::Updater,
     show_export_modal: bool,
@@ -231,6 +232,7 @@ impl StageApp {
             selected_keyframe_idx: 1,
             player_jump_idx: 0,
             viewport: ViewportState::default(),
+            viewport_frozen: false,
             timeline: TimelineUiState::default(),
             updater: updates::Updater::default(),
             show_export_modal: cli.open_export_modal,
@@ -1334,26 +1336,76 @@ impl eframe::App for StageApp {
             .frame(egui::Frame::NONE.inner_margin(Margin::same(8)))
             .show(ctx, |ui| {
                 viewport_rect = ui.max_rect();
-                // The loaded scene still belongs to the previous project while one opens.
-                let session = if self.scene_pending() {
-                    None
+                if self.viewport_frozen {
+                    let mut resume = false;
+                    egui::Frame::NONE
+                        .fill(palette.bg)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(6.0)
+                        .show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            ui.centered_and_justified(|ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(ui.available_height() * 0.35);
+                                    ui.label(
+                                        egui::RichText::new("Viewport frozen for export")
+                                            .size(15.0)
+                                            .strong()
+                                            .color(palette.ink),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Scene unloaded from GPU memory to free VRAM while the render queue runs.",
+                                        )
+                                        .size(11.5)
+                                        .color(palette.ink_dim),
+                                    );
+                                    if let Some((fraction, label)) = self.render.progress() {
+                                        ui.add_space(10.0);
+                                        ui.add(
+                                            egui::ProgressBar::new(fraction)
+                                                .desired_width(240.0)
+                                                .text(label),
+                                        );
+                                    }
+                                    ui.add_space(12.0);
+                                    resume = theme::term_button(
+                                        ui,
+                                        &palette,
+                                        "Resume viewport",
+                                        ButtonTone::Cta,
+                                    )
+                                    .on_hover_text("Reload the live viewport scene back onto the GPU")
+                                    .clicked();
+                                });
+                            });
+                        });
+                    if resume {
+                        self.resume_viewport();
+                    }
                 } else {
-                    self.session.as_mut()
-                };
-                vp_actions = show_viewport(
-                    ui,
-                    &palette,
-                    &mut self.project,
-                    &mut self.viewport,
-                    session,
-                    elapsed_secs,
-                    !self.show_export_modal
-                        && !self.show_mub_modal
-                        && !self.updater.open
-                        && !self.show_preferences
-                        && !self.final_preview.covers_viewport()
-                        && !self.timeline.is_grabbing(),
-                );
+                    // The loaded scene still belongs to the previous project while one opens.
+                    let session = if self.scene_pending() {
+                        None
+                    } else {
+                        self.session.as_mut()
+                    };
+                    vp_actions = show_viewport(
+                        ui,
+                        &palette,
+                        &mut self.project,
+                        &mut self.viewport,
+                        session,
+                        elapsed_secs,
+                        !self.show_export_modal
+                            && !self.show_mub_modal
+                            && !self.updater.open
+                            && !self.show_preferences
+                            && !self.final_preview.covers_viewport()
+                            && !self.timeline.is_grabbing(),
+                    );
+                }
             });
         self.show_loading_card(ctx, &palette, viewport_rect);
         self.show_final_preview(ctx, &palette, viewport_rect);
@@ -1381,7 +1433,8 @@ impl eframe::App for StageApp {
             caps,
         ) {
             match exp_act {
-                ExportModalAction::Add => self.queue_export(),
+                ExportModalAction::Add => self.queue_export(false),
+                ExportModalAction::AddAndFreezeViewport => self.queue_export(true),
                 ExportModalAction::ReprobeEncoders(custom_path) => {
                     self.reprobe_encoders_async(custom_path);
                 }

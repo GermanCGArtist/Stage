@@ -271,6 +271,7 @@ impl StageApp {
             self.load_failed(format!("{error:#}"));
             return;
         }
+        self.viewport_frozen = false;
         if !loading.details_applied {
             details.apply(&mut self.project);
             self.timeline.history.absorb(&self.project);

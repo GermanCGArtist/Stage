@@ -1224,6 +1224,28 @@ impl SessionEngine {
             ffmpeg,
         }
     }
+
+    /// Unloads live viewport terrain and path-tracer scene memory from the GPU
+    /// so a background export can use the available VRAM.
+    pub fn unload_viewport(&mut self) {
+        self.pending_gpu_uploads.clear();
+        self.live.forget_terrain();
+        self.renderer.lock().clear_chunks();
+    }
+
+    /// Schedules the loaded world (or demo scene) to upload back to the GPU
+    /// after [`Self::unload_viewport`].
+    pub fn resume_viewport(&mut self, show_demo: bool) {
+        if let Some(world) = &mut self.world {
+            self.pending_gpu_uploads.clear();
+            world.edit(|w| w.invalidate_renderer());
+        } else if show_demo {
+            let mut renderer = self.renderer.lock();
+            for chunk in build_demo_citadel_chunks() {
+                renderer.upload_chunk(&self.device, chunk, Vec3::new(0.0, 90.0, 90.0));
+            }
+        }
+    }
 }
 
 pub fn enabled_extra_pack_paths(project: &StageProject) -> Vec<PathBuf> {

@@ -44,6 +44,8 @@ impl ExportModalState {
 pub enum ExportModalAction {
     /// Add the project to the render queue.
     Add,
+    /// Unload and freeze the viewport to free VRAM, then add the project to the render queue.
+    AddAndFreezeViewport,
     ReprobeEncoders(Option<String>),
 }
 
@@ -124,6 +126,7 @@ pub fn show_export_modal(
     }
     let mut action = None;
     let mut add = false;
+    let mut add_and_freeze = false;
     let summary = summary(project);
     *open = theme::dialog(
         ctx,
@@ -149,6 +152,16 @@ pub fn show_export_modal(
                 add = theme::term_button(ui, palette, "Add to render queue", ButtonTone::Cta)
                     .on_hover_text("Renders the project as it is now while you keep editing")
                     .clicked();
+                add_and_freeze = theme::term_button(
+                    ui,
+                    palette,
+                    "Queue & freeze viewport",
+                    ButtonTone::Subtle,
+                )
+                .on_hover_text(
+                    "Unloads and freezes the live viewport to free VRAM while the export renders",
+                )
+                .clicked();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let text = RichText::new(summary).size(11.0).color(palette.ink_dim);
                     ui.add(egui::Label::new(text).truncate());
@@ -158,6 +171,8 @@ pub fn show_export_modal(
     );
     if add {
         action = Some(ExportModalAction::Add);
+    } else if add_and_freeze {
+        action = Some(ExportModalAction::AddAndFreezeViewport);
     }
     action
 }
