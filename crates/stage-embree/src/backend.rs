@@ -281,7 +281,11 @@ impl PathTracerBackend for EmbreePathTracer {
         let (width, height) = (out_width as usize, out_height as usize);
         let len = width * height;
         ensure!(len > 0, "the picture has no pixels");
-        ensure!(out_rgba16f.len() >= len * 4, "output buffer too small");
+        let do_readback = !out_rgba16f.is_empty();
+        ensure!(
+            !do_readback || out_rgba16f.len() >= len * 4,
+            "output buffer too small"
+        );
         let start = Instant::now();
         if self.traced.len() != len {
             self.traced = vec![[0.0; 4]; len];
@@ -317,13 +321,15 @@ impl PathTracerBackend for EmbreePathTracer {
         } else {
             &self.traced
         };
-        post::finish(
-            picture,
-            width,
-            params.bloom_threshold,
-            params.bloom_intensity,
-            &mut out_rgba16f[..len * 4],
-        );
+        if do_readback {
+            post::finish(
+                picture,
+                width,
+                params.bloom_threshold,
+                params.bloom_intensity,
+                &mut out_rgba16f[..len * 4],
+            );
+        }
         self.has_prev_frame = true;
         let ms = |from: Instant, to: Instant| (to - from).as_secs_f32() * 1000.0;
         Ok(PathTracerStats {

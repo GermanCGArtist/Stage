@@ -1084,12 +1084,13 @@ extern "C" int32_t metal_pt_render(
     char* err_buf,
     size_t err_cap)
 {
-    if (!ctx || !frame || !cfg || !out_rgba16f) {
+    if (!ctx || !frame || !cfg) {
         write_err(err_buf, err_cap, "null arg in metal_pt_render");
         return -1;
     }
+    const bool do_readback = (out_rgba16f != nullptr);
     const size_t expected_u16 = size_t(cfg->out_width) * size_t(cfg->out_height) * 4u;
-    if (out_rgba16f_len < expected_u16) {
+    if (do_readback && out_rgba16f_len < expected_u16) {
         write_err(err_buf, err_cap, "output buffer too small");
         return -1;
     }
@@ -1284,7 +1285,7 @@ extern "C" int32_t metal_pt_render(
         }
 
         // 4. Optional Bloom + Pack into shared RGBA16F buffer
-        const bool do_bloom = (frame->bloom_intensity > 1e-4f && ctx->bloom_a && ctx->bloom_b);
+        const bool do_bloom = do_readback && (frame->bloom_intensity > 1e-4f && ctx->bloom_a && ctx->bloom_b);
         if (do_bloom) {
             PtPostParams bp{};
             bp.src_w = ctx->out_w;
@@ -1333,7 +1334,7 @@ extern "C" int32_t metal_pt_render(
             [enc endEncoding];
         }
 
-        {
+        if (do_readback) {
             PtPostParams cp{};
             cp.src_w = ctx->bloom_w;
             cp.src_h = ctx->bloom_h;
@@ -1372,7 +1373,9 @@ extern "C" int32_t metal_pt_render(
         }
         ctx->has_prev_frame = true;
 
-        std::memcpy(out_rgba16f, ctx->out_half_buf.contents, expected_u16 * sizeof(uint16_t));
+        if (do_readback) {
+            std::memcpy(out_rgba16f, ctx->out_half_buf.contents, expected_u16 * sizeof(uint16_t));
+        }
 
         const auto t_cpu_end = std::chrono::steady_clock::now();
         const float wall_ms = std::chrono::duration<float, std::milli>(t_cpu_end - t_cpu_start).count();

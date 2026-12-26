@@ -275,13 +275,18 @@ mod backend {
             };
             let mut st = ffi::StageMetalPtStats::default();
             let mut err = [0u8; 512];
+            let (out_ptr, out_len) = if out_rgba16f.is_empty() {
+                (std::ptr::null_mut(), 0)
+            } else {
+                (out_rgba16f.as_mut_ptr(), out_rgba16f.len())
+            };
             let rc = unsafe {
                 ffi::metal_pt_render(
                     self.ptr,
                     &fp,
                     &cfg,
-                    out_rgba16f.as_mut_ptr(),
-                    out_rgba16f.len(),
+                    out_ptr,
+                    out_len,
                     &mut st,
                     err.as_mut_ptr(),
                     err.len(),

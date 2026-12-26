@@ -41,6 +41,7 @@ pub struct PtRenderRequest {
     pub has_entities: bool,
     pub added_samples: u32,
     pub progressive: bool,
+    pub readback: bool,
 }
 
 /// Completed path-traced HDR buffer returned by the background worker.
@@ -276,8 +277,14 @@ impl PtWorker {
                             entities_cleared = false;
                         }
 
-                        let needed = (req.width as usize) * (req.height as usize) * 4;
-                        reusable_buf.resize(needed, 0);
+                        let needed = if req.readback {
+                            (req.width as usize) * (req.height as usize) * 4
+                        } else {
+                            0
+                        };
+                        if req.readback {
+                            reusable_buf.resize(needed, 0);
+                        }
 
                         let t0 = Instant::now();
                         let res = backend.render_frame(
@@ -285,7 +292,11 @@ impl PtWorker {
                             req.height,
                             &req.params,
                             &req.config,
-                            &mut reusable_buf,
+                            if req.readback {
+                                &mut reusable_buf
+                            } else {
+                                &mut []
+                            },
                         );
                         let render_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
@@ -298,7 +309,11 @@ impl PtWorker {
                                 generation: req.generation,
                                 width: req.width,
                                 height: req.height,
-                                buf: reusable_buf.clone(),
+                                buf: if req.readback {
+                                    reusable_buf.clone()
+                                } else {
+                                    Vec::new()
+                                },
                                 stats: Some(stats),
                                 err: None,
                                 added_samples: req.added_samples,

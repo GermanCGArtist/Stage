@@ -1361,12 +1361,13 @@ extern "C" int32_t nv_pt_render(
     char* err_buf,
     size_t err_cap)
 {
-    if (!ctx || !frame || !cfg || !out_rgba16f) {
+    if (!ctx || !frame || !cfg) {
         write_err(err_buf, err_cap, "null arg in nv_pt_render");
         return -1;
     }
+    const bool do_readback = (out_rgba16f != nullptr);
     const size_t expected_u16 = (size_t)cfg->out_width * cfg->out_height * 4;
-    if (out_rgba16f_len < expected_u16) {
+    if (do_readback && out_rgba16f_len < expected_u16) {
         write_err(err_buf, err_cap, "output buffer too small");
         return -1;
     }
@@ -1590,29 +1591,33 @@ extern "C" int32_t nv_pt_render(
     }
     CHECK_CUDA(cudaEventRecord(ctx->ev_after_denoise, ctx->stream));
 
-    if (frame->bloom_intensity > 1e-4f && ctx->d_bloom_a && ctx->d_bloom_b) {
-        CHECK_CUDA(launch_bloom_and_half4(
-            final_hdr,
-            reinterpret_cast<float4*>(ctx->d_bloom_a),
-            reinterpret_cast<float4*>(ctx->d_bloom_b),
-            reinterpret_cast<uint16_t*>(ctx->d_out_half),
-            ctx->out_w,
-            ctx->out_h,
-            ctx->bloom_w,
-            ctx->bloom_h,
-            frame->bloom_threshold,
-            frame->bloom_intensity,
-            ctx->stream));
-    } else {
-        const uint32_t out_pixels = ctx->out_w * ctx->out_h;
-        CHECK_CUDA(launch_float4_to_half4(final_hdr, reinterpret_cast<uint16_t*>(ctx->d_out_half), out_pixels, ctx->stream));
+    if (do_readback) {
+        if (frame->bloom_intensity > 1e-4f && ctx->d_bloom_a && ctx->d_bloom_b) {
+            CHECK_CUDA(launch_bloom_and_half4(
+                final_hdr,
+                reinterpret_cast<float4*>(ctx->d_bloom_a),
+                reinterpret_cast<float4*>(ctx->d_bloom_b),
+                reinterpret_cast<uint16_t*>(ctx->d_out_half),
+                ctx->out_w,
+                ctx->out_h,
+                ctx->bloom_w,
+                ctx->bloom_h,
+                frame->bloom_threshold,
+                frame->bloom_intensity,
+                ctx->stream));
+        } else {
+            const uint32_t out_pixels = ctx->out_w * ctx->out_h;
+            CHECK_CUDA(launch_float4_to_half4(final_hdr, reinterpret_cast<uint16_t*>(ctx->d_out_half), out_pixels, ctx->stream));
+        }
+        CHECK_CUDA(cudaMemcpyAsync(ctx->h_out_pinned, (void*)ctx->d_out_half, expected_u16 * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx->stream));
     }
-    CHECK_CUDA(cudaMemcpyAsync(ctx->h_out_pinned, (void*)ctx->d_out_half, expected_u16 * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx->stream));
     CHECK_CUDA(cudaEventRecord(ctx->ev_end, ctx->stream));
     CHECK_CUDA(cudaStreamSynchronize(ctx->stream));
     ctx->has_prev_frame = true;
 
-    std::memcpy(out_rgba16f, ctx->h_out_pinned, expected_u16 * sizeof(uint16_t));
+    if (do_readback) {
+        std::memcpy(out_rgba16f, ctx->h_out_pinned, expected_u16 * sizeof(uint16_t));
+    }
 
     if (out_stats) {
         float t_trace = 0.0f, t_den = 0.0f, t_tot = 0.0f;

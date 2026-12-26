@@ -2653,11 +2653,13 @@ impl StageRenderer {
             has_entities,
             added_samples: config.spp,
             progressive: config.accumulate,
+            readback: true,
         }
     }
 
     /// Renders a frame synchronously using the background path tracer worker into `out_rgba16f`
-    /// (`width * height * 4` IEEE 754 f16 bits). Used by offscreen export and benchmarks.
+    /// (`width * height * 4` IEEE 754 f16 bits). Pass an empty slice to accumulate without
+    /// converting or copying the intermediate image back to the CPU.
     pub fn render_path_traced_rgba16f(
         &mut self,
         width: u32,
@@ -2671,7 +2673,8 @@ impl StageRenderer {
         }
         self.pt_generation = self.pt_generation.wrapping_add(1);
         let req_gen = self.pt_generation;
-        let req = self.build_pt_render_request(width, height, frame, config, req_gen);
+        let mut req = self.build_pt_render_request(width, height, frame, config, req_gen);
+        req.readback = !out_rgba16f.is_empty();
         let res = self.pt_worker.as_ref().unwrap().render_sync(req)?;
         if let Some(err) = res.err {
             anyhow::bail!("{err}");
@@ -4373,10 +4376,13 @@ impl StageRenderer {
                     max_bounces,
                     denoise: is_last && pt_cfg.denoiser,
                     temporal: false,
-                    upscale_2x: is_last && pt_cfg.denoiser && can_upscale,
+                    // Keep render dimensions consistent across all passes so AI upscale
+                    // doesn't free and discard accumulated samples on the final pass.
+                    upscale_2x: pt_cfg.denoiser && can_upscale,
                     reset_history: pass == 0,
                     frame_index: self.pt_frame_index,
-                    accumulate: pass > 0,
+                    // Accumulate pass 0 as well when multiple passes run.
+                    accumulate: max_samples > spp_per_pass,
                 };
                 // Players and mobs move between the passes, which adds up to motion blur.
                 let step = accumulated as usize * frame.shutter.len() / max_samples as usize;
@@ -4384,7 +4390,8 @@ impl StageRenderer {
                 {
                     moment.entities.clone_from(entities);
                 }
-                match self.render_path_traced_rgba16f(w, h, &moment, &mut cfg, &mut buf) {
+                let out_slice: &mut [u16] = if is_last { &mut buf } else { &mut [] };
+                match self.render_path_traced_rgba16f(w, h, &moment, &mut cfg, out_slice) {
                     Ok(_) => {
                         accumulated += spp;
                         pass += 1;
